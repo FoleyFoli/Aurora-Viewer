@@ -5,7 +5,7 @@
 //! viewer, Copyright (C) Linden Research, Inc., originally LGPL 2.1).
 
 use super::eep::{self, SkyFrame, WaterFrame};
-use aurora_render::{SkyParams, WaterParams};
+use aurora_render::{CelestialLight, SkyParams, WaterParams};
 use glam::Vec3;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,110 @@ pub fn normalized_light(c: Vec3) -> Vec3 {
     let max = c.max_element();
     let c = if max > 1.0 { c / max } else { c };
     c.clamp(Vec3::ZERO, Vec3::ONE)
+}
+
+/// Visible area and centroid of a circular emitter clipped by the sea horizon.
+/// The billboard half-size is the tangent of its angular radius (body_disc).
+fn visible_disc(direction: Vec3, radius: f32, dip: f32) -> (Vec3, f32) {
+    let elevation = direction.z.clamp(-1.0, 1.0).asin();
+    let above = elevation + dip;
+    if above >= radius {
+        return (direction, 1.0);
+    }
+    if above <= -radius {
+        return (direction, 0.0);
+    }
+    // Unit circle segment above y = -h. Its first moment is 2/3 (1-h²)^1.5.
+    // Use doubles to keep the centroid stable near the last visible sliver.
+    let h = (above / radius) as f64;
+    let chord = (1.0 - h * h).max(0.0).sqrt();
+    let area = (-h).acos() + h * chord;
+    let centroid = (2.0 / 3.0 * chord.powi(3) / area.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    let (z, horizontal) = (elevation + radius * centroid as f32).sin_cos();
+    let d = (direction.truncate().normalize_or_zero() * horizontal).extend(z);
+    (d, (area / std::f64::consts::PI) as f32)
+}
+
+fn linear_to_srgb(c: Vec3) -> Vec3 {
+    let f = |x: f32| {
+        if x <= 0.0031308 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    Vec3::new(f(c.x), f(c.y), f(c.z))
+}
+
+/// Downward angle of the waterline, including the finite extent used by
+/// the open-water mesh. Along a horizontal ray its apparent slope is
+/// -h/t - k*t. It reaches its highest point at sqrt(h/k), or at the mesh edge.
+fn horizon_dip(eye: Vec3, level: f32, k: f32, extent: f32, axis: Vec3) -> f32 {
+    let h = (eye.z - level).max(0.0);
+    if h == 0.0 {
+        return 0.0;
+    }
+    let ray = axis.truncate().normalize_or_zero();
+    let mut distance = f32::INFINITY;
+    if extent > 0.0 && eye.truncate().abs().max_element() < extent {
+        for (p, d) in [(eye.x, ray.x), (eye.y, ray.y)] {
+            if d.abs() > 1e-6 {
+                distance = distance.min((extent.copysign(d) - p) / d);
+            }
+        }
+    }
+    if k > 0.0 {
+        distance = distance.min((h / k).sqrt());
+    }
+    if distance.is_finite() {
+        (h / distance + k * distance).atan()
+    } else {
+        0.0
+    }
+}
+
+fn celestial_light(sky: &SkyFrame, axis: Vec3, solar: bool, depth: Vec3, column: Vec3, dip: f32) -> CelestialLight {
+    // Half the billboard height in body_disc. The analytic fallback sun's
+    // coverage edge is dot(axis,ray)=0.99955.
+    let scale = if solar { sky.sun_scale } else { sky.moon_scale };
+    let radius = if solar && (sky.sun_id.is_nil() || scale <= 0.0) {
+        0.99955_f32.acos()
+    } else {
+        ((1.0 + 0.2 * (1.0 - axis.z)) * if solar { 0.05 } else { 0.045 } * scale.max(0.0)).atan()
+    };
+    let (direction, area) = if radius > 0.0 {
+        visible_disc(axis, radius, dip)
+    } else {
+        (axis, 0.0)
+    };
+    let power = if solar { 1.0 } else { sky.moon_brightness.max(0.0) * 0.25 };
+    let rgb = normalized_light(sky.sunlight);
+    // A finite optical column at grazing incidence. The lower endpoint
+    // is applied to linear energy exactly once. At 18° recover .4's upper
+    // sky calibration, interpolating the two calibrated endpoints.
+    const LOW: f32 = 0.10452846;
+    const HIGH: f32 = 0.30901699;
+    let z = axis.z;
+    let grazing = srgb_to_linear(rgb) * exp3(-depth / (z.clamp(0.0, LOW).powi(2) + 0.005).sqrt()) * power;
+    let upper = exp3(-depth / z.max(HIGH)) * power;
+    let upper_beam = srgb_to_linear(rgb * upper);
+    let weight = smooth_interval(LOW, HIGH, z);
+    let beam = grazing.lerp(upper_beam, weight);
+    let clouds = 1.0 - sky.cloud_shadow.clamp(0.0, 1.0) * 0.35;
+    let radiance = if tone_mapped(sky.probe_ambiance) {
+        beam * 3.0
+    } else {
+        (grazing * 3.0).lerp(srgb_to_linear((sky.sunlight * upper * column).min(Vec3::splat(3.0))) * 15.0, weight) * clouds
+    };
+    CelestialLight {
+        solar,
+        axis,
+        radius,
+        beam,
+        radiance,
+        direction,
+        area,
+    }
 }
 
 fn smooth_interval(low: f32, high: f32, value: f32) -> f32 {
@@ -187,37 +291,33 @@ impl Environment {
         self
     }
 
-    /// Local enhanced EEP lighting. The atmosphere follows the Sun through sunset;
-    /// the one directional shadow slot follows the stronger ground-level source.
-    /// SkyFrame and the inventory asset are never modified.
-    pub fn with_eep_twilight(mut self, sky: &SkyFrame) -> Environment {
+    /// Enhanced EEP lighting for a sea-level editor preview.
+    pub fn with_eep_twilight(self, sky: &SkyFrame) -> Environment {
+        self.with_eep_twilight_for_view(sky, Vec3::ZERO, 0.0, None, 0.0)
+    }
+
+    /// The main shadow cascades follow the brighter of two independently
+    /// lit discs. Materials clip each disc at their own receiver height.
+    pub fn with_eep_twilight_for_view(mut self, sky: &SkyFrame, eye: Vec3, water: f32, radius: Option<f32>, extent: f32) -> Environment {
         let sun = sky.sun_direction();
         let moon = sky.moon_direction();
-        let optical_depth =
-            ((sky.blue_density + Vec3::splat(sky.haze_density * 0.25)) * (sky.density_multiplier * sky.max_y)).max(Vec3::ZERO);
-        // A finite slant path through a spherical atmosphere at grazing angles.
-        // 0.05 is sqrt(2 * 8 km / 6370 km), using the molecular scale height.
-        let transmitted = |z: f32| exp3(-optical_depth / z.max(0.05));
-        // Geometric horizon, solar/lunar reference radius ~0.27 degrees.
-        // The artwork's independent scale still controls its displayed size.
-        let disk = |z: f32| smooth_interval(-0.0047, 0.0047, z);
-        let solar = transmitted(sun.z) * disk(sun.z);
-        let lunar = transmitted(moon.z) * (disk(moon.z) * sky.moon_brightness.clamp(0.0, 1.0) * 0.25);
+        let depth = ((sky.blue_density + Vec3::splat(sky.haze_density * 0.25)) * (sky.density_multiplier * sky.max_y)).max(Vec3::ZERO);
+        let column =
+            exp3(-(sky.blue_density + Vec3::splat(sky.haze_density)).max(Vec3::ZERO) * (sky.density_multiplier * sky.max_y).max(0.0));
+        let k = aurora_render::curvature::Curvature::new(eye, radius).inv_2r;
+        let solar = celestial_light(sky, sun, true, depth, column, horizon_dip(eye, water, k, extent, sun));
+        let lunar = celestial_light(sky, moon, false, depth, column, horizon_dip(eye, water, k, extent, moon));
         let luminance = Vec3::new(0.2126, 0.7152, 0.0722);
-        let solar_level = solar.dot(luminance);
-        let lunar_level = lunar.dot(luminance);
-        let (direction, primary, brighter, weaker) = if solar_level >= lunar_level {
-            (sun, solar, solar_level, lunar_level)
+        let level = |s: &CelestialLight| s.area * s.beam.dot(luminance);
+        let lunar_level = level(&lunar);
+        self.sky.celestial = if level(&solar) >= lunar_level {
+            [solar, lunar]
         } else {
-            (moon, lunar, lunar_level, solar_level)
+            [lunar, solar]
         };
-        // One shadow map cannot point at both bodies. Fade its directional energy
-        // to zero at equality, returning the shared component to diffuse fill.
-        // This keeps shading continuous without rotating a shadow through the sky.
-        let dominance = (brighter - weaker) / brighter.max(1e-8);
-        let direct = primary * dominance;
-        self.sun_dir = direction;
-        self.sun_visible = disk(direction.z) * dominance;
+        let primary = self.sky.celestial[0];
+        self.sun_dir = primary.direction;
+        self.sun_visible = if level(&primary) > 0.0 { primary.area } else { 0.0 };
         self.sky.enhanced_eep = true;
         self.sky.moisture_level = sky.moisture_level * self.sun_visible;
         self.sky.ice_level = sky.ice_level * self.sun_visible;
@@ -227,15 +327,8 @@ impl Environment {
             uuid::Uuid::nil()
         };
         self.textures[5] = if self.sky.ice_level > 0.0 { sky.halo_id } else { uuid::Uuid::nil() };
-        self.sky.object_sunlight = normalized_light(sky.sunlight) * direct;
-        self.sun_color = if tone_mapped(sky.probe_ambiance) {
-            srgb_to_linear(self.sky.object_sunlight) * 3.0
-        } else {
-            let column =
-                exp3(-(sky.blue_density + Vec3::splat(sky.haze_density)).max(Vec3::ZERO) * (sky.density_multiplier * sky.max_y).max(0.0));
-            srgb_to_linear((sky.sunlight * direct * column).min(Vec3::splat(3.0)))
-                * (15.0 * (1.0 - sky.cloud_shadow.clamp(0.0, 1.0) * 0.35))
-        };
+        self.sky.object_sunlight = linear_to_srgb(primary.beam * primary.area);
+        self.sun_color = primary.radiance * primary.area;
 
         // At solar depression d, the Earth's shadow reaches R * (sec(d)-1)
         // above the observer. Use sin(d)^2 / (cos(d)*(1+cos(d))) to keep
@@ -247,7 +340,7 @@ impl Environment {
         let low_sun = 1.0 - smooth_interval(0.0, 0.208, sun.z);
         let air_tint = sky.blue_horizon.clamp(Vec3::ZERO, Vec3::ONE);
         let source = normalized_light(sky.sunlight);
-        let fill = source * (air_tint * (0.24 * low_sun * scatter) + Vec3::splat(0.5 * weaker + 0.14 * lunar_level * (1.0 - scatter)));
+        let fill = source * (air_tint * (0.24 * low_sun * scatter) + Vec3::splat(0.14 * lunar_level * (1.0 - scatter)));
         self.sky.light_norm = sun;
         self.sky.sunlight = sky.sunlight * scatter;
         self.sky.sun_moon_glow_factor = scatter;
@@ -259,7 +352,7 @@ impl Environment {
 
         // Preserve the EEP fog colour controls while removing its dependency on
         // which body owned the legacy light slot on either side of zero.
-        let fog_light = self.sky.sunlight * transmitted(sun.z) * (1.0 - sky.cloud_shadow) + sky_tmp_ambient(sky) + fill;
+        let fog_light = self.sky.sunlight * exp3(-depth / sun.z.max(0.05)) * (1.0 - sky.cloud_shadow) + sky_tmp_ambient(sky) + fill;
         let tint = sky.blue_horizon * sky.blue_density + Vec3::splat(sky.haze_horizon * sky.haze_density);
         self.fog_color = srgb_to_linear((tint * fog_light).min(Vec3::splat(2.0)) * 2.0).min(Vec3::splat(4.0));
         self
@@ -396,6 +489,7 @@ impl Environment {
             no_post: !tone_mapped(sky.probe_ambiance),
             colored_ambient: false,
             enhanced_eep: false,
+            celestial: Default::default(),
             sun_dir: sun,
             moon_dir: moon,
             sun_scale: sky.sun_scale,
@@ -662,23 +756,41 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_eep_at_the_shadow_handoff_uses_real_directions() {
-        let mut changed = false;
-        let mut previous: Option<Environment> = None;
-        for i in -200..=3000 {
-            let sky = twilight_sky(i as f32 * 0.005, 60.0, false);
-            let e = enhanced(&sky);
-            let solar = e.sun_dir.abs_diff_eq(sky.sun_direction(), 1e-5);
-            assert!(solar || e.sun_dir.abs_diff_eq(sky.moon_direction(), 1e-5));
-            if let Some(last) = previous
-                && last.sun_dir.dot(e.sun_dir) < 0.8
-            {
-                assert!(last.sun_color.max_element() < 0.01 && e.sun_color.max_element() < 0.01);
-                changed = true;
+    fn both_visible_emitters_keep_their_beams_and_real_shadow_directions() {
+        for hdr in [false, true] {
+            let sky = twilight_sky(2.0, 2.0, hdr);
+            let env = enhanced(&sky);
+            let [sun, moon] = env.sky.celestial;
+            assert!(sun.axis.abs_diff_eq(sky.sun_direction(), 1e-5));
+            assert!(moon.axis.abs_diff_eq(sky.moon_direction(), 1e-5));
+            for body in [sun, moon] {
+                assert!(body.area > 0.8 && body.radiance.max_element() > 0.001);
+                assert!(body.direction.z > 0.0 && body.direction.dot(body.axis) > 0.999);
             }
-            previous = Some(e);
+            let balanced = SkyFrame {
+                moon_brightness: 4.0,
+                ..sky
+            };
+            let env = enhanced(&balanced);
+            let [a, b] = env.sky.celestial;
+            assert!(a.beam.abs_diff_eq(b.beam, 1e-5));
+            assert!(env.sun_color.max_element() > 0.01 && b.radiance.max_element() > 0.01);
         }
-        assert!(changed, "the sweep must cross the ownership boundary");
+    }
+
+    #[test]
+    fn discs_clip_at_the_receivers_horizon() {
+        let radius = 1.0_f32.to_radians();
+        let (center, area) = visible_disc(Vec3::X, radius, 0.0);
+        assert!((area - 0.5).abs() < 1e-6 && center.z > 0.0);
+        let below = glam::Quat::from_rotation_y(radius * 1.5) * Vec3::X;
+        assert_eq!(visible_disc(below, radius, 0.0).1, 0.0);
+        assert!(visible_disc(below, radius, radius).1 > 0.0);
+        assert_eq!(horizon_dip(Vec3::Z, 0.0, 0.0, 0.0, Vec3::X), 0.0);
+        let height = 100.0;
+        let k = 0.5 / 6_371_000.0;
+        let dip = horizon_dip(Vec3::Z * height, 0.0, k, 1e6, Vec3::X);
+        assert!((dip.tan() - (4.0 * height * k).sqrt()).abs() < 1e-7);
     }
 
     #[test]

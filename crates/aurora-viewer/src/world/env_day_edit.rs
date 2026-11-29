@@ -13,6 +13,7 @@
 //! loop_overlap), and DEFAULT_FRAME_SLOP_FACTOR to tell whether a frame sits
 //! at the time cursor.
 
+pub mod orbit_planner;
 pub mod orbits;
 pub mod sky_tools;
 

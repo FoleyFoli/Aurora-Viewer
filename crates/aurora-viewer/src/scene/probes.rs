@@ -163,7 +163,7 @@ struct ScanPass {
 struct ProbeLighting {
     sun: Vec3,
     moon: Vec3,
-    colors: [Vec3; 4],
+    colors: [Vec3; 5],
     cloud_shadow: f32,
 }
 
@@ -172,7 +172,13 @@ impl ProbeLighting {
         Self {
             sun: env.sky.sun_dir,
             moon: env.sky.moon_dir,
-            colors: [env.sun_color, env.zenith, env.horizon, env.sky.blue_horizon],
+            colors: [
+                env.sun_color,
+                env.zenith,
+                env.horizon,
+                env.sky.blue_horizon,
+                env.sky.celestial[1].radiance * env.sky.celestial[1].area,
+            ],
             cloud_shadow: env.sky.cloud_shadow,
         }
     }
@@ -1105,7 +1111,7 @@ mod tests {
         ProbeLighting {
             sun: Vec3::X,
             moon: -Vec3::X,
-            colors: [Vec3::splat(0.4); 4],
+            colors: [Vec3::splat(0.4); 5],
             cloud_shadow: 0.2,
         }
     }

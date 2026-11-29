@@ -12678,7 +12678,13 @@ impl App {
                 crate::world::env::colored_ambient_now(self.settings.colored_sky_ambient),
             );
         if self.eep_enhanced_lighting() {
-            env = env.with_eep_twilight(&sky_frame);
+            env = env.with_eep_twilight_for_view(
+                &sky_frame,
+                render_eye,
+                self.world.main_water_height(),
+                self.settings.planet_radius(),
+                self.scene.void_water_extent(),
+            );
         }
         if studio_view.is_some() && self.avatar_studio.lighting == crate::avatar_studio::Lighting::Studio {
             env = Environment::from_eep(

@@ -135,6 +135,10 @@ struct Frame {
     snow_stamp_z: array<vec4<f32>, 4>, // the soles' heights of snow_stamps (m), four to a vec4
     snow_far: vec4<f32>,        // x how far the snow lying is drawn (m), whatever falls (while it snows and while it melts); yzw unused
     curvature: vec4<f32>,       // planet curvature (apply_curvature): xy the main camera (region m), z 1 / 2R (0: flat), w void water extent
+    celestial_axis: array<vec4<f32>, 2>,      // axis, angular radius
+    celestial_beam: array<vec4<f32>, 2>,      // linear EEP beam, centre elevation
+    celestial_radiance: array<vec4<f32>, 2>,  // w: solar index in [0], shadow slot + 1 in [1]
+
 };
 
 // frame.features.x: "HDR and Emissive" off, the Legacy Viewer's G-buffer has
@@ -2108,6 +2112,91 @@ fn mirror_tap(world_pos: vec3<f32>, r: vec3<f32>, gloss: f32) -> vec4<f32> {
 // again: a second walk of the lights costs as much as the first.
 var<private> shade_pbr_local: vec3<f32> = vec3<f32>(0.0);
 
+// The shadow maps see each emitter from one reference height. Surface
+// shading clips the actual disc at the receiver's own local waterline.
+// The dominant path arrives with the CSM/contact/ray-traced visibility.
+// The other emitter has its own orthographic tile during overlap.
+fn celestial_shadow(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let slot = u32(frame.celestial_radiance[1].w);
+    if (slot == 0u || frame.params.z < 0.5) { return 1.0; }
+    let k = slot - 1u;
+    let ndc = (frame.spot_vp[k] * vec4<f32>(p + n * 0.015, 1.0)).xyz;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    let dims = vec2<f32>(textureDimensions(shadow_map));
+    let tile = dims.x * 0.25;
+    var corner = vec2<f32>(vec2<u32>(2u + k % 2u, 2u + k / 2u));
+    if (k >= 4u) { corner = vec2<f32>(vec2<u32>((k - 4u) % 4u, 4u + (k - 4u) / 4u)); }
+    // Hardware bilinear PCF. Keep the footprint inside this tile.
+    let pixel = corner * tile + clamp(uv * tile, vec2<f32>(0.5), vec2<f32>(tile - 0.5));
+    let visibility = textureSampleCompareLevel(shadow_map, shadow_sampler, pixel / dims, ndc.z - 0.00002);
+    let depth = distance(frame.camera_pos.xyz, p);
+    let far = max(frame.cascade_splits.z, 1.0);
+    return mix(1.0, shadow_lift(visibility), clamp((far - depth) / (0.1 * far), 0.0, 1.0));
+}
+
+fn local_disc(i: u32, p: vec3<f32>) -> vec4<f32> {
+    let axis = frame.celestial_axis[i].xyz;
+    let radius = frame.celestial_axis[i].w;
+    let elevation = frame.celestial_beam[i].w;
+    if (radius <= 0.0) { return vec4<f32>(axis, 0.0); }
+    let k = frame.curvature.z;
+    let offset = p.xy - frame.curvature.xy;
+    let ray = axis.xy / max(length(axis.xy), 1e-8);
+    let tilt = 2.0 * k * dot(offset, ray);
+    if (elevation > radius + abs(tilt)) { return vec4<f32>(axis, 1.0); }
+    let height = max(p.z - frame.params.y, 0.0);
+    var range = 1e20;
+    let extent = frame.curvature.w;
+    if (extent > 0.0 && all(abs(p.xy) < vec2<f32>(extent))) {
+        let edge = (vec2<f32>(extent) - sign(ray) * p.xy) / max(abs(ray), vec2<f32>(1e-8));
+        range = min(edge.x, edge.y);
+    }
+    if (k > 0.0) { range = min(range, sqrt(height / k)); }
+    let dip = atan(tilt + height / max(range, 1e-6) + k * range);
+    let above = elevation + dip;
+    if (above >= radius) { return vec4<f32>(axis, 1.0); }
+    if (above <= -radius) { return vec4<f32>(axis, 0.0); }
+    let h = clamp(above / radius, -1.0, 1.0);
+    let chord = sqrt(max(0.0, 1.0 - h*h));
+    // Avoid cancellation in acos(-h) + h*chord at the last sliver.
+    if (h < -0.99) {
+        let area = (4.0/3.0) * sqrt(2.0) * pow(1.0 + h, 1.5) * (1.0 - 0.15 * (1.0 + h));
+        let e = elevation + radius * (1.0 - 0.6 * (1.0 + h));
+        return vec4<f32>(ray * cos(e), sin(e), area / PI);
+    }
+    let area = acos(-h) + h * chord;
+    let e = elevation + radius * ((2.0/3.0) * chord*chord*chord / max(area, 1e-9));
+    return vec4<f32>(ray * cos(e), sin(e), area / PI);
+}
+
+// Independent tinted radiance times cosine and shadow visibility. The
+// optional BRDF is identical for both directions, including metals.
+fn eep_directional(n: vec3<f32>, v: vec3<f32>, p: vec3<f32>, shadow: f32,
+                   base: vec3<f32>, f0: vec3<f32>, a: f32, pbr: bool, hdr: bool) -> vec3<f32> {
+    var result = vec3<f32>(0.0);
+    for (var i = 0u; i < 2u; i++) {
+        let beam = select(frame.celestial_beam[i].rgb, frame.celestial_radiance[i].rgb, hdr);
+        if (!any(beam > vec3<f32>(0.0))) { continue; }
+        let disc = local_disc(i, p);
+        let nl = max(dot(n, disc.xyz), 0.0);
+        if (disc.w <= 0.0 || nl <= 0.0) { continue; }
+        var visibility = vec3<f32>(shadow) * sun_glass;
+        if (i == 1u) { visibility = vec3<f32>(celestial_shadow(p,n)); }
+        var response = base;
+        if (pbr) {
+            let h = normalize(disc.xyz + v);
+            let fresnel = f_schlick(f0, max(dot(v,h), 0.0));
+            let spec = d_ggx(max(dot(n,h),0.0), a) * v_smith(max(dot(n,v),1e-4), nl, a) * fresnel;
+            response = (vec3<f32>(1.0)-fresnel) * base/PI + spec;
+        }
+        result += beam * (disc.w * nl) * visibility * response;
+    }
+    return result;
+}
+
 fn shade_pbr(base: vec3<f32>, metallic: f32, roughness_in: f32, mat_ao: f32, n: vec3<f32>, v: vec3<f32>,
              world_pos: vec3<f32>, shadow: f32, frag: vec2<f32>, legacy: bool) -> vec3<f32> {
     let roughness = clamp(roughness_in, 0.04, 1.0);
@@ -2121,7 +2210,9 @@ fn shade_pbr(base: vec3<f32>, metallic: f32, roughness_in: f32, mat_ao: f32, n: 
     // sun / moon
     let l = normalize(frame.sun_dir.xyz);
     let nl = max(dot(n, l), 0.0);
-    if (legacy) {
+    if (enhanced_eep()) {
+        col += eep_directional(n, v, world_pos, shadow, diffuse_color, f0, a, !legacy, true) * select(1.0, 1.0/3.0, legacy);
+    } else if (legacy) {
         col += diffuse_color * frame.sun_color.rgb * sun_glass * (nl * shadow / 3.0);
     } else if (nl > 0.0) {
         let h = normalize(l + v);
@@ -2938,7 +3029,17 @@ fn ll_local_scale() -> f32 {
 
 // Sun and sky lighting of a classic (Blinn-Phong) surface: softenLightF
 // legacy branch before its final_scale. `base` is the linear albedo.
-fn ll_classic_sun_ambient(base: vec3<f32>, n: vec3<f32>, shadow: f32, frag: vec2<f32>, a: LLAtmos) -> vec3<f32> {
+fn ll_classic_sun_ambient(base: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, shadow: f32, frag: vec2<f32>, a: LLAtmos) -> vec3<f32> {
+    if (enhanced_eep()) {
+        let direct = eep_directional(n, n, world_pos, shadow_lift(shadow), vec3<f32>(1.0), vec3<f32>(0.0), 1.0, false, false);
+        if (ll_classic_mode()) {
+            let ambient = ll_ssao(a.amblit * ll_ambient_lighting(n), frag) * 0.9;
+            return (srgb_to_linear(ambient + ll_linear_to_srgb(direct) * 0.945) + screen_indirect(frag)) * base;
+        }
+        let ambient = srgb_to_linear(a.amblit * ll_ambient_lighting(n));
+        let grey = vec3<f32>(dot(ambient, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        return (ll_ssao(select(grey, ambient, colored_sky_ambient()), frag) + direct + screen_indirect(frag)) * base;
+    }
     let nl_sun = max(dot(n, frame.sun_dir.xyz), 0.0);
     if (ll_classic_mode()) {
         let sunlit = a.sunlit * 1.35 * sun_glass;
@@ -2982,7 +3083,7 @@ fn ll_local_diffuse(base: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, frag: v
 // Diffuse lighting of a classic surface without specular or emissive (the
 // terrain): sun and sky with the final scale, plus the local lights.
 fn ll_classic_diffuse(base: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, shadow: f32, frag: vec2<f32>, a: LLAtmos) -> vec3<f32> {
-    return ll_classic_sun_ambient(base, n, shadow, frag, a) * ll_final_scale() + ll_local_diffuse(base, n, world_pos, frag);
+    return ll_classic_sun_ambient(base, n, world_pos, shadow, frag, a) * ll_final_scale() + ll_local_diffuse(base, n, world_pos, frag);
 }
 
 // calcDiffuseSpecular (deferredUtil.glsl): base x (1 - F0) x (1 - metallic).
@@ -3005,7 +3106,9 @@ fn ll_classic_pbr(base: vec3<f32>, metallic: f32, roughness_in: f32, mat_ao: f32
     let l = normalize(frame.sun_dir.xyz);
     let nl = max(dot(n, l), 0.0);
     var final_sun = vec3<f32>(0.0);
-    if (nl > 0.0) {
+    if (enhanced_eep()) {
+        final_sun = min(eep_directional(n, v, world_pos, shadow_lift(shadow), diffuse_color, f0, ra, true, false) * PI, vec3<f32>(10.0));
+    } else if (nl > 0.0) {
         let h = normalize(l + v);
         let nh = max(dot(n, h), 0.0);
         let vh = max(dot(v, h), 0.0);

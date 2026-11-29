@@ -1465,6 +1465,22 @@ impl Default for RenderSettings {
     }
 }
 
+/// One finite, directional EEP surface light.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CelestialLight {
+    pub solar: bool,
+    /// Unclipped beam axis and vertical angular radius of its EEP disc.
+    pub axis: Vec3,
+    pub radius: f32,
+    /// Surface beam in linear colour space, before sea-horizon clipping.
+    pub beam: Vec3,
+    /// Radiance used by the HDR material and auxiliary rendering paths.
+    pub radiance: Vec3,
+    /// Centroid direction and area seen from the reference receiver.
+    pub direction: Vec3,
+    pub area: f32,
+}
+
 /// Atmospheric sky parameters (EEP "legacy haze" model, the one Second
 /// Life's sky shaders use). Colors are in the shaders' sRGB-like space.
 #[derive(Debug, Clone, Copy)]
@@ -1515,6 +1531,8 @@ pub struct SkyParams {
     pub colored_ambient: bool,
     /// Solar twilight is independent of the ground-level directional light.
     pub enhanced_eep: bool,
+    /// Brighter source first (main cascades), other source second.
+    pub celestial: [CelestialLight; 2],
     /// True sun / moon directions (for their discs).
     pub sun_dir: Vec3,
     pub moon_dir: Vec3,
@@ -1573,6 +1591,7 @@ impl Default for SkyParams {
             no_post: true,
             colored_ambient: false,
             enhanced_eep: false,
+            celestial: Default::default(),
             sun_dir: sun,
             moon_dir: -sun,
             sun_scale: 1.0,

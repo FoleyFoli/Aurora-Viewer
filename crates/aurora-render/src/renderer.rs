@@ -233,6 +233,9 @@ struct FrameU {
     snow_far: [f32; 4],
     /// Planet curvature (`Curvature::uniform`): xy the main camera, z 1 / 2R, w void water extent.
     curvature: [f32; 4],
+    celestial_axis: [[f32; 4]; 2],     // direction, angular radius
+    celestial_beam: [[f32; 4]; 2],     // linear colour, elevation
+    celestial_radiance: [[f32; 4]; 2], // w: solar index in [0], secondary shadow slot + 1 in [1]
 }
 
 /// Must match `ShadowParams` in object.wgsl.
@@ -577,6 +580,8 @@ fn spot_shadow_views(
     limit: usize,
     shelter: Option<(usize, Mat4)>,
     traced: usize,
+    atlas_slots: usize,
+    size: u32,
 ) -> [Option<(SpotShadow, Mat4)>; SPOT_SHADOWS] {
     let mut views: [Option<(SpotShadow, Mat4)>; SPOT_SHADOWS] = std::array::from_fn(|k| {
         let s = f.spot_shadows[k].filter(|_| k < limit);
@@ -599,7 +604,49 @@ fn spot_shadow_views(
             vp,
         ));
     }
+    // Use the free quadrant(s) already allocated for projectors. When every
+    // physical slot is occupied, replace the last local projector for this
+    // overlap only. The weather shelter always retains its own map.
+    let body = f.sky.celestial[1];
+    if f.shadows && f.sky.enhanced_eep && body.radiance.max_element() > 0.0 && body.radius > 0.0 {
+        let far = f.far.min(f.shadow_distance).max(16.0);
+        let k = crate::curvature::Curvature::new(f.camera_pos, f.curvature).inv_2r;
+        let h = (f.camera_pos.z + far - f.water_height).max(0.0);
+        let edge = f.void_water_extent - f.camera_pos.truncate().abs().max_element() - far;
+        let finite_dip = if edge > 0.0 { h / edge } else { 0.0 };
+        // Conservative upper bound for the receivers within the shadow distance.
+        let dip = ((4.0 * h * k).sqrt() + finite_dip + 2.0 * k * far).atan();
+        if body.axis.z.clamp(-1.0, 1.0).asin() + body.radius + dip > 0.0 {
+            let slots = 0..atlas_slots.min(SPOT_SHADOWS);
+            let slot = slots
+                .clone()
+                .find(|&k| views[k].is_none())
+                .or_else(|| slots.rev().find(|&k| !shelter.is_some_and(|(s, _)| s == k)));
+            if let Some(k) = slot {
+                views[k] = Some((
+                    SpotShadow {
+                        light: u32::MAX - 1,
+                        fade: 0.0,
+                    },
+                    celestial_shadow_matrix(f.camera_pos, body.direction, far, size / 2),
+                ));
+            }
+        }
+    }
     views
+}
+
+/// A single orthographic tile covers the shadow distance around the camera.
+fn celestial_shadow_matrix(center: Vec3, direction: Vec3, radius: f32, resolution: u32) -> Mat4 {
+    let light = direction.normalize_or(Vec3::Z);
+    let up = if light.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+    let span = radius + crate::shadow_cull::CASCADE_DEPTH_PAD;
+    let mut view = glam::camera::rh::view::look_at_mat4(center + light * span, center, up);
+    let scale = 2.0 * radius / resolution.max(1) as f32;
+    let origin = view.transform_point3(shadow_anchor(center, radius));
+    let xy = origin.truncate();
+    view = Mat4::from_translation(((xy / scale).round() * scale - xy).extend(0.0)) * view;
+    glam::camera::rh::proj::directx::orthographic(-radius, radius, -radius, radius, 0.1, 2.0 * span) * view
 }
 
 /// Whether the traced passes light and shadow by the frame's light,
@@ -3030,6 +3077,12 @@ impl Backend {
             && self.rt.as_ref().is_some_and(|r| r.traces_lights())
             && self.targets.rt.as_ref().is_some_and(|t| t.lights.is_some());
         if traced { crate::rt_shadows::traced_count(tuning) } else { 0 }
+    }
+
+    fn celestial_atlas_slots(&self) -> usize {
+        let quadrant = (self.shadow_size / 2).max(1);
+        let extra_rows = self.shadow_dims.1.saturating_sub(self.shadow_size * 2) / quadrant;
+        ((1 + extra_rows) as usize * 4).min(SPOT_SHADOWS)
     }
 
     /// The projector map the shelter is drawn into this frame, if it is,
@@ -8158,6 +8211,12 @@ impl Backend {
             .to_array();
         // sky
         let s = &f.sky;
+        for (k, body) in s.celestial.iter().enumerate() {
+            u.celestial_axis[k] = body.axis.extend(body.radius).to_array();
+            u.celestial_beam[k] = body.beam.extend(body.axis.z.clamp(-1.0, 1.0).asin()).to_array();
+            u.celestial_radiance[k] = body.radiance.extend(0.0).to_array();
+        }
+        u.celestial_radiance[0][3] = if s.celestial[1].solar { 1.0 } else { 0.0 };
         u.sky_light = s.light_norm.extend(s.sun_moon_glow_factor).to_array();
         u.sky_sunlight = s.sunlight.extend(s.cloud_shadow).to_array();
         u.sky_ambient = s.ambient.extend(s.density_multiplier).to_array();
@@ -8213,14 +8272,25 @@ impl Backend {
             }
         }
         u.spot_lights = [[-1; 4]; SPOT_SHADOWS / 4];
-        for (k, (spot, vp)) in spot_shadow_views(f, self.shadow_count as usize, self.rain_shelter_map(f), self.traced_projectors())
-            .into_iter()
-            .enumerate()
-            .filter_map(|(k, v)| Some((k, v?)))
+        for (k, (spot, vp)) in spot_shadow_views(
+            f,
+            self.shadow_count as usize,
+            self.rain_shelter_map(f),
+            self.traced_projectors(),
+            self.celestial_atlas_slots(),
+            self.shadow_size,
+        )
+        .into_iter()
+        .enumerate()
+        .filter_map(|(k, v)| Some((k, v?)))
         {
             u.spot_vp[k] = vp.to_cols_array_2d();
             u.spot_fade[k / 4][k % 4] = 1.0 - spot.fade.clamp(0.0, 1.0);
             // the shelter map lights nothing (its light is no index)
+            if spot.light == u32::MAX - 1 {
+                u.celestial_radiance[1][3] = (k + 1) as f32;
+                continue;
+            }
             if spot.light == u32::MAX {
                 u.spot_lights[k / 4][k % 4] = RAIN_SHELTER_LIGHT;
                 continue;
@@ -10066,8 +10136,15 @@ impl Backend {
         }
         // projector shadow maps of the frame (none without shadows)
         let shelter_map = self.rain_shelter_map(f);
-        let spot_vp: [Option<Mat4>; SPOT_SHADOWS] =
-            spot_shadow_views(f, self.shadow_count as usize, shelter_map, self.traced_projectors()).map(|v| v.map(|(_, m)| m));
+        let spot_vp: [Option<Mat4>; SPOT_SHADOWS] = spot_shadow_views(
+            f,
+            self.shadow_count as usize,
+            shelter_map,
+            self.traced_projectors(),
+            self.celestial_atlas_slots(),
+            self.shadow_size,
+        )
+        .map(|v| v.map(|(_, m)| m));
         for (i, m) in cascades.iter().copied().map(Some).chain(spot_vp).enumerate() {
             let Some(m) = m else { continue };
             let u = ShadowU {
@@ -10183,7 +10260,7 @@ impl Backend {
                 fu.proj * fu.view,
                 fu.camera_pos,
                 f.sun_dir,
-                traced_light_up(f.sun_dir),
+                traced_light_up(f.sun_dir) || (f.sky.enhanced_eep && f.sky.celestial[0].area > 0.0),
                 self.contact_now,
                 self.settings.rt_tuning.sun_softness,
             );
@@ -11327,7 +11404,7 @@ impl Backend {
                 clip_from_world: rt_clip_from_world,
                 camera: fu_camera,
                 sun_dir: f.sun_dir,
-                sun_up: traced_light_up(f.sun_dir),
+                sun_up: traced_light_up(f.sun_dir) || (f.sky.enhanced_eep && f.sky.celestial[0].area > 0.0),
                 sun_color: fu_sun_color,
                 sky_zenith: fu_sky[0],
                 sky_horizon: fu_sky[1],
@@ -12173,7 +12250,7 @@ impl Backend {
                         clip_from_world: rt_clip_from_world,
                         camera: fu_camera,
                         sun_dir: f.sun_dir,
-                        sun_up: traced_light_up(f.sun_dir),
+                        sun_up: traced_light_up(f.sun_dir) || (f.sky.enhanced_eep && f.sky.celestial[0].area > 0.0),
                         sun_color: fu_sun_color,
                         sky_zenith: fu_sky[0],
                         sky_horizon: fu_sky[1],

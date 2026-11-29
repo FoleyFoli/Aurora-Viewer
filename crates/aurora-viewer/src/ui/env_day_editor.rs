@@ -1,5 +1,6 @@
 //! Native EEP tracks and their interpolated sky, with inventory and land editing contexts.
 mod key_actions;
+mod planner;
 mod timeline;
 use crate::world::env_day_edit::sky_tools::SkyTool;
 
@@ -98,9 +99,10 @@ pub struct DayEditorUi {
     pub rights: Rights,
     pub dirty: bool,
     pending_tool: Option<SkyTool>,
+    planner: planner::Planner,
     undo: Vec<TrackUndo>,
     compare: usize,
-    curve_cache: Option<(usize, Vec<[f32; 2]>)>,
+    curve_cache: Option<(usize, Vec<timeline::Sample>)>,
     frame_drag_edit: bool,
     pub loading: Option<Uuid>,
     pub saving: Option<Uuid>,
@@ -191,6 +193,7 @@ impl DayEditorUi {
         self.opening = Some(doc.day());
         self.key_prompt = None;
         self.key_saving = None;
+        self.planner = planner::Planner::default();
         self.curve_cache = None;
         self.doc = Some(doc);
         self.item = item;
@@ -220,6 +223,7 @@ impl DayEditorUi {
     pub fn start_loading(&mut self, item: Uuid) {
         self.key_prompt = None;
         self.key_saving = None;
+        self.planner = planner::Planner::default();
         self.pending_tool = None;
         self.undo.clear();
         self.open = true;
@@ -278,6 +282,7 @@ impl DayEditorUi {
     /// The day as rendered (cached).
     pub fn rendered(&mut self) -> Option<&DayCycle> {
         if self.rendered.is_none() {
+            self.planner.invalidate();
             self.curve_cache = None;
             self.rendered = self.doc.as_ref().map(DayDoc::day);
         }
@@ -288,6 +293,7 @@ impl DayEditorUi {
     pub fn shown(&mut self) -> Option<(SkyFrame, WaterFrame)> {
         let (pos, sky_track) = (self.pos, self.sky_track);
         self.rendered()?;
+        self.ensure_orbit();
         let (doc, day) = (self.doc.as_ref()?, self.rendered.as_ref()?);
         let (mut sky, water) = doc.frames_at(day, pos, sky_track);
         if self.frame_key == self.selected.map(|index| (self.track, index))
@@ -297,6 +303,11 @@ impl DayEditorUi {
             && let Some(frame) = &self.frame.doc
         {
             sky = frame.sky();
+        }
+        if let Some(fit) = self.orbit_plot() {
+            let [sun, moon] = fit.rotations(pos);
+            sky.sun_rotation = sun;
+            sky.moon_rotation = moon;
         }
         Some((sky, water))
     }
@@ -331,6 +342,14 @@ impl DayEditorUi {
     }
 
     pub fn select_track(&mut self, t: usize) {
+        if self.track != t.min(TRACKS - 1) {
+            self.planner.invalidate();
+            self.planner.proposed = false;
+            self.curve_cache = None;
+            if t == TRACK_WATER {
+                self.planner.open = false;
+            }
+        }
         self.track = t.min(TRACKS - 1);
         if self.track != TRACK_WATER {
             self.sky_track = self.track;
@@ -553,13 +572,26 @@ impl DayEditorUi {
                 .line_segment([rail_rect.right_top(), rail_rect.right_bottom()], (1., p.raised));
             let mut panels = body.new_child(egui::UiBuilder::new().id_salt("day_inspector").max_rect(content));
             panels.set_clip_rect(content.intersect(body.clip_rect()));
+            if self.track != TRACK_WATER {
+                self.orbit_mode_bar(&mut panels, p, &mut out);
+            }
+            self.ensure_orbit();
             self.timeline(&mut panels, p, &mut out);
-            self.track_row(&mut panels, p, inv, &mut out);
-            self.frame_row(&mut panels, p, inv, &mut out);
-            self.transition(&mut panels, p, &mut out);
-            widgets::divider(&mut panels, p);
-            let height = panels.available_height().max(42.);
-            self.frame_panels(&mut panels, p, images, height, &mut out);
+            if self.planner.open && self.track != TRACK_WATER {
+                egui::ScrollArea::vertical()
+                    .id_salt("day-orbit-panel")
+                    .auto_shrink([false, false])
+                    .show(&mut panels, |ui| {
+                        self.planner_controls(ui, p, &mut out);
+                    });
+            } else {
+                self.track_row(&mut panels, p, inv, &mut out);
+                self.frame_row(&mut panels, p, inv, &mut out);
+                self.transition(&mut panels, p, &mut out);
+                widgets::divider(&mut panels, p);
+                let height = panels.available_height().max(42.);
+                self.frame_panels(&mut panels, p, images, height, &mut out);
+            }
             foot.show(ui, |ui| {
                 widgets::divider(ui, p);
                 self.footer(ui, p, access, &mut out);
@@ -989,6 +1021,10 @@ impl DayEditorUi {
                         out.push(DayAction::Closed);
                         return;
                     }
+                }
+                if self.planner.open && self.planner.proposed {
+                    ui.weak(aurora_i18n::tr!("ui-orbit-apply-first"));
+                    return;
                 }
                 let idle = self.saving.is_none();
                 let save = idle && can_inventory && self.rights.modify && self.rights.save && self.item.is_some();

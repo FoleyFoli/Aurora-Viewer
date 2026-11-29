@@ -469,12 +469,16 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     col += (sky_stars(d, col, foot) * (1.0 - hidden) + aurora_sky(d)) * cover;
     if (frame.tex_slots.y == 0u) {
         let mu = dot(d, sd);
-        let disk = smoothstep(0.99955, 0.9997, mu) * select(clamp(sd.z * 10.0 + 1.0, 0.0, 1.0), 1.0, enhanced_eep());
+        var disk = smoothstep(0.99955, 0.9997, mu) * clamp(sd.z * 10.0 + 1.0, 0.0, 1.0);
         var solar_color = frame.sun_color.rgb;
         if (enhanced_eep()) {
-            // The light slot can already belong to the Moon. The Sun's own
-            // colour and transmission still set its independently visible disk.
-            solar_color = srgb_to_linear(frame.sky_sunlight.rgb * exp(-a.light_atten / max(sd.z, 0.05))) * 3.0;
+            // When artwork is unavailable, use the Sun's own unoccluded beam
+            // and apparent radius. Scene depth clips the disc at the waterline.
+            let i = u32(frame.celestial_radiance[0].w);
+            let radius = frame.celestial_axis[i].w;
+            let edge = max(1.0 - cos(radius), 1e-7);
+            disk = smoothstep(1.0 - edge, 1.0 - edge * (2.0/3.0), mu);
+            solar_color = frame.celestial_beam[i].rgb * 3.0;
         }
         col += solar_color * disk * 6.0 * cover;
     }
@@ -1016,7 +1020,7 @@ fn terrain_color(in: TerrainOut) -> vec3<f32> {
         // a classic sky's `sh` is not lifted: `sun_shadow` leaves that to
         // `classic_shadowed`, so the caustics lift it here)
         let local = ll_local_diffuse(albedo, n, in.world_pos, in.clip.xy);
-        let hazed = ll_haze(ll_classic_sun_ambient(albedo, n, sh, in.clip.xy, a) * ll_final_scale() + local + wet_light + albedo*water_caustic_light(in.world_pos,n)*shadow_lift(sh), a);
+        let hazed = ll_haze(ll_classic_sun_ambient(albedo, n, in.world_pos, sh, in.clip.xy, a) * ll_final_scale() + local + wet_light + albedo*water_caustic_light(in.world_pos,n)*shadow_lift(sh), a);
         var color=water_scene_lit(hazed,local*a.atten,in.world_pos);
         if(water_fogs_source(in.world_pos)){color=apply_fog(color,in.world_pos);}
         return light_tiles_checked(debug_view(color, in.world_pos, n, dist, in.clip.xy), in.world_pos, in.clip.xy);

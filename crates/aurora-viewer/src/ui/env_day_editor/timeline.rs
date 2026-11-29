@@ -1,5 +1,32 @@
 //! Timeline samples the same per-track EEP interpolation as the world.
+mod horizon;
+mod sky_ribbon;
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Sample {
+    time: f32,
+    elevation: [f32; 2],
+}
+
+/// Distinct rising and setting crossings of the native solar path. An imported
+/// track can legitimately cross either threshold several times in one day.
+fn crossings(points: &[Sample]) -> Vec<(usize, f32)> {
+    let mut events = Vec::new();
+    for pair in points.windows(2) {
+        let [a, b] = [pair[0], pair[1]];
+        for (threshold, rising, setting) in [(-6., 0, 3), (0., 1, 2)] {
+            let za = a.elevation[0];
+            let zb = b.elevation[0];
+            if (za < threshold) != (zb < threshold) {
+                let fraction = (threshold - za) / (zb - za);
+                events.push((if za < zb { rising } else { setting }, a.time + fraction * (b.time - a.time)));
+            }
+        }
+    }
+    events
+}
+
 use crate::world::env_day_edit::sky_tools::interval;
 use aurora_i18n::tr;
 
@@ -71,26 +98,36 @@ impl DayEditorUi {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
         let sky_track = self.doc.as_ref().map_or(TRACK_GROUND, |d| d.effective_sky(self.sky_track));
         let pos = self.pos;
-        let Some(day) = self.rendered() else { return };
-        let now = day.sky_at(pos, sky_track - 1);
-        if self.curve_cache.as_ref().is_none_or(|(t, _)| *t != sky_track) {
-            let day = self.rendered.as_ref().unwrap();
-            let samples = (0..=128)
-                .map(|i| {
-                    let s = day.sky_at(i as f32 / 128., sky_track - 1);
-                    [altitude(&s, false), altitude(&s, true)]
-                })
-                .collect();
-            self.curve_cache = Some((sky_track, samples));
+        if self.rendered().is_none() {
+            return;
         }
-
+        let cache_track = sky_track + if self.orbit_plot().is_some() { TRACKS } else { 0 };
+        if self.curve_cache.as_ref().is_none_or(|(tag, _)| *tag != cache_track) {
+            let actual = &self.rendered.as_ref().unwrap().sky_tracks[sky_track - 1];
+            let mut times: Vec<_> = (0..=240).map(|i| i as f32 / 240.).collect();
+            if let Some(fit) = self.orbit_plot() {
+                times.extend(fit.keys.iter().map(|k| k.0));
+            } else {
+                times.extend(actual.iter().map(|k| k.0));
+            }
+            times.sort_by(f32::total_cmp);
+            times.dedup_by(|a, b| *a == *b);
+            self.curve_cache = Some((
+                cache_track,
+                times
+                    .into_iter()
+                    .map(|time| Sample {
+                        time,
+                        elevation: self.plot_elevations(time, sky_track),
+                    })
+                    .collect(),
+            ));
+        }
+        let now = self.plot_elevations(pos, sky_track);
         ui.horizontal_wrapped(|ui| {
             ui.strong(tr!("ui-eep-day-timeline"));
-            ui.colored_label(p.amber, format!("{} {:+.1}°", tr!("ui-environment-sun"), altitude(&now, false)));
-            ui.colored_label(
-                p.indigo_light,
-                format!("{} {:+.1}°", tr!("ui-environment-moon"), altitude(&now, true)),
-            );
+            ui.colored_label(p.amber, format!("{} {:+.1}°", tr!("ui-environment-sun"), now[0]));
+            ui.colored_label(p.indigo_light, format!("{} {:+.1}°", tr!("ui-environment-moon"), now[1]));
             let mut minute = (pos * 1440.0).round();
             let response = ui.add(
                 egui::DragValue::new(&mut minute)
@@ -108,24 +145,37 @@ impl DayEditorUi {
                 response.on_hover_text(day::time_label(pos, self.day_length));
             }
         });
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 140.), Sense::click_and_drag());
+        let width = ui.available_width();
+        if width < 64. {
+            return;
+        }
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 174.), Sense::click_and_drag());
         let resp = resp.on_hover_text(tr!("ui-day-editor-timeline-tip"));
-        let g = egui::Rect::from_min_max(rect.left_top() + egui::vec2(29., 6.), rect.right_bottom() - egui::vec2(6., 34.));
-        let lane = egui::Rect::from_min_max(egui::pos2(g.left(), g.bottom() + 16.), egui::pos2(g.right(), rect.bottom() - 1.));
+        let g = egui::Rect::from_min_max(rect.left_top() + egui::vec2(36., 46.), rect.right_bottom() - egui::vec2(10., 33.));
+        let ribbon = egui::Rect::from_min_max(egui::pos2(g.left(), rect.top() + 2.), egui::pos2(g.right(), g.top() - 7.));
+        let lane = egui::Rect::from_min_max(egui::pos2(g.left(), g.bottom() + 18.), egui::pos2(g.right(), rect.bottom() - 2.));
         let x = |t: f32| g.left() + t * g.width();
         let y = |v: f32| g.center().y - v / 90. * g.height() * 0.5;
         let t_at = |px: f32| ((px - g.left()) / g.width().max(1.)).clamp(0., 1.);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3., p.field);
-        let font = egui::FontId::proportional(10.);
+        let font = egui::FontId::proportional(11.);
+        let points = &self.curve_cache.as_ref().unwrap().1;
+        sky_ribbon::ribbon(&painter, ribbon, points);
+        painter.text(
+            egui::pos2(g.left() - 5., ribbon.center().y),
+            egui::Align2::RIGHT_CENTER,
+            tr!("ui-environment-sky"),
+            font.clone(),
+            p.muted,
+        );
         for deg in [-90, 0, 90] {
-            let gy = y(deg as f32);
             painter.line_segment(
-                [egui::pos2(g.left(), gy), egui::pos2(g.right(), gy)],
+                [egui::pos2(g.left(), y(deg as f32)), egui::pos2(g.right(), y(deg as f32))],
                 (1., if deg == 0 { p.muted } else { p.raised }),
             );
             painter.text(
-                egui::pos2(g.left() - 3., gy.clamp(rect.top() + 6., rect.bottom() - 6.)),
+                egui::pos2(g.left() - 4., y(deg as f32)),
                 egui::Align2::RIGHT_CENTER,
                 format!("{deg}°"),
                 font.clone(),
@@ -144,27 +194,21 @@ impl DayEditorUi {
             };
             painter.text(egui::pos2(x(t), g.bottom() + 1.), align, clock(t), font.clone(), p.muted);
         }
-        if let Some((_, points)) = &self.curve_cache {
-            for (body, color) in [(0, p.amber), (1, p.indigo_light)] {
-                let line: Vec<_> = points
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| egui::pos2(x(i as f32 / (points.len() - 1) as f32), y(v[body])))
-                    .collect();
-                if body == 0 {
-                    painter.add(egui::Shape::line(line, egui::Stroke::new(1.7, color)));
-                } else {
-                    for pair in line.chunks(4) {
-                        if pair.len() > 1 {
-                            painter.add(egui::Shape::line(pair.to_vec(), egui::Stroke::new(1.8, color)));
-                        }
-                    }
-                }
+        for (body, color) in [(0, p.amber), (1, p.indigo_light)] {
+            let line: Vec<_> = points.iter().map(|s| egui::pos2(x(s.time), y(s.elevation[body]))).collect();
+            if body == 0 {
+                painter.add(egui::Shape::line(line, egui::Stroke::new(1.8, color)));
+            } else {
+                painter.extend(egui::Shape::dashed_line(&line, egui::Stroke::new(1.8, color), 6., 3.));
             }
         }
         painter.rect_filled(lane, 2., p.raised);
+        let handles = self.orbit_handles();
+        let proposed = self.orbit_plot().is_some() || handles.is_some();
+        let crossings = if handles.is_none() { crossings(points) } else { Vec::new() };
         let frames: Vec<_> = self.doc.as_ref().unwrap().tracks[self.track].iter().map(|k| k.0).collect();
-        let can = self.rights.modify;
+        let added = self.orbit_plot().map(|f| f.added.clone()).unwrap_or_default();
+        let can = self.rights.modify && !proposed;
         if resp.drag_started() || resp.clicked() {
             self.playing = None;
             resp.request_focus();
@@ -251,10 +295,133 @@ impl DayEditorUi {
         if let Some(d) = self.drag.filter(|d| d.copy) {
             diamond(&painter, egui::pos2(x(d.pos), lane.center().y), p.violet_light);
         }
+        for time in added {
+            let c = egui::pos2(x(time), lane.center().y);
+            let corners = [egui::vec2(0., -3.6), egui::vec2(3.6, 0.), egui::vec2(0., 3.6), egui::vec2(-3.6, 0.)];
+            painter.add(egui::Shape::closed_line(corners.map(|v| c + v).to_vec(), (1.2, p.violet_light)));
+        }
         let px = x(self.pos);
-        painter.line_segment([egui::pos2(px, g.top()), egui::pos2(px, lane.bottom())], (1., p.violet_light));
-        painter.circle_filled(egui::pos2(px, y(altitude(&now, false))), 3.5, p.amber);
-        painter.circle_stroke(egui::pos2(px, y(altitude(&now, true))), 4.5, (1.8, p.indigo_light));
+        painter.line_segment([egui::pos2(px, ribbon.top()), egui::pos2(px, lane.bottom())], (1., p.violet_light));
+        let now = self.plot_elevations(self.pos, sky_track);
+        let spread = if (y(now[0]) - y(now[1])).abs() < 17. && g.width() >= 34. {
+            8.5
+        } else {
+            0.
+        };
+        // Keep the pair inside the graph at both midnight endpoints. Clamping
+        // each body separately would cover one glyph with the other there.
+        let pair_x = px.clamp(g.left() + 8.5 + spread, g.right() - 8.5 - spread);
+        for (i, color) in [(1, p.indigo_light), (0, p.amber)] {
+            let center = egui::pos2(pair_x + if i == 0 { spread } else { -spread }, y(now[i]));
+            painter.line_segment([egui::pos2(px, y(now[i])), center], (1., color));
+            sky_ribbon::body_mark(&painter, center, i == 1, color, p.field);
+        }
+        if self.track != TRACK_WATER {
+            let (rows, _) = ui.allocate_exact_size(egui::vec2(width, 37.), Sense::hover());
+            self.timing_lanes(ui, p, rows, g, handles, &crossings, out);
+        }
+    }
+
+    fn plot_elevations(&self, t: f32, track: usize) -> [f32; 2] {
+        if let Some(fit) = self.orbit_plot() {
+            return fit.directions(t).map(|v| v.z.clamp(-1., 1.).asin().to_degrees());
+        }
+        let sky = self.rendered.as_ref().unwrap().sky_at(t, track - 1);
+        [altitude(&sky, false), altitude(&sky, true)]
+    }
+
+    fn timing_lanes(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        rows: egui::Rect,
+        graph: egui::Rect,
+        handles: Option<[f32; 4]>,
+        crossings: &[(usize, f32)],
+        out: &mut Vec<DayAction>,
+    ) {
+        let events = handles.map(|hs| hs.into_iter().enumerate().collect::<Vec<_>>());
+        let events = events.as_deref().unwrap_or(crossings);
+        let painter = ui.painter_at(rows);
+        let x = |t: f32| graph.left() + t * graph.width();
+        let row = |i: usize| if matches!(i, 1 | 2) { 0 } else { 1 };
+        let mut points = events.to_vec();
+        points.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut last_right = [rows.left(); 2];
+        for (j, (i, time)) in points.iter().copied().enumerate() {
+            let lane = row(i);
+            let xx = x(time);
+            let yy = rows.top() + 9. + 18. * lane as f32;
+            let center = egui::pos2(xx, yy);
+            let color = if lane == 0 { p.amber } else { p.violet_light };
+            if lane == 0 {
+                painter.circle_filled(center, 3.8, color);
+            } else {
+                painter.circle_stroke(center, 3.8, (1.6, color));
+            }
+            let name = match i {
+                0 => tr!("ui-eep-ribbon-dawn"),
+                1 => tr!("ui-environment-sunrise"),
+                2 => tr!("ui-bars-sunset"),
+                _ => tr!("ui-eep-ribbon-dusk"),
+            };
+            let title = format!("{name} {}", clock(time));
+            let font = egui::FontId::proportional(11.);
+            let galley = painter.layout_no_wrap(title.clone(), font, color);
+            let next = points[j + 1..]
+                .iter()
+                .find(|e| row(e.0) == lane)
+                .map_or(graph.right() + 6., |e| x(e.1) - 6.);
+            let w = galley.size().x;
+            let start = if xx + 7. + w <= next {
+                Some(xx + 7.)
+            } else if xx - 7. - w >= last_right[lane] {
+                Some(xx - 7. - w)
+            } else {
+                None
+            };
+            if let Some(start) = start.filter(|s| *s >= last_right[lane] && *s >= rows.left() && *s + w <= rows.right()) {
+                painter.galley(egui::pos2(start, yy - galley.size().y * 0.5), galley, color);
+                last_right[lane] = start + w + 4.;
+            }
+            last_right[lane] = last_right[lane].max(xx + 6.);
+            let area = egui::Rect::from_center_size(center, egui::vec2(18., 17.));
+            let sense = if handles.is_some() {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            };
+            // Proposed handles keep the same identity when dragged across midnight.
+            // Imported curves may cross each threshold more than once.
+            let occurrence = if handles.is_some() { 0 } else { j };
+            let response = ui
+                .interact(area, ui.scope_id().with(("orbit_time_handle", self.track, i, occurrence)), sense)
+                .on_hover_text(title);
+            if handles.is_some() {
+                let response = response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                let mut new_time = None;
+                if response.dragged()
+                    && let Some(pt) = response.interact_pointer_pos()
+                {
+                    new_time = Some(((pt.x - graph.left()) / graph.width()).clamp(0., 1.));
+                }
+                if response.has_focus() {
+                    let n = ui.input(|k| {
+                        (k.key_pressed(egui::Key::ArrowRight) as i32 - k.key_pressed(egui::Key::ArrowLeft) as i32)
+                            * if k.modifiers.shift { 10 } else { 1 }
+                    });
+                    if n != 0 {
+                        new_time = Some((time + n as f32 / 1440.).rem_euclid(1.));
+                    }
+                }
+                if let Some(t) = new_time {
+                    self.playing = None;
+                    self.move_orbit_handle(i, t);
+                    out.push(DayAction::Changed);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
     }
 
     pub(super) fn transition(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
@@ -415,3 +582,6 @@ fn compare_value(i: usize, s: &SkyFrame) -> String {
         _ => String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests;
