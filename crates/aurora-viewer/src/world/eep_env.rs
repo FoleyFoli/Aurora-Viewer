@@ -396,6 +396,8 @@ pub struct EnvSelector {
     /// ENV_EDIT (setEnvironment(ENV_EDIT, sky or water)): the edited half,
     /// the other one frozen at what was shown when the editor opened.
     edit: Option<(SkyFrame, WaterFrame)>,
+    /// A local renderer choice for ENV_EDIT. No settings asset carries it.
+    edit_enhanced_lighting: Option<bool>,
     /// The photo's own light over the local environment (`eep_photo`).
     photo: PhotoLayer,
     /// What experience environment controllers pushed (`eep_push`).
@@ -499,6 +501,17 @@ impl EnvSelector {
     /// beneath, with the default transition.
     pub fn clear_edit(&mut self) {
         self.edit = None;
+        self.edit_enhanced_lighting = None;
+    }
+
+    pub fn preview_lighting(&mut self, enhanced: bool) {
+        if self.edit.is_some() {
+            self.edit_enhanced_lighting = Some(enhanced);
+        }
+    }
+
+    pub fn enhanced_lighting(&self, preference: bool) -> bool {
+        self.edit_enhanced_lighting.unwrap_or(preference)
     }
 
     #[cfg(test)]
@@ -1881,6 +1894,24 @@ pub(super) mod tests {
         assert!((sel.frame(&high(1.0)).0.gamma - 1.0).abs() < 1e-6);
         assert!((sel.frame(&high(3.5)).0.gamma - 1.5).abs() < 1e-5);
         assert!((sel.frame(&high(6.0)).0.gamma - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lighting_preview_is_local_to_the_edit_slot() {
+        let mut sel = EnvSelector::default();
+        sel.preview_lighting(true);
+        assert!(!sel.enhanced_lighting(false));
+        sel.set_edit(SkyFrame::default(), WaterFrame::default());
+        assert!(sel.enhanced_lighting(true));
+        sel.preview_lighting(false);
+        sel.set_edit_sky(SkyFrame::default());
+        assert!(!sel.enhanced_lighting(true));
+        sel.preview_lighting(true);
+        sel.set_edit(SkyFrame::default(), WaterFrame::default());
+        assert!(sel.enhanced_lighting(false));
+        sel.clear_edit();
+        assert!(!sel.enhanced_lighting(false));
+        assert!(sel.enhanced_lighting(true));
     }
 
     #[test]

@@ -12669,6 +12669,9 @@ impl App {
                 &sky_frame,
                 crate::world::env::colored_ambient_now(self.settings.colored_sky_ambient),
             );
+        if self.eep_enhanced_lighting() {
+            env = env.with_eep_twilight(&sky_frame);
+        }
         if studio_view.is_some() && self.avatar_studio.lighting == crate::avatar_studio::Lighting::Studio {
             env = Environment::from_eep(
                 &crate::world::eep::SkyFrame::with_sun(

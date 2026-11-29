@@ -1513,6 +1513,8 @@ pub struct SkyParams {
     /// shading paths read it (common.wgsl
     /// `colored_sky_ambient`), the HDR one gets it in the hemisphere colours.
     pub colored_ambient: bool,
+    /// Solar twilight is independent of the ground-level directional light.
+    pub enhanced_eep: bool,
     /// True sun / moon directions (for their discs).
     pub sun_dir: Vec3,
     pub moon_dir: Vec3,
@@ -1570,6 +1572,7 @@ impl Default for SkyParams {
             classic: true,
             no_post: true,
             colored_ambient: false,
+            enhanced_eep: false,
             sun_dir: sun,
             moon_dir: -sun,
             sun_scale: 1.0,

@@ -73,7 +73,7 @@ struct Frame {
     tex_slots: vec4<u32>,       // cloud, sun, moon, water normal map
     sky_ll: vec4<f32>,          // x classic sky (1 = no reflection probe ambiance), y distance multiplier, z 1 = PBR materials' occlusion applied, w 1 = specular occlusion from GTAO's bent normal (in ao_tex.gba)
     sky_obj_light: vec4<f32>,   // rgb sun / moon color lighting objects (mSunDiffuse, max component <= 1), w colored sky ambient
-    sky_optics: vec4<f32>,      // x moisture level (rainbow), y droplet radius, z ice level (22° halo)
+    sky_optics: vec4<f32>,      // x moisture level (rainbow), y droplet radius, z ice level (22° halo), w enhanced EEP
     sky_optics_tex: vec4<u32>,  // x rainbow texture slot, y halo texture slot (0: none)
     // night sky (stars.rs StarFrame): region directions of the catalogue's
     // axes; w: catalogue (-1 none), Milky Way strength, 0
@@ -1057,6 +1057,16 @@ fn dome_point(d: vec3<f32>) -> vec3<f32> {
     return d * t;
 }
 
+fn enhanced_eep() -> bool {
+    return frame.sky_optics.w > 0.5;
+}
+
+// Upper air and cloud tops still see the Sun when its disk leaves the
+// ground. Keep a finite grazing path, while the real direction drives glow.
+fn sky_illumination_height(z: f32) -> f32 {
+    return select(z, max(z, 0.05), enhanced_eep());
+}
+
 fn atmos_eval(dir: vec3<f32>, for_clouds: bool) -> Atmos {
     let d = normalize(dir);
     var rel = dome_point(d) + vec3<f32>(0.0, 0.0, 50.0);
@@ -1088,7 +1098,7 @@ fn atmos_eval(dir: vec3<f32>, for_clouds: bool) -> Atmos {
     var combined_haze = max(abs(blue_density) + vec3<f32>(abs(haze_density)), vec3<f32>(1e-6));
     let blue_weight = blue_density / combined_haze;
     let haze_weight = haze_density / combined_haze;
-    let off_axis = 1.0 / max(1e-6, max(0.0, rel_norm.z) + lightnorm.z);
+    let off_axis = 1.0 / max(1e-6, max(0.0, rel_norm.z) + sky_illumination_height(lightnorm.z));
     sunlight *= exp(-light_atten * off_axis);
     let density_dist = rel_len * density_multiplier;
     combined_haze = exp(-combined_haze * density_dist);
@@ -1103,8 +1113,11 @@ fn atmos_eval(dir: vec3<f32>, for_clouds: bool) -> Atmos {
     // haze colour, rainbow and halo still use rel_norm).
     var haze_glow = max(1.0 - dot(d, lightnorm), 0.001);
     haze_glow *= glow.x;
+    if (enhanced_eep()) { haze_glow = max(haze_glow, 0.001); }
     haze_glow = pow(haze_glow, glow.z);
-    if (for_clouds) {
+    if (enhanced_eep()) {
+        haze_glow = (haze_glow + 0.25) * glow_factor;
+    } else if (for_clouds) {
         haze_glow *= glow_factor;
         haze_glow = select(haze_glow + 0.25, 0.0, glow_factor < 1.0);
     } else {
@@ -1226,7 +1239,7 @@ fn sky_clouds(dir: vec3<f32>) -> vec4<f32> {
     }
     // cloud lighting
     let cloud_color = frame.sky_cloud_color.rgb;
-    let off_axis = 1.0 / max(1e-6, ln.z * 2.0);
+    let off_axis = 1.0 / max(1e-6, sky_illumination_height(ln.z) * 2.0);
     let sun_c = frame.sky_sunlight.rgb * exp(-a.light_atten * off_axis);
     let col_sun = (sun_c * a.haze_glow) * cloud_color * a.combined_haze;
     let col_amb = a.tmp_ambient * cloud_color * a.combined_haze + a.below * (vec3<f32>(1.0) - a.combined_haze);
@@ -2892,7 +2905,8 @@ struct LLAtmos {
 
 // calcAtmosphericVars: `rel` = point minus camera (world, z up).
 fn ll_atmos(rel_in: vec3<f32>) -> LLAtmos {
-    return ll_atmos_core(rel_in, vec3<f32>(0.0, 0.0, 1.0), frame.sky_light.xyz, frame.sun_dir.xyz);
+    let haze_light = select(frame.sun_dir.xyz, frame.sky_light.xyz, enhanced_eep());
+    return ll_atmos_core(rel_in, vec3<f32>(0.0, 0.0, 1.0), frame.sky_light.xyz, haze_light);
 }
 
 // calcAtmosphericVars as hazeF.glsl runs it over a surface: the point in
@@ -2911,7 +2925,7 @@ fn ll_atmos_eye(rel_world: vec3<f32>) -> LLAtmos {
         ll_eye_axes(rel_world, right, up, forward),
         vec3<f32>(0.0, 1.0, 0.0),
         vec3<f32>(ln.y, ln.z, ln.x),
-        ll_eye_axes(frame.sun_dir.xyz, right, up, forward),
+        ll_eye_axes(select(frame.sun_dir.xyz, ln, enhanced_eep()), right, up, forward),
     );
 }
 
@@ -2944,17 +2958,26 @@ fn ll_atmos_core(rel_in: vec3<f32>, up_axis: vec3<f32>, glow_norm: vec3<f32>, gl
     let combined = max(blue_density + vec3<f32>(haze_density), vec3<f32>(1e-6));
     let blue_weight = blue_density / combined;
     let haze_weight = vec3<f32>(haze_density) / combined;
-    sunlight *= exp(-light_atten * (1.0 / max(1e-6, lightnorm.z)));
+    // Enhanced ground light already carries its own slant transmittance.
+    var air_light = sunlight;
+    if (enhanced_eep()) {
+        // Light scattered towards the eye still comes from the Sun after sunset.
+        air_light = frame.sky_sunlight.rgb * exp(-light_atten / sky_illumination_height(lightnorm.z));
+    } else {
+        sunlight *= exp(-light_atten * (1.0 / max(1e-6, lightnorm.z)));
+        air_light = sunlight;
+    }
     let density_dist = rel_pos_len * density_multiplier;
     let atten = exp(-combined * density_dist * frame.sky_ll.y);
     var haze_glow = dot(rel_pos_norm, glow_norm);
     haze_glow *= max(0.0, dot(glow_light, rel_pos_norm));
     haze_glow = max(1.0 - haze_glow, 0.001) * frame.sky_glow.x;
+    if (enhanced_eep()) { haze_glow = max(haze_glow, 0.001); }
     haze_glow = clamp(pow(haze_glow, frame.sky_glow.z), -100000.0, 100000.0) + 0.25;
     haze_glow *= frame.sky_light.w;
     let amb = frame.sky_ambient.rgb;
     let tmp_ambient = amb + (vec3<f32>(1.0) - amb) * cloud_shadow * 0.5;
-    let cs = sunlight * (1.0 - cloud_shadow);
+    let cs = air_light * (1.0 - cloud_shadow);
     var additive = frame.sky_blue_horizon.rgb * blue_weight * (cs + tmp_ambient)
         + frame.sky_blue_horizon.w * haze_weight * (cs * haze_glow + tmp_ambient);
     var o: LLAtmos;
@@ -2981,7 +3004,8 @@ fn colored_sky_ambient() -> bool {
 // ambientLighting: a touch of light opposite the sun.
 fn ll_ambient_lighting(n: vec3<f32>) -> f32 {
     let a = min(abs(dot(n, frame.sun_dir.xyz)), 1.0) * 0.5;
-    return 1.0 - a * a;
+    let strength = select(1.0, clamp(max(max(frame.sky_obj_light.r, frame.sky_obj_light.g), frame.sky_obj_light.b), 0.0, 1.0), enhanced_eep());
+    return 1.0 - a * a * strength;
 }
 
 // hazeF.glsl applied to a lit color.

@@ -78,6 +78,15 @@ fn environment(cx: &mut Cx) {
             let legacy = cx.s.night_sky != NightSky::Real;
             cx.subs(legacy, night_sky_rows);
         }
+        cx.experimental().choice(
+            tr!("ui-eep-lighting"),
+            tr!("ui-eep-lighting-help"),
+            &field!(enhanced_eep_lighting),
+            &[
+                (false, tr!("ui-eep-lighting-legacy"), false),
+                (true, tr!("ui-eep-lighting-enhanced"), true),
+            ],
+        );
         // an Aurora difference, also listed in Preferences › Aurora
         cx.experimental().toggle(
             tr!("ui-options-colored-sky-ambient"),

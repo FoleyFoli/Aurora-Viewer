@@ -139,7 +139,10 @@ impl App {
         self.day_editor.extended = self.extended_environment();
         let access = self.env_editor_access();
         self.day_editor.beacons = [self.settings.sun_beacon, self.settings.moon_beacon];
-        let actions = self.day_editor.show(ctx, p, &self.world.inventory, &self.ui_images, access);
+        let enhanced = self.eep_enhanced_lighting();
+        let actions = self
+            .day_editor
+            .show(ctx, p, &self.world.inventory, &self.ui_images, access, enhanced);
         if self.day_editor.open {
             self.set_env_beacons(self.day_editor.beacons);
         }
@@ -172,6 +175,10 @@ impl App {
                 DayAction::Commit if !self.day_editor.commit_lost => self.day_editor_commit(),
                 DayAction::Commit => {}
                 DayAction::Changed => self.show_day_edit(),
+                DayAction::PreviewLighting(enhanced) => {
+                    self.show_day_edit();
+                    self.world.eep.preview_lighting(enhanced);
+                }
                 DayAction::LoadFrame(item) | DayAction::LoadTrack(item) => {
                     let purpose = if matches!(action, DayAction::LoadFrame(_)) {
                         DayFetch::Frame

@@ -139,6 +139,8 @@ pub struct Params {
     pub extinction: f32,
     /// Hash of what the weather map is made of ([`weather_key`]).
     pub weather_key: u64,
+    /// Changing the preview renderer invalidates clouds coloured by the previous sky.
+    pub enhanced_eep: bool,
     /// The radius of the planet the layer lies around (km): planet
     /// curvature's (curvature.rs), the Earth's when the world is flat.
     pub planet_km: f32,
@@ -185,6 +187,7 @@ impl Params {
             curved: f.curvature.is_some(),
             tile_km: tile,
             extinction: extinction(s.cloud_pos_density1.z),
+            enhanced_eep: s.enhanced_eep,
             weather_key: weather_key(
                 s.cloud_shadow,
                 s.cloud_pos_density1.z,
@@ -340,7 +343,8 @@ impl Lighting {
     /// it) tinted the same; both in the sky's sRGB-like space, made linear
     /// and scaled as the sky is.
     pub fn new(s: &crate::types::SkyParams, zenith: Vec3) -> Lighting {
-        let off_axis = 1.0 / (s.light_norm.z * 2.0).max(1e-6);
+        let light_height = if s.enhanced_eep { s.light_norm.z.max(0.05) } else { s.light_norm.z };
+        let off_axis = 1.0 / (light_height * 2.0).max(1e-6);
         let light_atten = (s.blue_density + Vec3::splat(s.haze_density * 0.25)) * s.density_multiplier * s.max_y;
         let atten = (-light_atten * off_axis).to_array().map(f32::exp);
         // The haze between the camera and the layer, at a typical view of 40
@@ -355,9 +359,11 @@ impl Lighting {
         let dist = s.max_y / sin_view * s.density_multiplier;
         let ch = Vec3::from((-combined * dist).to_array().map(f32::exp)).powf(0.5);
         let tmp_amb = s.ambient + (Vec3::ONE - s.ambient).max(Vec3::ZERO) * s.cloud_shadow * 0.5;
-        let view_axis = 1.0 / (sin_view + s.light_norm.z).max(1e-6);
+        let view_axis = 1.0 / (sin_view + light_height).max(1e-6);
         let sun_below = s.sunlight * Vec3::from((-light_atten * view_axis).to_array().map(f32::exp)) * (1.0 - s.cloud_shadow);
-        let glow = if s.sun_moon_glow_factor < 1.0 {
+        let glow = if s.enhanced_eep {
+            (s.glow.x.max(0.001).powf(s.glow.z) + 0.25) * s.sun_moon_glow_factor
+        } else if s.sun_moon_glow_factor < 1.0 {
             0.0
         } else {
             s.glow.x.max(0.0).powf(s.glow.z) * s.sun_moon_glow_factor + 0.25
@@ -463,6 +469,7 @@ pub(crate) struct Clouds {
     still: Option<((u32, u32), wgpu::TextureView)>,
     /// The history written last (index into `Sized::history`), if valid.
     latest: Option<usize>,
+    previous_enhanced_eep: bool,
     prev_vp: Mat4,
     prev_camera_km: [f64; 2],
     frame: u32,
@@ -593,6 +600,7 @@ impl Clouds {
             sized: None,
             still: None,
             latest: None,
+            previous_enhanced_eep: false,
             prev_vp: Mat4::IDENTITY,
             prev_camera_km: [0.0; 2],
             frame: 0,
@@ -775,7 +783,7 @@ impl Clouds {
         let [ox, oy] = p.offset_km();
         let moved = [0, 1].map(|i| (p.camera_km[i] - self.prev_camera_km[i]) as f32);
         let (hw, hh) = (size.0 / 2, size.1 / 2);
-        let reproject = self.latest.is_some() && still.is_none();
+        let reproject = self.latest.is_some() && still.is_none() && p.enhanced_eep == self.previous_enhanced_eep;
         let u = CloudU {
             inv_vp: p.inv_vp.to_cols_array_2d(),
             prev_vp: self.prev_vp.to_cols_array_2d(),
@@ -934,6 +942,7 @@ impl Clouds {
             entries: &[entry(0, self.uniform.as_entire_binding()), entry(15, tv(&sized.history[write]))],
         }));
         self.latest = Some(write);
+        self.previous_enhanced_eep = p.enhanced_eep;
         self.prev_vp = p.vp;
         self.prev_camera_km = p.camera_km;
     }
@@ -1370,6 +1379,7 @@ mod tests {
             tile_km: 26.25,
             extinction: 1.0,
             weather_key: 0,
+            enhanced_eep: false,
             planet_km: EARTH_KM,
             sea_below_km: 0.0,
             curved: false,

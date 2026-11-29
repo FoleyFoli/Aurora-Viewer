@@ -13,6 +13,10 @@ use aurora_net::NetCommand;
 use uuid::Uuid;
 
 impl App {
+    pub(super) fn eep_enhanced_lighting(&self) -> bool {
+        self.world.eep.enhanced_lighting(self.settings.enhanced_eep_lighting)
+    }
+
     /// "new" editors start from what is shown (onOpen without an item),
     /// with the rights of the settings shown (`Rights::of_source`).
     /// "New sky / water / day cycle…" (World.EnvPreset, Phototools): a day
@@ -167,7 +171,10 @@ impl App {
         }
         let access = self.env_editor_access();
         self.env_editor.beacons = [self.settings.sun_beacon, self.settings.moon_beacon];
-        let actions = self.env_editor.show(ctx, p, &self.world.inventory, &self.ui_images, access);
+        let enhanced = self.eep_enhanced_lighting();
+        let actions = self
+            .env_editor
+            .show(ctx, p, &self.world.inventory, &self.ui_images, access, enhanced);
         if self.env_editor.open {
             self.set_env_beacons(self.env_editor.beacons);
         }
@@ -200,6 +207,10 @@ impl App {
             }
             match action {
                 EditorAction::Changed => self.show_env_edit(),
+                EditorAction::PreviewLighting(enhanced) => {
+                    self.show_env_edit();
+                    self.world.eep.preview_lighting(enhanced);
+                }
                 EditorAction::Load(item) => self.env_editor_load(item),
                 EditorAction::Import => self.env_editor_import(),
                 EditorAction::Save => self.env_editor_save(None),

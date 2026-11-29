@@ -64,6 +64,48 @@ fn frame_type(track: usize) -> &'static str {
 }
 
 impl DayDoc {
+    /// A new, ordinary EEP day. The astronomical reference is a fixed
+    /// equinox at 42 degrees north, with solar noon at half the cycle.
+    pub fn temperate_equinox() -> Self {
+        use glam::{Quat, Vec3};
+        use std::f32::consts::{PI, TAU};
+
+        let mut day = Self {
+            map: aurora_llsd::llsd_map! { "type" => "daycycle", "name" => "Temperate Equinox" },
+            tracks: Default::default(),
+        };
+        let (sin_lat, cos_lat) = 42.0_f32.to_radians().sin_cos();
+        let pole = Vec3::new(0.0, cos_lat, sin_lat);
+        let full_moon = Quat::from_rotation_z(PI);
+        let base = SkyFrame::default();
+
+        // At sunrise +X points east. Turning the entire orientation about
+        // the celestial pole lets stock EEP slerp trace the same arc even
+        // between frames and through the midnight wrap. The extra keys
+        // near the horizon describe the changing light on the stock editor grid.
+        for position in [0.0, 0.18, 0.215, 0.25, 0.285, 0.36, 0.5, 0.64, 0.715, 0.75, 0.785, 0.82] {
+            let sun = Quat::from_axis_angle(pole, TAU * (0.25 - position));
+            let elevation = (sun * Vec3::X).z.clamp(-1.0, 1.0).asin().to_degrees();
+            let daylight = ((elevation + 12.0) / 32.0).clamp(0.0, 1.0);
+            let warmth = (1.0 - (elevation - 2.0).abs() / 12.0).max(0.0);
+            let sunlight = Vec3::new(0.20, 0.24, 0.34).lerp(Vec3::new(1.0, 0.97, 0.91), daylight);
+            let sky = SkyFrame {
+                sun_rotation: sun,
+                moon_rotation: sun * full_moon,
+                sunlight: sunlight.lerp(Vec3::new(0.91, 0.69, 0.50), warmth),
+                ambient: Vec3::new(0.07, 0.09, 0.14).lerp(Vec3::new(0.34, 0.36, 0.40), daylight),
+                blue_horizon: Vec3::new(0.14, 0.18, 0.28).lerp(base.blue_horizon, daylight),
+                star_brightness: 180.0 * (1.0 - daylight),
+                probe_ambiance: 1.0,
+                can_auto_adjust: false,
+                ..base
+            };
+            day.tracks[TRACK_GROUND].push((position, sky.settings_llsd()));
+        }
+        day.ensure_defaults();
+        day
+    }
+
     /// A day cycle settings map (LLSettingsDay::initialize): keys naming a
     /// missing or mistyped frame are dropped, positions clamped to the day.
     pub fn from_llsd(v: Llsd) -> Option<DayDoc> {
@@ -462,6 +504,53 @@ mod tests {
             ]),
         };
         DayDoc::from_llsd(v).expect("a day")
+    }
+
+    #[test]
+    fn temperate_equinox_tracks_the_solar_arc_in_stock_playback() {
+        use glam::Vec3;
+        use std::f32::consts::TAU;
+
+        let doc = DayDoc::temperate_equinox();
+        let saved = DayDoc::from_asset(&doc.to_asset()).expect("ordinary day asset");
+        let day = saved.day();
+        let (sin_lat, cos_lat) = 42.0_f32.to_radians().sin_cos();
+        for minute in 0..=1440 {
+            let phase = minute as f32 / 1440.0;
+            let (sin_hour, cos_hour) = (TAU * (phase - 0.5)).sin_cos();
+            let expected = Vec3::new(-sin_hour, -sin_lat * cos_hour, cos_lat * cos_hour);
+            let sky = day.sky_at(phase, 0);
+            assert!(sky.sun_direction().distance(expected) < 0.00001, "sun at {minute}");
+            assert!(sky.moon_direction().distance(-expected) < 0.00001, "moon at {minute}");
+        }
+    }
+
+    #[test]
+    fn temperate_equinox_is_an_editable_complete_eep_day() {
+        let mut doc = DayDoc::temperate_equinox();
+        assert_eq!(doc.name(), "Temperate Equinox");
+        assert_eq!(doc.tracks[TRACK_WATER].len(), 1);
+        assert_eq!(doc.tracks[TRACK_GROUND].len(), 12);
+        assert!(doc.tracks[2..].iter().all(Vec::is_empty));
+        for (index, (phase, _)) in doc.tracks[TRACK_GROUND].iter().enumerate() {
+            assert!((snap(*phase) - phase).abs() < 1e-6);
+            assert!(doc.free_for(TRACK_GROUND, Some(index), *phase));
+        }
+        let noon = doc.near(TRACK_GROUND, 0.5, FRAME_SLOP).expect("noon sky");
+        let mut frame = doc.frame_doc(TRACK_GROUND, noon).expect("editable sky");
+        let before = frame.sky();
+        let after = SkyFrame {
+            cloud_shadow: 0.65,
+            ..before
+        };
+        assert!(frame.edit_sky(&before, &after));
+        doc.set_frame(TRACK_GROUND, noon, &frame);
+        let saved = DayDoc::from_asset(&doc.to_asset()).expect("read edited day");
+        let result = saved.day();
+        assert!(result.is_valid());
+        assert!((result.sky_at(0.5, 0).cloud_shadow - 0.65).abs() < 1e-6);
+        assert_eq!(result.water_at(0.5), WaterFrame::default());
+        assert_eq!(saved.source_flags(), 0);
     }
 
     /// A sky put in a day loses its name, whatever the name holds (an old

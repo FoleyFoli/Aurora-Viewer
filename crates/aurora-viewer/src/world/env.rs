@@ -51,6 +51,11 @@ pub fn normalized_light(c: Vec3) -> Vec3 {
     c.clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+fn smooth_interval(low: f32, high: f32, value: f32) -> f32 {
+    let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn exp3(v: Vec3) -> Vec3 {
     Vec3::new(v.x.exp(), v.y.exp(), v.z.exp())
 }
@@ -179,6 +184,84 @@ impl Environment {
             let amblit = srgb_to_linear(sky_tmp_ambient(sky).max(Vec3::ZERO) * 0.7);
             (self.zenith, self.horizon, self.ground) = (amblit, amblit, amblit);
         }
+        self
+    }
+
+    /// Local enhanced EEP lighting. The atmosphere follows the Sun through sunset;
+    /// the one directional shadow slot follows the stronger ground-level source.
+    /// SkyFrame and the inventory asset are never modified.
+    pub fn with_eep_twilight(mut self, sky: &SkyFrame) -> Environment {
+        let sun = sky.sun_direction();
+        let moon = sky.moon_direction();
+        let optical_depth =
+            ((sky.blue_density + Vec3::splat(sky.haze_density * 0.25)) * (sky.density_multiplier * sky.max_y)).max(Vec3::ZERO);
+        // A finite slant path through a spherical atmosphere at grazing angles.
+        // 0.05 is sqrt(2 * 8 km / 6370 km), using the molecular scale height.
+        let transmitted = |z: f32| exp3(-optical_depth / z.max(0.05));
+        // Geometric horizon, solar/lunar reference radius ~0.27 degrees.
+        // The artwork's independent scale still controls its displayed size.
+        let disk = |z: f32| smooth_interval(-0.0047, 0.0047, z);
+        let solar = transmitted(sun.z) * disk(sun.z);
+        let lunar = transmitted(moon.z) * (disk(moon.z) * sky.moon_brightness.clamp(0.0, 1.0) * 0.25);
+        let luminance = Vec3::new(0.2126, 0.7152, 0.0722);
+        let solar_level = solar.dot(luminance);
+        let lunar_level = lunar.dot(luminance);
+        let (direction, primary, brighter, weaker) = if solar_level >= lunar_level {
+            (sun, solar, solar_level, lunar_level)
+        } else {
+            (moon, lunar, lunar_level, solar_level)
+        };
+        // One shadow map cannot point at both bodies. Fade its directional energy
+        // to zero at equality, returning the shared component to diffuse fill.
+        // This keeps shading continuous without rotating a shadow through the sky.
+        let dominance = (brighter - weaker) / brighter.max(1e-8);
+        let direct = primary * dominance;
+        self.sun_dir = direction;
+        self.sun_visible = disk(direction.z) * dominance;
+        self.sky.enhanced_eep = true;
+        self.sky.moisture_level = sky.moisture_level * self.sun_visible;
+        self.sky.ice_level = sky.ice_level * self.sun_visible;
+        self.textures[4] = if self.sky.moisture_level > 0.0 {
+            sky.rainbow_id
+        } else {
+            uuid::Uuid::nil()
+        };
+        self.textures[5] = if self.sky.ice_level > 0.0 { sky.halo_id } else { uuid::Uuid::nil() };
+        self.sky.object_sunlight = normalized_light(sky.sunlight) * direct;
+        self.sun_color = if tone_mapped(sky.probe_ambiance) {
+            srgb_to_linear(self.sky.object_sunlight) * 3.0
+        } else {
+            let column =
+                exp3(-(sky.blue_density + Vec3::splat(sky.haze_density)).max(Vec3::ZERO) * (sky.density_multiplier * sky.max_y).max(0.0));
+            srgb_to_linear((sky.sunlight * direct * column).min(Vec3::splat(3.0)))
+                * (15.0 * (1.0 - sky.cloud_shadow.clamp(0.0, 1.0) * 0.35))
+        };
+
+        // At solar depression d, the Earth's shadow reaches R * (sec(d)-1)
+        // above the observer. Use sin(d)^2 / (cos(d)*(1+cos(d))) to keep
+        // precision at the horizon. A small longer-scale term softens late dusk.
+        let depression_sine = (-sun.z).max(0.0);
+        let cosine = (1.0 - depression_sine * depression_sine).max(0.0).sqrt().max(0.001);
+        let shadow_height_km = 6370.0 * depression_sine * depression_sine / (cosine * (1.0 + cosine));
+        let scatter = 0.9 * (-shadow_height_km / 8.0).exp() + 0.1 * (-shadow_height_km / 24.0).exp();
+        let low_sun = 1.0 - smooth_interval(0.0, 0.208, sun.z);
+        let air_tint = sky.blue_horizon.clamp(Vec3::ZERO, Vec3::ONE);
+        let source = normalized_light(sky.sunlight);
+        let fill = source * (air_tint * (0.24 * low_sun * scatter) + Vec3::splat(0.5 * weaker + 0.14 * lunar_level * (1.0 - scatter)));
+        self.sky.light_norm = sun;
+        self.sky.sunlight = sky.sunlight * scatter;
+        self.sky.sun_moon_glow_factor = scatter;
+        self.sky.ambient = sky.ambient + fill;
+        let fill_linear = (srgb_to_linear(self.sky.ambient) - srgb_to_linear(sky.ambient)).max(Vec3::ZERO);
+        self.zenith += fill_linear;
+        self.horizon += fill_linear;
+        self.ground += fill_linear * 0.5;
+
+        // Preserve the EEP fog colour controls while removing its dependency on
+        // which body owned the legacy light slot on either side of zero.
+        let fog_light = self.sky.sunlight * transmitted(sun.z) * (1.0 - sky.cloud_shadow) + sky_tmp_ambient(sky) + fill;
+        let tint = sky.blue_horizon * sky.blue_density + Vec3::splat(sky.haze_horizon * sky.haze_density);
+        self.fog_color = srgb_to_linear((tint * fog_light).min(Vec3::splat(2.0)) * 2.0).min(Vec3::splat(4.0));
         self
     }
 
@@ -312,6 +395,7 @@ impl Environment {
             classic: sky.can_auto_adjust,
             no_post: !tone_mapped(sky.probe_ambiance),
             colored_ambient: false,
+            enhanced_eep: false,
             sun_dir: sun,
             moon_dir: moon,
             sun_scale: sky.sun_scale,
@@ -506,6 +590,95 @@ mod tests {
         let classic = Environment::from_eep(&classic, &WaterFrame::default(), glam::Vec2::ZERO, 96.0);
         assert!(classic.sun_color.max_element() > 2.0 * env.sun_color.max_element());
         assert!(classic.zenith.z > classic.zenith.x, "{:?}", classic.zenith);
+    }
+
+    fn twilight_sky(sun_degrees: f32, moon_degrees: f32, hdr: bool) -> SkyFrame {
+        // Different azimuths exercise the shadow handoff, not just the signs of z.
+        SkyFrame {
+            sun_rotation: glam::Quat::from_rotation_y(-sun_degrees.to_radians()),
+            moon_rotation: glam::Quat::from_rotation_z(1.7) * glam::Quat::from_rotation_y(-moon_degrees.to_radians()),
+            probe_ambiance: if hdr { 1.0 } else { 0.0 },
+            can_auto_adjust: !hdr,
+            ..SkyFrame::default()
+        }
+    }
+
+    fn enhanced(s: &SkyFrame) -> Environment {
+        Environment::from_eep(s, &WaterFrame::default(), glam::Vec2::ZERO, 96.0).with_eep_twilight(s)
+    }
+
+    #[test]
+    fn enhanced_eep_twilight_preserves_atmosphere_when_both_disks_have_set() {
+        for hdr in [false, true] {
+            let dusk = enhanced(&twilight_sky(-3.0, -30.0, hdr));
+            let dark = enhanced(&twilight_sky(-30.0, -30.0, hdr));
+            assert!(dusk.sky.enhanced_eep && !Environment::from_sun(Vec3::Z, 96.0).sky.enhanced_eep);
+            assert_eq!(dusk.sun_color, Vec3::ZERO);
+            assert_eq!(dark.sun_color, Vec3::ZERO);
+            assert!(dusk.sky.light_norm.abs_diff_eq(dusk.sky.sun_dir, 1e-6));
+            assert!(dusk.sky.sunlight.max_element() > 0.05 && dark.sky.sunlight.max_element() < 1e-7);
+            assert!(dusk.zenith.max_element() > dark.zenith.max_element());
+        }
+    }
+
+    #[test]
+    fn enhanced_eep_horizon_changes_continuously_with_a_daytime_moon() {
+        for hdr in [false, true] {
+            let before = enhanced(&twilight_sky(0.0001, 35.0, hdr));
+            let after = enhanced(&twilight_sky(-0.0001, 35.0, hdr));
+            assert!(before.sun_dir.abs_diff_eq(after.sun_dir, 1e-5));
+            for (a, b) in [
+                (before.sky.sunlight, after.sky.sunlight),
+                (before.sky.ambient, after.sky.ambient),
+                (before.zenith, after.zenith),
+                (before.sun_color, after.sun_color),
+                (before.fog_color, after.fog_color),
+            ] {
+                assert!(a.is_finite() && a.abs_diff_eq(b, 1e-3), "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_eep_midday_direct_matches_the_original_and_zero_light_stays_dark() {
+        for hdr in [false, true] {
+            let s = twilight_sky(48.0, -48.0, hdr);
+            let stock = Environment::from_eep(&s, &WaterFrame::default(), glam::Vec2::ZERO, 96.0);
+            let noon = enhanced(&s);
+            assert!(stock.sun_color.abs_diff_eq(noon.sun_color, 1e-4));
+            assert!(stock.zenith.abs_diff_eq(noon.zenith, 1e-5));
+            let night = twilight_sky(-30.0, 45.0, hdr);
+            let moon = enhanced(&night);
+            assert!(moon.sun_dir.abs_diff_eq(night.moon_direction(), 1e-5) && moon.sun_color.max_element() > 0.0);
+            let moonless = enhanced(&SkyFrame {
+                moon_brightness: 0.0,
+                ..night
+            });
+            assert_eq!(moonless.sun_color, Vec3::ZERO);
+            let black = enhanced(&SkyFrame { sunlight: Vec3::ZERO, ..s });
+            assert_eq!(black.sun_color, Vec3::ZERO);
+            assert_eq!(black.sky.sunlight, Vec3::ZERO);
+        }
+    }
+
+    #[test]
+    fn enhanced_eep_at_the_shadow_handoff_uses_real_directions() {
+        let mut changed = false;
+        let mut previous: Option<Environment> = None;
+        for i in -200..=3000 {
+            let sky = twilight_sky(i as f32 * 0.005, 60.0, false);
+            let e = enhanced(&sky);
+            let solar = e.sun_dir.abs_diff_eq(sky.sun_direction(), 1e-5);
+            assert!(solar || e.sun_dir.abs_diff_eq(sky.moon_direction(), 1e-5));
+            if let Some(last) = previous
+                && last.sun_dir.dot(e.sun_dir) < 0.8
+            {
+                assert!(last.sun_color.max_element() < 0.01 && e.sun_color.max_element() < 0.01);
+                changed = true;
+            }
+            previous = Some(e);
+        }
+        assert!(changed, "the sweep must cross the ownership boundary");
     }
 
     #[test]

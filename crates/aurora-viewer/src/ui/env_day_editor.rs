@@ -30,6 +30,7 @@ pub const WINDOW: &str = "env_day_editor";
 pub enum DayAction {
     /// The day or the time cursor changed: show the day there.
     Changed,
+    PreviewLighting(bool),
     /// "Load [frame]": a sky or water item for the time cursor.
     LoadFrame(Uuid),
     /// "Load Track From": a day cycle item whose track is copied.
@@ -390,6 +391,7 @@ impl DayEditorUi {
         inv: &Inventory,
         images: &HashMap<Uuid, egui::TextureHandle>,
         access: EditorAccess,
+        enhanced_lighting: bool,
     ) -> Vec<DayAction> {
         let mut out = Vec::new();
         if !self.open {
@@ -413,6 +415,7 @@ impl DayEditorUi {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
             if self.doc.is_none() || self.loading.is_some() {
                 ui.add_space(30.0);
+                ui.vertical_centered(|ui| self.reference_button(ui, p, &mut out));
                 ui.vertical_centered(|ui| match &self.message {
                     Some((text, true)) => ui.label(RichText::new(text).color(p.danger)),
                     _ => ui.label(RichText::new(aurora_i18n::tr!("ui-env-editor-loading")).color(p.muted)),
@@ -420,6 +423,12 @@ impl DayEditorUi {
                 return;
             }
             self.name_row(ui, p, &mut out);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(enhanced) = super::env_editor::lighting_switch(ui, p, enhanced_lighting) {
+                    out.push(DayAction::PreviewLighting(enhanced));
+                }
+                self.reference_button(ui, p, &mut out);
+            });
             ui.add_space(4.0);
             self.tracks_row(ui, p, &mut out);
             self.timeline(ui, p, &mut out);
@@ -446,6 +455,31 @@ impl DayEditorUi {
         }
         self.dialogs(ctx, p, &mut out);
         out
+    }
+
+    fn reference_button(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
+        // A new inventory day only, including while the stock default asset is
+        // loading. This sample never replaces an item, a land edit or unsaved work.
+        if self.context == DayContext::Inventory
+            && self.item.is_none()
+            && self.loading.is_none()
+            && self.saving.is_none()
+            && !self.dirty
+            && widgets::action_button(
+                ui,
+                p,
+                "sunset-2-filled",
+                aurora_i18n::tr!("ui-day-editor-start-equinox"),
+                ActionKind::Flat,
+                Vec2::new(0.0, 24.0),
+            )
+            .clicked()
+        {
+            self.imported(DayDoc::temperate_equinox());
+            self.message = None;
+            self.set_pos(0.75);
+            out.push(DayAction::Changed);
+        }
     }
 
     fn name_row(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
@@ -1126,6 +1160,76 @@ impl DayEditorUi {
 mod window_tests {
     use super::*;
 
+    /// The window switch is a renderer action even with an unsaved edit
+    /// and a paused cursor between keys.
+    #[test]
+    fn lighting_preview_click_keeps_the_unsaved_day_and_playhead() {
+        use crate::ui::widgets::elide_tests::{Frames, painted};
+
+        let mut editor = DayEditorUi::default();
+        editor.imported(DayDoc::temperate_equinox());
+        editor.set_pos(0.79);
+        let pos = editor.pos;
+        let selected = editor.selected;
+        let original = editor.doc.as_ref().unwrap().to_asset();
+        let mut frames = Frames::new();
+        let theme = crate::theme::Theme::default();
+        theme.apply(&frames.ctx, 1.0);
+        let p = theme.palette();
+        let inv = Inventory::default();
+        let images = HashMap::new();
+        let mut actions = Vec::new();
+        let mut frame = |events| {
+            frames.run(events, |ui| {
+                actions.extend(editor.show(ui.ctx(), &p, &inv, &images, EditorAccess::default(), false));
+            })
+        };
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = frame(Vec::new());
+        }
+        let at = painted(&texts, aurora_i18n::tr!("ui-eep-lighting-enhanced")).rect.center();
+        frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(actions, vec![DayAction::PreviewLighting(true)]);
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), original);
+        assert!(editor.dirty);
+        assert_eq!(editor.pos, pos);
+        assert_eq!(editor.selected, selected);
+        assert!(editor.playing.is_none());
+    }
+
+    #[test]
+    fn temperate_equinox_button_starts_an_unsaved_day_at_sunset() {
+        let mut ui = crate::ui::texture_picker::tests::PickerUi::new();
+        let mut editor = DayEditorUi {
+            open: true,
+            wait_default: true,
+            ..Default::default()
+        };
+        let inv = Inventory::default();
+        let images = HashMap::new();
+        let mut actions = Vec::new();
+        let mut draw = |ctx: &egui::Context, p: &Palette| {
+            actions.extend(editor.show(ctx, p, &inv, &images, EditorAccess::default(), false));
+        };
+        ui.settle(&mut draw);
+        ui.click(aurora_i18n::tr!("ui-day-editor-start-equinox"), &mut draw);
+        assert_eq!(actions, vec![DayAction::Changed]);
+        assert_eq!(editor.doc.as_ref().unwrap().name(), "Temperate Equinox");
+        assert_eq!(editor.pos, 0.75);
+        assert!(editor.dirty);
+        assert!(editor.item.is_none());
+        assert!(!editor.wait_default);
+    }
+
     /// The day editor keeps its size.
     #[test]
     fn the_window_keeps_its_size() {
@@ -1141,7 +1245,7 @@ mod window_tests {
                 ui
             },
             |ui, ctx, p| {
-                ui.show(ctx, p, &inv, &HashMap::new(), EditorAccess::default());
+                ui.show(ctx, p, &inv, &HashMap::new(), EditorAccess::default(), false);
             },
         );
     }

@@ -420,7 +420,8 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     }
     let a = atmos_eval(d, false);
     // skyF.glsl: added to the haze color before its x 2, under the clouds
-    let haze = a.color + sky_rainbow(a.light_dot) + sky_halo(a.light_dot);
+    let optics_dot = select(a.light_dot, dot(d, frame.sun_dir.xyz), enhanced_eep());
+    let haze = a.color + sky_rainbow(optics_dot) + sky_halo(optics_dot);
     var c = clamp(haze * 2.0, vec3<f32>(0.0), vec3<f32>(5.0));
     // Sun then moon over the haze, under the clouds, like
     // LLDrawPoolWLSky::renderHeavenlyBodies (lldrawpoolwlsky.cpp): plain alpha
@@ -431,24 +432,27 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     // alpha <= 2/255. Premultiplying in linear and adding the sun x 6 (moon at
     // 90 % opacity) blew soft halos out to a white disc with stepped rings and
     // a visible quad (#2782).
+    // In the enhanced sky the lower limb meets the geometric horizon first.
+    let horizon_mask = select(1.0, smoothstep(-0.0004, 0.0004, d.z), enhanced_eep());
     var hidden = 0.0;
     let sd = normalize(frame.sky_sun.xyz);
     if (frame.tex_slots.y != 0u) {
         let s = body_disc(d, sd, 0.5, frame.sky_sun.w, frame.tex_slots.y);
-        c = mix(c, s.rgb, s.a);
+        c = mix(c, s.rgb, s.a * horizon_mask);
         // the Legacy Viewer's sun quad writes depth and hides every star
         // behind it, even where it is clear: here only as much as it covers
-        hidden = s.a;
+        hidden = s.a * horizon_mask;
     }
     if (frame.tex_slots.z != 0u) {
         let md = normalize(frame.sky_moon.xyz);
         let m = body_disc(d, md, 0.45, frame.sky_moon.w, frame.tex_slots.z);
         if (m.a > 2.0 / 255.0) {
-            let fade = select(1.0, clamp(md.z * md.z * 4.0, 0.0, 1.0), md.z > 0.0);
+            let legacy_fade = select(1.0, clamp(md.z * md.z * 4.0, 0.0, 1.0), md.z > 0.0);
+            let fade = select(legacy_fade, horizon_mask, enhanced_eep());
             c = mix(c, m.rgb * frame.sky_misc.z, m.a * fade);
             // SL-14113: the moon's kept texels write depth, the stars behind
             // them are hidden
-            hidden = 1.0;
+            hidden = select(1.0, max(hidden, m.a * fade), enhanced_eep());
         }
     }
     // (frame.features.w: the main view's clouds are composited over the sky
@@ -466,7 +470,13 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     if (frame.tex_slots.y == 0u) {
         let mu = dot(d, sd);
         let disk = smoothstep(0.99955, 0.9997, mu) * clamp(sd.z * 10.0 + 1.0, 0.0, 1.0);
-        col += frame.sun_color.rgb * disk * 6.0 * cover;
+        var solar_color = frame.sun_color.rgb;
+        if (enhanced_eep()) {
+            // The light slot can already belong to the Moon. The Sun's own
+            // colour and transmission still set its independently visible disk.
+            solar_color = srgb_to_linear(frame.sky_sunlight.rgb * exp(-a.light_atten / max(sd.z, 0.05))) * 3.0;
+        }
+        col += solar_color * disk * 6.0 * cover * horizon_mask;
     }
     return col;
 }

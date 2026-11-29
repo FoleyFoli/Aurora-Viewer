@@ -46,6 +46,7 @@ pub const WINDOW: &str = "env_fixed_editor";
 pub enum EditorAction {
     /// The settings changed: show them (updateEditEnvironment).
     Changed,
+    PreviewLighting(bool),
     /// "Load": a settings item of the same kind.
     Load(Uuid),
     /// "Import": a Windlight XML file.
@@ -64,6 +65,18 @@ pub enum EditorAction {
     ApplyRegion,
     /// The window closed (changes discarded or saved).
     Closed,
+}
+
+/// Shared by the two top-level sky editors; the frame panel in the day editor
+/// does not add a second switch. Changing it is never a document edit.
+pub(super) fn lighting_switch(ui: &mut egui::Ui, p: &Palette, enhanced: bool) -> Option<bool> {
+    ui.label(RichText::new(aurora_i18n::tr!("ui-eep-lighting-preview")).size(12.0).color(p.ink));
+    let mut selected = usize::from(enhanced);
+    let modes = [
+        (aurora_i18n::tr!("ui-eep-lighting-legacy"), false),
+        (aurora_i18n::tr!("ui-eep-lighting-enhanced"), true),
+    ];
+    widgets::segmented(ui, p, &mut selected, &modes).then_some(selected == 1)
 }
 
 /// What the editors' Save menu may offer (LLFloaterEditEnvironmentBase::
@@ -201,6 +214,7 @@ impl EnvEditorUi {
         inv: &Inventory,
         images: &HashMap<Uuid, egui::TextureHandle>,
         access: EditorAccess,
+        enhanced_lighting: bool,
     ) -> Vec<EditorAction> {
         let mut out = Vec::new();
         if !self.open {
@@ -228,6 +242,13 @@ impl EnvEditorUi {
                     _ => ui.label(RichText::new(aurora_i18n::tr!("ui-env-editor-loading")).color(p.muted)),
                 });
                 return;
+            }
+            if kind == SettingsKind::Sky {
+                ui.horizontal(|ui| {
+                    if let Some(enhanced) = lighting_switch(ui, p, enhanced_lighting) {
+                        out.push(EditorAction::PreviewLighting(enhanced));
+                    }
+                });
             }
             let footer = 64.0;
             let body_h = (ui.available_height() - footer).max(120.0);
@@ -1110,6 +1131,28 @@ mod window_tests {
         assert_eq!(editor.picking, None);
     }
 
+    #[test]
+    fn lighting_preview_click_preserves_the_fixed_sky_item() {
+        let mut ui = crate::ui::texture_picker::tests::PickerUi::new();
+        let mut editor = EnvEditorUi::default();
+        let item = Uuid::from_u128(347);
+        let sky = SettingsDoc::snapshot_sky(&SkyFrame::default(), "Reference");
+        let asset = sky.to_asset();
+        editor.start(sky, Some(item), Rights::default());
+        let inv = Inventory::default();
+        let images = HashMap::new();
+        let mut actions = Vec::new();
+        let mut draw = |ctx: &egui::Context, p: &Palette| {
+            actions.extend(editor.show(ctx, p, &inv, &images, EditorAccess::default(), true));
+        };
+        ui.settle(&mut draw);
+        ui.click(aurora_i18n::tr!("ui-eep-lighting-legacy"), &mut draw);
+        assert_eq!(actions, vec![EditorAction::PreviewLighting(false)]);
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), asset);
+        assert_eq!(editor.item, Some(item));
+        assert!(!editor.dirty);
+    }
+
     /// The editor keeps its size, with the note of a region without
     /// inventory settings beside its buttons.
     #[test]
@@ -1125,7 +1168,7 @@ mod window_tests {
                 ui
             },
             |ui, ctx, p| {
-                ui.show(ctx, p, &inv, &HashMap::new(), EditorAccess::default());
+                ui.show(ctx, p, &inv, &HashMap::new(), EditorAccess::default(), false);
             },
         );
     }

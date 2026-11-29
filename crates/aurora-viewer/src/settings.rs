@@ -1783,6 +1783,8 @@ pub struct Settings {
     /// colour either way and only take the 0.7 curve, a little brighter. An
     /// experimental setting, off by default.
     pub colored_sky_ambient: bool,
+    /// The local EEP lighting renderer outside an editor preview.
+    pub enhanced_eep_lighting: bool,
     /// Volumetric clouds (aurora-render `clouds.rs`) in the place of the
     /// Legacy Viewer's flat cloud layer: Aurora (true) or Legacy. Off by
     /// default until tried on modest GPUs, and left alone by the two buttons
@@ -2893,6 +2895,7 @@ impl Default for Settings {
             render_scale_auto: cfg!(target_os = "macos"),
             specular_aa: true,
             colored_sky_ambient: false,
+            enhanced_eep_lighting: false,
             volumetric_clouds: false,
             tonemapper: 1,
             tonemap_mix: TONEMAP_MIX,
@@ -5388,6 +5391,19 @@ mod tests {
             settings = Settings::load_from(&path);
             assert_eq!(settings.inventory.notecard_view, view);
             assert!(!settings.inventory.search_library, "other saved preferences survive");
+        }
+    }
+
+    #[test]
+    fn enhanced_eep_lighting_defaults_to_legacy_and_survives_reload() {
+        assert!(!Settings::default().enhanced_eep_lighting);
+        let mut settings: Settings = serde_json::from_str("{}").expect("read older settings");
+        assert!(!settings.enhanced_eep_lighting);
+        for enhanced in [true, false] {
+            settings.enhanced_eep_lighting = enhanced;
+            let saved = serde_json::to_vec(&settings).expect("save preference");
+            settings = serde_json::from_slice::<Settings>(&saved).expect("reload preference").sanitized();
+            assert_eq!(settings.enhanced_eep_lighting, enhanced);
         }
     }
 
