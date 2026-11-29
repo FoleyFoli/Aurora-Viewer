@@ -1,14 +1,6 @@
-//! Day cycle editor: Firestorm's LLFloaterEditExtDayCycle
-//! (newview/llfloatereditextdaycycle.cpp, floater_edit_ext_day_cycle.xml),
-//! in its inventory, parcel and region contexts. Top to bottom like the
-//! XML: the name and Import; the track buttons (Water, Ground Level, Sky 2
-//! to 4, named by their altitude for a parcel or a region, greyed without
-//! the extended environment); the timeline with the time cursor
-//! (WLTimeSlider) above the key frames (WLDayCycleFrames) and the 0..100 %
-//! labels; Clone / Load / Clear Track, the play buttons, Add / Load / Delete
-//! the frame; the selected frame's sky tabs or water panel (the panels of
-//! the sky and water editors); Save (or "Apply To Parcel / Region" in those
-//! contexts) with its menu and Cancel. Originally LGPL 2.1.
+//! Native EEP tracks and their interpolated sky, with inventory and land editing contexts.
+mod timeline;
+use crate::world::env_day_edit::sky_tools::SkyTool;
 
 use super::env_editor::{EditorAccess, EnvEditorUi};
 use super::widgets::{self, ActionKind, Floater};
@@ -35,8 +27,11 @@ pub enum DayAction {
     LoadFrame(Uuid),
     /// "Load Track From": a day cycle item whose track is copied.
     LoadTrack(Uuid),
-    /// "Import": a Windlight day file.
+    /// Import a native EEP day or a legacy WindLight day file.
     Import,
+    ExportDay,
+    ImportKeySky,
+    ExportKeySky,
     Save,
     /// "Save As" chosen: the name is asked once the day is checked.
     SaveAsAsk,
@@ -76,6 +71,7 @@ pub enum NoTransLoad {
 enum Confirm {
     Close,
     Import,
+    Clear,
 }
 
 /// A key frame dragged on the timeline: (index, copy with Shift, position).
@@ -86,6 +82,12 @@ struct Drag {
     pos: f32,
 }
 
+struct TrackUndo {
+    track: usize,
+    frames: Vec<(f32, aurora_llsd::Llsd)>,
+    pos: f32,
+}
+
 #[derive(Default)]
 pub struct DayEditorUi {
     pub open: bool,
@@ -93,7 +95,11 @@ pub struct DayEditorUi {
     pub item: Option<Uuid>,
     pub rights: Rights,
     pub dirty: bool,
-    orbit_setup: Option<day::orbits::Orbits>,
+    pending_tool: Option<SkyTool>,
+    undo: Vec<TrackUndo>,
+    compare: usize,
+    curve_cache: Option<(usize, Vec<[f32; 2]>)>,
+    frame_drag_edit: bool,
     pub loading: Option<Uuid>,
     pub saving: Option<Uuid>,
     pub message: Option<(String, bool)>,
@@ -181,7 +187,8 @@ impl DayEditorUi {
         self.item = item;
         self.rights = rights;
         self.dirty = false;
-        self.orbit_setup = None;
+        self.pending_tool = None;
+        self.undo.clear();
         self.loading = None;
         self.track = TRACK_GROUND;
         self.sky_track = TRACK_GROUND;
@@ -198,11 +205,12 @@ impl DayEditorUi {
     }
 
     pub fn waiting_for_default(&self) -> bool {
-        self.wait_default && self.orbit_setup.is_none()
+        self.wait_default
     }
 
     pub fn start_loading(&mut self, item: Uuid) {
-        self.orbit_setup = None;
+        self.pending_tool = None;
+        self.undo.clear();
         self.open = true;
         self.loading = Some(item);
         self.message = None;
@@ -238,7 +246,7 @@ impl DayEditorUi {
     /// ground track selected, unsaved).
     pub fn imported(&mut self, doc: DayDoc) {
         // the context, day length and committed day stay
-        let rights = Rights::from_flags(doc.flags());
+        let rights = Rights::of_source(Some(doc.source_flags()));
         self.start(doc, None, rights);
         self.dirty = true;
     }
@@ -259,6 +267,7 @@ impl DayEditorUi {
     /// The day as rendered (cached).
     pub fn rendered(&mut self) -> Option<&DayCycle> {
         if self.rendered.is_none() {
+            self.curve_cache = None;
             self.rendered = self.doc.as_ref().map(DayDoc::day);
         }
         self.rendered.as_ref()
@@ -310,17 +319,81 @@ impl DayEditorUi {
     }
 
     pub fn set_pos(&mut self, pos: f32) {
-        self.pos = day::snap(pos);
-        self.select_at_cursor();
+        self.pos = pos.clamp(0.0, 1.0);
+        self.selected = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.tracks[self.track].iter().position(|(t, _)| (*t - self.pos).abs() < 1e-6));
+    }
+
+    fn snapshot_track(&self) -> Option<TrackUndo> {
+        Some(TrackUndo {
+            track: self.track,
+            pos: self.pos,
+            frames: self.doc.as_ref()?.tracks[self.track].clone(),
+        })
+    }
+
+    fn push_undo(&mut self, entry: TrackUndo) {
+        if self.undo.len() >= 24 {
+            self.undo.remove(0);
+        }
+        self.undo.push(entry);
+    }
+
+    fn remember_track(&mut self) {
+        if let Some(entry) = self.snapshot_track() {
+            self.push_undo(entry);
+        }
+    }
+
+    fn undo_track(&mut self, out: &mut Vec<DayAction>) {
+        if !self.rights.modify {
+            return;
+        }
+        let (Some(entry), Some(doc)) = (self.undo.pop(), &mut self.doc) else {
+            return;
+        };
+        doc.tracks[entry.track] = entry.frames;
+        self.track = entry.track;
+        if self.track != TRACK_WATER {
+            self.sky_track = self.track;
+        }
+        self.playing = None;
+        self.frame_key = None;
+        self.set_pos(entry.pos);
+        self.changed(out);
+    }
+
+    pub fn replace_selected_sky(&mut self, frame: &SettingsDoc) -> bool {
+        let Some(i) = self.selected else { return false };
+        if !self.rights.modify
+            || self.playing.is_some()
+            || self.track == TRACK_WATER
+            || frame.kind() != SettingsKind::Sky
+            || !self.doc.as_ref().is_some_and(|d| i < d.tracks[self.track].len())
+        {
+            return false;
+        }
+        self.remember_track();
+        self.doc.as_mut().unwrap().set_frame(self.track, i, frame);
+        self.frame_key = None;
+        self.rendered = None;
+        self.dirty = true;
+        true
     }
 
     /// A sky or water loaded for "Load [frame]".
     pub fn put_loaded_frame(&mut self, frame: &SettingsDoc, out: &mut Vec<DayAction>) {
         let (track, pos) = (self.track, self.pos);
+        let undo = self.snapshot_track();
         let Some(doc) = &mut self.doc else { return };
         if doc.put_frame(track, pos, frame).is_none() {
             self.message = Some((aurora_i18n::tr!("ui-day-editor-frame-full").into(), true));
             return;
+        }
+        if let Some(undo) = undo {
+            self.push_undo(undo);
         }
         self.frame_key = None;
         self.select_at_cursor();
@@ -348,9 +421,13 @@ impl DayEditorUi {
 
     pub fn add_frame_at_cursor(&mut self) -> bool {
         let (track, pos, sky) = (self.track, self.pos, self.sky_track);
+        let undo = self.snapshot_track();
         let Some(doc) = &mut self.doc else { return false };
         let added = doc.add_frame(track, pos, sky).is_some();
         if added {
+            if let Some(undo) = undo {
+                self.push_undo(undo);
+            }
             self.dirty = true;
             self.rendered = None;
             self.select_at_cursor();
@@ -375,10 +452,16 @@ impl DayEditorUi {
     /// "Clone Track From": track `from` of this day into `to`.
     pub fn copy_track(&mut self, from: usize, to: usize) -> bool {
         let Some(doc) = &mut self.doc else { return false };
+        let undo = TrackUndo {
+            track: to,
+            pos: self.pos,
+            frames: doc.tracks[to].clone(),
+        };
         let src = doc.clone();
         if doc.clone_track(&src, from, to).is_err() {
             return false;
         }
+        self.push_undo(undo);
         self.frame_key = None;
         self.dirty = true;
         self.rendered = None;
@@ -404,6 +487,7 @@ impl DayEditorUi {
         if !self.open {
             return out;
         }
+        self.frame.set_preview_lighting(enhanced_lighting);
         // Play: a whole day in DAY_CYCLE_PLAY_TIME_SECONDS (onIdlePlay)
         if let Some((start, from)) = self.playing {
             self.pos = (from + start.elapsed().as_secs_f32() / day::PLAY_SECONDS).fract();
@@ -414,7 +498,7 @@ impl DayEditorUi {
             ctx.request_repaint();
         }
         let screen = ctx.content_rect();
-        let size = Vec2::new(640.0, 760.0);
+        let size = Vec2::new(820.0, 780.0);
         let mut open = true;
         let mut floater = Floater::new(WINDOW, aurora_i18n::tr!("ui-day-editor-title"), screen.center() - size * 0.5, size);
         floater.min_size = Vec2::new(600.0, 600.0);
@@ -437,16 +521,25 @@ impl DayEditorUi {
                 self.reference_button(ui, p, &mut out);
             });
             ui.add_space(4.0);
-            self.tracks_row(ui, p, &mut out);
-            self.timeline(ui, p, &mut out);
-            self.track_row(ui, p, inv, &mut out);
-            self.frame_row(ui, p, inv, &mut out);
-            widgets::divider(ui, p);
-            // the panels in exactly the room the footer leaves (a guessed
-            // footer grew the window at every frame with a larger text)
-            let (mut panels, foot) = widgets::above_footer(ui);
-            let body_h = panels.available_height();
-            self.frame_panels(&mut panels, p, images, body_h, &mut out);
+            let (mut body, foot) = widgets::above_footer(ui);
+            let rest = body.available_rect_before_wrap();
+            let rail_width = (rest.width() * 0.18).clamp(103., 146.);
+            let rail_rect = egui::Rect::from_min_max(rest.min, egui::pos2(rest.left() + rail_width, rest.bottom()));
+            let mut rail = body.new_child(egui::UiBuilder::new().id_salt("day_track_rail").max_rect(rail_rect));
+            rail.set_clip_rect(rail_rect.intersect(body.clip_rect()));
+            self.tracks_row(&mut rail, p, &mut out);
+            let content = egui::Rect::from_min_max(egui::pos2(rail_rect.right() + 10., rest.top()), rest.max);
+            body.painter()
+                .line_segment([rail_rect.right_top(), rail_rect.right_bottom()], (1., p.raised));
+            let mut panels = body.new_child(egui::UiBuilder::new().id_salt("day_inspector").max_rect(content));
+            panels.set_clip_rect(content.intersect(body.clip_rect()));
+            self.timeline(&mut panels, p, &mut out);
+            self.track_row(&mut panels, p, inv, &mut out);
+            self.frame_row(&mut panels, p, inv, &mut out);
+            self.transition(&mut panels, p, &mut out);
+            widgets::divider(&mut panels, p);
+            let height = panels.available_height().max(42.);
+            self.frame_panels(&mut panels, p, images, height, &mut out);
             foot.show(ui, |ui| {
                 widgets::divider(ui, p);
                 self.footer(ui, p, access, &mut out);
@@ -460,7 +553,7 @@ impl DayEditorUi {
                 out.push(DayAction::Closed);
             }
         }
-        self.orbit_dialog(ctx, p, &mut out);
+        self.tool_dialog(ctx, p, &mut out);
         self.dialogs(ctx, p, &mut out);
         out
     }
@@ -485,102 +578,6 @@ impl DayEditorUi {
             self.message = None;
             self.set_pos(0.75);
             out.push(DayAction::Changed);
-        } else if widgets::action_button(
-            ui,
-            p,
-            "sunset-2-filled",
-            aurora_i18n::tr!("ui-day-orbits-open"),
-            ActionKind::Flat,
-            Vec2::new(0.0, 24.0),
-        )
-        .clicked()
-        {
-            self.orbit_setup = Some(day::orbits::Orbits::default());
-        }
-    }
-
-    fn orbit_dialog(&mut self, ctx: &egui::Context, p: &Palette, out: &mut Vec<DayAction>) {
-        let Some(mut settings) = self.orbit_setup else { return };
-        let mut create = false;
-        let mut cancel = false;
-        let modal = widgets::Modal::new(egui::Id::unique("env_day_orbits")).show(ctx, |ui| {
-            use aurora_i18n::tr;
-            ui.set_width(380.0);
-            ui.heading(tr!("ui-day-orbits-name"));
-            ui.label(tr!("ui-day-orbits-help"));
-            ui.add_space(6.0);
-            ui.add(
-                egui::Slider::new(&mut settings.latitude, -90.0..=90.0)
-                    .custom_parser(aurora_i18n::parse_number)
-                    .suffix("°")
-                    .text(tr!("ui-options-night-sky-latitude")),
-            );
-            ui.add(
-                egui::Slider::new(&mut settings.sun_declination, -23.44..=23.44)
-                    .custom_parser(aurora_i18n::parse_number)
-                    .suffix("°")
-                    .text(tr!("ui-day-orbits-sun-dec")),
-            )
-            .on_hover_text(tr!("ui-day-orbits-dec-help"));
-            ui.add(
-                egui::Slider::new(&mut settings.moon_declination, -28.6..=28.6)
-                    .custom_parser(aurora_i18n::parse_number)
-                    .suffix("°")
-                    .text(tr!("ui-day-orbits-moon-dec")),
-            )
-            .on_hover_text(tr!("ui-day-orbits-dec-help"));
-            ui.add(
-                egui::Slider::new(&mut settings.noon, 0.0..=24.0)
-                    .step_by(0.25)
-                    .custom_parser(aurora_i18n::parse_number)
-                    .suffix(" h")
-                    .text(tr!("ui-day-orbits-noon")),
-            );
-            ui.add(
-                egui::Slider::new(&mut settings.moon_lag, 0.0..=24.0)
-                    .step_by(0.25)
-                    .custom_parser(aurora_i18n::parse_number)
-                    .suffix(" h")
-                    .text(tr!("ui-day-orbits-lag")),
-            )
-            .on_hover_text(tr!("ui-day-orbits-lag-help"));
-            ui.add_space(6.0);
-            for moon in [false, true] {
-                let body = if moon {
-                    tr!("ui-day-orbits-moon")
-                } else {
-                    tr!("ui-day-orbits-sun")
-                };
-                match settings.crossings(0.0, moon) {
-                    Some([rise, set]) => {
-                        let clock = |t: f32| {
-                            let minutes = (t * 1440.0).round() as u32 % 1440;
-                            format!("{:02}:{:02}", minutes / 60, minutes % 60)
-                        };
-                        ui.label(tr!("ui-day-orbits-events", body = body, rise = clock(rise), set = clock(set)));
-                    }
-                    None => {
-                        ui.label(tr!("ui-day-orbits-no-crossing", body = body));
-                    }
-                }
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let size = Vec2::new(0.0, 26.0);
-                create = widgets::action_button(ui, p, "check", tr!("ui-day-orbits-create"), ActionKind::Primary, size).clicked();
-                cancel = widgets::action_button(ui, p, "x", tr!("common-cancel"), ActionKind::Flat, size).clicked();
-            });
-        });
-        if create {
-            let preview = settings.crossings(0.0, false).map_or(settings.noon / 24.0, |times| times[1]);
-            self.imported(DayDoc::orbital_day(settings, aurora_i18n::tr!("ui-day-orbits-name")));
-            self.message = None;
-            self.set_pos(preview);
-            out.push(DayAction::Changed);
-        } else if cancel || modal.should_close() {
-            self.orbit_setup = None;
-        } else {
-            self.orbit_setup = Some(settings);
         }
     }
 
@@ -610,7 +607,7 @@ impl DayEditorUi {
                 Vec2::new(0.0, 24.0),
                 self.rights.modify,
             )
-            .on_hover_text(aurora_i18n::tr!("ui-day-editor-import-tip"))
+            .on_hover_text(aurora_i18n::tr!("ui-eep-import-day"))
             .clicked()
             {
                 if self.dirty {
@@ -623,165 +620,36 @@ impl DayEditorUi {
     }
 
     fn tracks_row(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
-        // the track buttons, Water first like timeline_layers; skies 2 to 4
-        // need the extended environment (onOpen)
-        let labels: Vec<String> = (0..TRACKS).map(|t| track_label(t, self.altitudes.as_ref())).collect();
-        let tabs: Vec<(&str, bool)> = labels
-            .iter()
-            .enumerate()
-            .map(|(t, l)| (l.as_str(), self.playing.is_none() && (t <= TRACK_GROUND || self.extended)))
-            .collect();
-        if !self.extended && self.track > TRACK_GROUND {
+        ui.strong(aurora_i18n::tr!("ui-eep-day-layers"));
+        let can_upper = self.extended || self.context == DayContext::Inventory;
+        if !can_upper && self.track > TRACK_GROUND {
             self.select_track(TRACK_GROUND);
             out.push(DayAction::Changed);
         }
-        let mut t = self.track;
-        if widgets::tabs(ui, p, &mut t, &tabs) {
-            self.select_track(t);
-            out.push(DayAction::Changed);
-        }
-    }
-
-    /// WLTimeSlider over WLDayCycleFrames, with the p0..p4 labels.
-    fn timeline(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
-        let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click_and_drag());
-        let resp = resp.on_hover_text(aurora_i18n::tr!("ui-day-editor-timeline-tip"));
-        let pad = 10.0;
-        let x0 = rect.left() + pad;
-        let span = rect.width() - 2.0 * pad;
-        let x_of = |pos: f32| x0 + pos * span;
-        let pos_of = |x: f32| ((x - x0) / span).clamp(0.0, 1.0);
-        let radius = ui.visuals().widgets.inactive.corner_radius;
-        let painter = ui.painter_at(rect);
-        let lane = egui::Rect::from_min_max(egui::pos2(x0, rect.top() + 18.0), egui::pos2(x0 + span, rect.top() + 38.0));
-        painter.rect_filled(lane, radius, p.field);
-        // grid at the quarters
-        for i in 0..=4 {
-            let x = x_of(i as f32 / 4.0);
-            painter.line_segment([egui::pos2(x, lane.top()), egui::pos2(x, lane.bottom())], (1.0, p.raised));
-        }
-        let can_edit = self.rights.modify && self.playing.is_none();
-        let frames: Vec<f32> = self
-            .doc
-            .as_ref()
-            .map(|d| d.tracks[self.track].iter().map(|k| k.0).collect())
-            .unwrap_or_default();
-        let hit = |x: f32| frames.iter().position(|f| (x_of(*f) - x).abs() <= 7.0);
-        // interactions: press on a key frame selects it (and starts a drag),
-        // elsewhere moves the time cursor; double click adds a frame
-        if resp.drag_started() || resp.clicked() {
-            self.playing = None;
-            if let Some(ptr) = resp.interact_pointer_pos() {
-                match hit(ptr.x).filter(|_| ptr.y >= lane.top() - 4.0) {
-                    Some(i) => {
-                        self.selected = Some(i);
-                        self.pos = frames[i];
-                        if resp.drag_started() && can_edit {
-                            let copy = ui.input(|i| i.modifiers.shift);
-                            self.drag = Some(Drag {
-                                index: i,
-                                copy,
-                                pos: frames[i],
-                            });
-                        }
-                    }
-                    None => self.set_pos(pos_of(ptr.x)),
-                }
+        for t in (0..TRACKS).rev() {
+            let n = self.doc.as_ref().map_or(0, |d| d.tracks[t].len());
+            let label = track_label(t, self.altitudes.as_ref());
+            let (icon, tint) = match t {
+                0 => ("droplet-filled", p.teal),
+                1 => ("sunset-2-filled", p.amber),
+                _ => ("cloud-filled", p.indigo_light),
+            };
+            if ui
+                .add_enabled_ui(self.playing.is_none() && (t <= TRACK_GROUND || can_upper), |ui| {
+                    widgets::rail_row(ui, p, icon, tint, &label, Some(n), t == self.track, 0)
+                })
+                .inner
+                .on_hover_text(if t > 1 && n == 0 {
+                    aurora_i18n::tr!("ui-eep-day-inherits").to_string()
+                } else {
+                    label
+                })
+                .clicked()
+            {
+                self.select_track(t);
                 out.push(DayAction::Changed);
             }
         }
-        if resp.dragged()
-            && let Some(ptr) = resp.interact_pointer_pos()
-        {
-            match &mut self.drag {
-                Some(d) => d.pos = day::snap(pos_of(ptr.x)),
-                None => {
-                    self.set_pos(pos_of(ptr.x));
-                    out.push(DayAction::Changed);
-                }
-            }
-        }
-        if resp.drag_stopped()
-            && let Some(d) = self.drag.take()
-            && let Some(doc) = &mut self.doc
-        {
-            let result = if d.copy {
-                doc.copy_frame(self.track, d.index, d.pos)
-            } else {
-                doc.move_frame(self.track, d.index, d.pos)
-            };
-            if let Some(i) = result {
-                self.selected = Some(i);
-                self.pos = doc.tracks[self.track][i].0;
-                self.frame_key = None;
-                self.changed(out);
-            }
-        }
-        if resp.double_clicked() && can_edit && self.add_frame_at_cursor() {
-            self.frame_key = None;
-            self.changed(out);
-        }
-        // key frames
-        for (i, f) in frames.iter().enumerate() {
-            let shown = match self.drag {
-                Some(d) if d.index == i && !d.copy => d.pos,
-                _ => *f,
-            };
-            let c = egui::pos2(x_of(shown), lane.center().y);
-            let r = egui::Rect::from_center_size(c, Vec2::new(10.0, 16.0));
-            let fill = if self.selected == Some(i) {
-                p.violet
-            } else {
-                p.ink.gamma_multiply(0.75)
-            };
-            painter.rect_filled(r, radius, fill);
-        }
-        if let Some(d) = self.drag.filter(|d| d.copy) {
-            let c = egui::pos2(x_of(d.pos), lane.center().y);
-            painter.rect_stroke(
-                egui::Rect::from_center_size(c, Vec2::new(10.0, 16.0)),
-                radius,
-                (1.5, p.violet_light),
-                egui::StrokeKind::Inside,
-            );
-        }
-        // the time cursor: a triangle above the lane and its line
-        let cx = x_of(self.pos);
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(cx - 6.0, rect.top() + 6.0),
-                egui::pos2(cx + 6.0, rect.top() + 6.0),
-                egui::pos2(cx, rect.top() + 15.0),
-            ],
-            p.amber,
-            egui::Stroke::NONE,
-        ));
-        painter.line_segment([egui::pos2(cx, rect.top() + 15.0), egui::pos2(cx, lane.bottom())], (1.5, p.amber));
-        // p0..p4
-        for i in 0..=4 {
-            let at = i as f32 / 4.0;
-            let align = match i {
-                0 => egui::Align2::LEFT_TOP,
-                4 => egui::Align2::RIGHT_TOP,
-                _ => egui::Align2::CENTER_TOP,
-            };
-            painter.text(
-                egui::pos2(x_of(at), lane.bottom() + 4.0),
-                align,
-                day::time_label(at, self.day_length),
-                egui::FontId::proportional(11.0),
-                p.muted,
-            );
-        }
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(day::time_label(self.pos, self.day_length))
-                    .size(12.0)
-                    .strong()
-                    .color(p.ink),
-            );
-        });
     }
 
     fn track_row(&mut self, ui: &mut egui::Ui, p: &Palette, inv: &Inventory, out: &mut Vec<DayAction>) {
@@ -791,26 +659,53 @@ impl DayEditorUi {
             .doc
             .as_ref()
             .map_or((false, false), |d| (d.can_clone(self.track), d.can_clear(self.track)));
-        ui.horizontal(|ui| {
-            let clone = widgets::action_button_if(
+        ui.horizontal_wrapped(|ui| {
+            let tools = widgets::action_button_if(
                 ui,
                 p,
-                "copy-filled",
-                aurora_i18n::tr!("ui-day-editor-clone-track"),
+                "adjustments-filled",
+                aurora_i18n::tr!("ui-eep-day-tools"),
                 ActionKind::Flat,
                 size,
-                can && can_clone,
+                can,
             );
-            super::menu::dropdown(&clone, p, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                // LLFloaterTrackPicker: the other sky tracks with frames
-                for t in TRACK_GROUND..TRACKS {
-                    let filled = self.doc.as_ref().is_some_and(|d| !d.tracks[t].is_empty());
-                    if t != self.track
-                        && super::menu::item_if(ui, p, "sun-filled", &track_label(t, self.altitudes.as_ref()), filled)
-                        && self.copy_track(t, self.track)
+            super::menu::dropdown(&tools, p, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                let sky = self.track != TRACK_WATER;
+                let count = self.doc.as_ref().map_or(0, |d| d.tracks[self.track].len());
+                for tool in [SkyTool::Equinox, SkyTool::Stars, SkyTool::Fill] {
+                    if sky
+                        && super::menu::item_if(
+                            ui,
+                            p,
+                            "sun-filled",
+                            timeline::tool_label(tool),
+                            count > 0 && (tool != SkyTool::Fill || count < day::MAX_FRAMES),
+                        )
                     {
-                        self.changed(out);
+                        self.pending_tool = Some(tool);
+                        ui.close();
                     }
+                }
+                if sky {
+                    widgets::divider(ui, p);
+                }
+                if can_clone {
+                    ui.label(aurora_i18n::tr!("ui-day-editor-clone-track"));
+                    for t in TRACK_GROUND..TRACKS {
+                        let filled = self.doc.as_ref().is_some_and(|d| !d.tracks[t].is_empty());
+                        if t != self.track
+                            && filled
+                            && super::menu::item(ui, p, "copy-filled", &track_label(t, self.altitudes.as_ref()))
+                            && self.copy_track(t, self.track)
+                        {
+                            self.changed(out);
+                            ui.close();
+                        }
+                    }
+                }
+                if super::menu::item_if(ui, p, "trash-filled", aurora_i18n::tr!("ui-day-editor-clear-track"), can_clear) {
+                    self.confirm = Some(Confirm::Clear);
+                    ui.close();
                 }
             });
             let load = widgets::action_button_if(
@@ -838,22 +733,14 @@ impl DayEditorUi {
                     }
                 });
             });
-            if widgets::action_button_if(
+            if widgets::icon_button(
                 ui,
                 p,
-                "trash-filled",
-                aurora_i18n::tr!("ui-day-editor-clear-track"),
-                ActionKind::Flat,
-                size,
-                can && can_clear,
-            )
-            .clicked()
-                && let Some(doc) = &mut self.doc
-            {
-                doc.clear_track(self.track);
-                self.frame_key = None;
-                self.select_at_cursor();
-                self.changed(out);
+                "arrow-back-up",
+                aurora_i18n::tr!("ui-eep-day-undo"),
+                can && !self.undo.is_empty(),
+            ) {
+                self.undo_track(out);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // skip forward, play / pause, skip back (track_progress_lp)
@@ -929,9 +816,10 @@ impl DayEditorUi {
                 });
             });
             if widgets::action_button_if(ui, p, "circle-x-filled", delete, ActionKind::Flat, size, can && can_remove).clicked()
-                && let (Some(i), Some(doc)) = (self.selected, &mut self.doc)
-                && doc.remove_frame(self.track, i)
+                && let Some(i) = self.selected
             {
+                self.remember_track();
+                self.doc.as_mut().unwrap().remove_frame(self.track, i);
                 self.frame_key = None;
                 self.select_at_cursor();
                 self.changed(out);
@@ -952,11 +840,14 @@ impl DayEditorUi {
         let key = self.selected.filter(|_| self.playing.is_none()).map(|i| (self.track, i));
         let Some((track, index)) = key else {
             self.frame_key = None;
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| {
+            if self.track != TRACK_WATER
+                && let Some((sky, _)) = self.shown()
+            {
+                self.frame.sampled_sky_panels(ui, p, images, height, &sky);
+                self.wanted_images.extend(self.frame.wanted_images.drain());
+            } else {
                 ui.label(RichText::new(aurora_i18n::tr!("ui-day-editor-select-frame")).color(p.muted));
-            });
-            ui.add_space((height - 40.0).max(0.0));
+            }
             return;
         };
         if self.frame_key != Some((track, index)) {
@@ -968,10 +859,18 @@ impl DayEditorUi {
             self.frame.set_tab(tab);
             self.frame_key = Some((track, index));
         }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.frame_drag_edit = false;
+        }
         self.frame.beacons = self.beacons;
         let changed = self.frame.panels(ui, p, images, height);
         self.beacons = self.frame.beacons;
         if changed {
+            // A drag across a slider is one undo step, even over many GUI frames.
+            if !ui.input(|i| i.pointer.primary_down()) || !self.frame_drag_edit {
+                self.remember_track();
+            }
+            self.frame_drag_edit = ui.input(|i| i.pointer.primary_down());
             if let (Some(f), Some(doc)) = (self.frame.doc.as_ref(), self.doc.as_mut()) {
                 doc.set_frame(track, index, f);
             }
@@ -994,6 +893,7 @@ impl DayEditorUi {
         if !self.frame.show_picker(ctx, p, world, images) {
             return false;
         }
+        self.remember_track();
         if let (Some(f), Some(doc)) = (self.frame.doc.as_ref(), self.doc.as_mut()) {
             doc.set_frame(track, index, f);
         }
@@ -1056,6 +956,34 @@ impl DayEditorUi {
                             out.push(DayAction::SaveAsAsk);
                         }
                     }
+                    let sky_key = self.track != TRACK_WATER && self.selected.is_some() && self.playing.is_none();
+                    if super::menu::item_if(
+                        ui,
+                        p,
+                        "file-export",
+                        aurora_i18n::tr!("ui-eep-export-day"),
+                        idle && self.rights == Rights::FREE,
+                    ) {
+                        out.push(DayAction::ExportDay);
+                    }
+                    if super::menu::item_if(
+                        ui,
+                        p,
+                        "file-export",
+                        aurora_i18n::tr!("ui-eep-export-key"),
+                        idle && sky_key && self.rights == Rights::FREE,
+                    ) {
+                        out.push(DayAction::ExportKeySky);
+                    }
+                    if super::menu::item_if(
+                        ui,
+                        p,
+                        "file-import",
+                        aurora_i18n::tr!("ui-eep-import-key"),
+                        idle && sky_key && self.rights.modify,
+                    ) {
+                        out.push(DayAction::ImportKeySky);
+                    }
                     super::menu::separator(ui, p);
                     if super::menu::item(ui, p, "user-filled", aurora_i18n::tr!("common-apply-to-myself-only")) {
                         out.push(DayAction::ApplyLocal);
@@ -1094,9 +1022,13 @@ impl DayEditorUi {
             let modal = widgets::Modal::new(egui::Id::unique("env_day_editor_confirm")).show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(
-                    RichText::new(aurora_i18n::tr!("ui-env-editor-confirm-loss", name = name))
-                        .size(13.0)
-                        .color(p.ink),
+                    RichText::new(if self.confirm == Some(Confirm::Clear) {
+                        aurora_i18n::tr!("ui-eep-day-clear-confirm", name = track_label(self.track, self.altitudes.as_ref()))
+                    } else {
+                        aurora_i18n::tr!("ui-env-editor-confirm-loss", name = name)
+                    })
+                    .size(13.0)
+                    .color(p.ink),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1113,6 +1045,16 @@ impl DayEditorUi {
                 answer = Some(false);
             }
             match (answer, self.confirm) {
+                (Some(true), Some(Confirm::Clear)) => {
+                    self.confirm = None;
+                    if self.rights.modify && self.doc.as_ref().is_some_and(|d| d.can_clear(self.track)) {
+                        self.remember_track();
+                        self.doc.as_mut().unwrap().clear_track(self.track);
+                        self.frame_key = None;
+                        self.select_at_cursor();
+                        self.changed(out);
+                    }
+                }
                 (Some(true), Some(Confirm::Import)) => {
                     self.confirm = None;
                     out.push(DayAction::Import);
@@ -1219,9 +1161,13 @@ impl DayEditorUi {
                     .clicked()
                     {
                         let to = self.track;
+                        let undo = self.snapshot_track();
                         if let Some(doc) = &mut self.doc {
                             match doc.clone_track(&src, t, to) {
                                 Ok(()) => {
+                                    if let Some(undo) = undo {
+                                        self.push_undo(undo);
+                                    }
                                     self.frame_key = None;
                                     self.select_at_cursor();
                                     self.changed(out);
@@ -1333,36 +1279,19 @@ mod window_tests {
     }
 
     #[test]
-    fn orbit_dialog_can_cancel_then_create_a_native_inventory_day() {
-        let mut ui = crate::ui::texture_picker::tests::PickerUi::new();
-        let mut editor = DayEditorUi {
-            open: true,
-            wait_default: true,
-            ..Default::default()
-        };
-        let inv = Inventory::default();
-        let images = HashMap::new();
+    fn track_tool_and_undo_keep_other_assets_and_cursor() {
+        let mut editor = DayEditorUi::default();
+        editor.start(DayDoc::temperate_equinox(), None, Rights::default());
+        editor.set_pos(0.397);
+        let before = editor.doc.clone().unwrap();
         let mut actions = Vec::new();
-        {
-            let mut draw = |ctx: &egui::Context, p: &Palette| {
-                actions.extend(editor.show(ctx, p, &inv, &images, EditorAccess::default(), true));
-            };
-            ui.settle(&mut draw);
-            ui.click(aurora_i18n::tr!("ui-day-orbits-open"), &mut draw);
-            ui.settle(&mut draw);
-            ui.click(aurora_i18n::tr!("common-cancel"), &mut draw);
-        }
-        assert!(actions.is_empty() && editor.waiting_for_default() && editor.doc.is_none());
-        let mut draw = |ctx: &egui::Context, p: &Palette| {
-            actions.extend(editor.show(ctx, p, &inv, &images, EditorAccess::default(), true));
-        };
-        ui.settle(&mut draw);
-        ui.click(aurora_i18n::tr!("ui-day-orbits-open"), &mut draw);
-        ui.settle(&mut draw);
-        ui.click(aurora_i18n::tr!("ui-day-orbits-create"), &mut draw);
+        editor.apply_tool(SkyTool::Fill, &mut actions);
+        assert_ne!(editor.doc.as_ref(), Some(&before));
+        assert_eq!(editor.pos, 0.397);
+        editor.undo_track(&mut actions);
+        assert_eq!(editor.doc.as_ref(), Some(&before));
+        assert_eq!(editor.selected, None);
         assert_eq!(actions, vec![DayAction::Changed]);
-        assert!(editor.dirty && !editor.wait_default && editor.orbit_setup.is_none());
-        assert!(editor.doc.as_ref().unwrap().day().is_valid());
     }
 
     /// The day editor keeps its size.

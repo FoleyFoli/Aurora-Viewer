@@ -1,11 +1,9 @@
-//! Sky and water editors: Firestorm's LLFloaterFixedEnvironmentSky and
-//! LLFloaterFixedEnvironmentWater (newview/llfloaterfixedenvironment.cpp,
-//! llfloatereditenvironmentbase.cpp, floater_fixedenvironment.xml) with the
-//! panels of llpaneleditsky.cpp (Atmosphere & Lighting, Clouds, Sun & Moon;
-//! Firestorm never adds its density panel) and llpaneleditwater.cpp
-//! (panel_fs_settings_water.xml). Same controls, ranges and scales; the
-//! name, Load and Import on top, Save with its menu and Cancel below.
-//! Originally LGPL 2.1.
+//! Fixed sky and water editors and the shared panels used for day keys.
+//! The sky inspector groups the original EEP controls by what they affect.
+//! Water and inventory texture picking follow LLFloaterFixedEnvironment and
+//! LLTextureCtrl (originally LGPL 2.1).
+
+mod sky;
 
 use super::environment::{azimuth_elevation, color_w, rotation_from, slider_w};
 
@@ -32,13 +30,6 @@ use glam::{Vec2 as V2, Vec3};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-/// LLPanelSettingsSky slider scales (llpaneleditsky.cpp).
-const SLIDER_SCALE_SUN_AMBIENT: f32 = 3.0;
-const SLIDER_SCALE_BLUE_HORIZON_DENSITY: f32 = 2.0;
-const SLIDER_SCALE_GLOW_R: f32 = 20.0;
-const SLIDER_SCALE_GLOW_B: f32 = -5.0;
-const SLIDER_SCALE_DENSITY_MULTIPLIER: f32 = 0.001;
-
 pub const WINDOW: &str = "env_fixed_editor";
 
 /// What the window asks the app to do.
@@ -49,8 +40,9 @@ pub enum EditorAction {
     PreviewLighting(bool),
     /// "Load": a settings item of the same kind.
     Load(Uuid),
-    /// "Import": a Windlight XML file.
+    /// Import a native sky or legacy WindLight XML preset.
     Import,
+    ExportSky,
     /// "Save" over the item being edited.
     Save,
     /// "Save As" chosen: the name is asked once the settings are checked
@@ -106,6 +98,8 @@ enum TexSlot {
     Sun,
     Moon,
     Normal,
+    Rainbow,
+    Halo,
 }
 
 #[derive(Default)]
@@ -125,6 +119,7 @@ pub struct EnvEditorUi {
     /// Status line: (text, is an error).
     pub message: Option<(String, bool)>,
     tab: usize,
+    sky_ui: sky::SkyControls,
     confirm: Option<Confirm>,
     save_as: Option<String>,
     name: String,
@@ -163,7 +158,7 @@ impl EnvEditorUi {
 
     /// The tab shown (sky: Atmosphere & Lighting, Clouds, Sun & Moon).
     pub fn set_tab(&mut self, tab: usize) {
-        self.tab = tab.min(2);
+        self.tab = tab.min(3);
     }
 
     /// Edit `doc` (a snapshot, an import, or a loaded item).
@@ -180,10 +175,12 @@ impl EnvEditorUi {
         self.save_as = None;
         self.picking = None;
         self.picker.open = false;
+        self.sky_ui.close_color();
     }
 
     /// An item's asset is being fetched (loadInventoryItem).
     pub fn start_loading(&mut self, kind: SettingsKind, item: Uuid) {
+        self.sky_ui.close_color();
         self.open = true;
         self.kind = Some(kind);
         self.loading = Some(item);
@@ -193,6 +190,7 @@ impl EnvEditorUi {
     }
 
     pub fn close(&mut self) {
+        self.sky_ui.close_color();
         *self = EnvEditorUi {
             picker: std::mem::take(&mut self.picker),
             ..Default::default()
@@ -220,6 +218,7 @@ impl EnvEditorUi {
         if !self.open {
             return out;
         }
+        self.set_preview_lighting(enhanced_lighting);
         let kind = self.kind.unwrap_or(SettingsKind::Sky);
         let title = if kind == SettingsKind::Water {
             aurora_i18n::tr!("ui-env-editor-edit-water")
@@ -281,44 +280,35 @@ impl EnvEditorUi {
         height: f32,
         out: &mut Vec<EditorAction>,
     ) {
-        let kind = self.kind.unwrap_or(SettingsKind::Sky);
-        if kind == SettingsKind::Sky {
-            widgets::tabs(
-                ui,
-                p,
-                &mut self.tab,
-                &[
-                    (aurora_i18n::tr!("ui-env-editor-atmosphere"), true),
-                    (aurora_i18n::tr!("ui-environment-clouds"), true),
-                    (aurora_i18n::tr!("ui-env-editor-sun-moon"), true),
-                ],
-            );
-            ui.add_space(4.0);
-        }
-        egui::ScrollArea::vertical()
-            .id_salt(("env_panels", kind == SettingsKind::Water))
-            .max_height(height - if kind == SettingsKind::Sky { 34.0 } else { 0.0 })
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // "Show Beacon" of the sun and the moon: a view option,
-                // enabled whatever the rights (llpaneleditsky.cpp)
-                if kind == SettingsKind::Sky && self.tab == 2 {
-                    ui.horizontal(|ui| {
-                        widgets::checkbox(ui, p, &mut self.beacons[0], aurora_i18n::tr!("ui-env-editor-sun-beacon"));
-                        ui.add_space(16.0);
-                        widgets::checkbox(ui, p, &mut self.beacons[1], aurora_i18n::tr!("ui-env-editor-moon-beacon"));
-                    });
-                    ui.add_space(4.0);
-                }
-                ui.add_enabled_ui(self.rights.modify, |ui| match kind {
-                    SettingsKind::Water => self.water_panel(ui, p, images, out),
-                    _ => match self.tab {
-                        1 => self.clouds_panel(ui, p, images, out),
-                        2 => self.sun_moon_panel(ui, p, images, out),
-                        _ => self.atmosphere_panel(ui, p, out),
-                    },
+        if self.kind == Some(SettingsKind::Water) {
+            egui::ScrollArea::vertical()
+                .id_salt("env_water_fields")
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(self.rights.modify, |ui| self.water_panel(ui, p, images, out));
                 });
-            });
+        } else if let Some(doc) = &self.doc {
+            let before = doc.sky();
+            let mut edited = before;
+            self.sky_panels(ui, p, images, height, &mut edited, self.rights.modify);
+            if self.rights.modify && self.doc.as_mut().is_some_and(|doc| doc.edit_sky(&before, &edited)) {
+                self.mark(out);
+            }
+        }
+    }
+
+    /// Inspect interpolated values without constructing an editable settings document.
+    pub(super) fn sampled_sky_panels(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        images: &HashMap<Uuid, egui::TextureHandle>,
+        height: f32,
+        sky: &SkyFrame,
+    ) {
+        let mut sample = *sky;
+        self.sky_panels(ui, p, images, height, &mut sample, false);
     }
 
     /// Run `what` now, or after "discard the changes?" when dirty.
@@ -397,7 +387,11 @@ impl EnvEditorUi {
                 ActionKind::Flat,
                 Vec2::new(0.0, 24.0),
             )
-            .on_hover_text(aurora_i18n::tr!("ui-env-editor-import-tip"))
+            .on_hover_text(if kind == SettingsKind::Water {
+                aurora_i18n::tr!("ui-env-editor-import-tip")
+            } else {
+                aurora_i18n::tr!("ui-eep-import-sky")
+            })
             .clicked()
                 && self.rights.modify
             {
@@ -438,6 +432,17 @@ impl EnvEditorUi {
                     }
                     if super::menu::item_if(ui, p, "copy-filled", aurora_i18n::tr!("common-save-as"), save_as) {
                         out.push(EditorAction::SaveAsAsk);
+                    }
+                    if self.kind == Some(SettingsKind::Sky)
+                        && super::menu::item_if(
+                            ui,
+                            p,
+                            "file-export",
+                            aurora_i18n::tr!("ui-eep-export-sky"),
+                            idle && self.rights == Rights::FREE,
+                        )
+                    {
+                        out.push(EditorAction::ExportSky);
                     }
                     super::menu::separator(ui, p);
                     if super::menu::item(ui, p, "user-filled", aurora_i18n::tr!("common-apply-to-myself-only")) {
@@ -550,7 +555,18 @@ impl EnvEditorUi {
         let slot = self
             .picker
             .dropped_slot()
-            .and_then(|i| [TexSlot::Cloud, TexSlot::Sun, TexSlot::Moon, TexSlot::Normal].get(i).copied())
+            .and_then(|i| {
+                [
+                    TexSlot::Cloud,
+                    TexSlot::Sun,
+                    TexSlot::Moon,
+                    TexSlot::Normal,
+                    TexSlot::Rainbow,
+                    TexSlot::Halo,
+                ]
+                .get(i)
+                .copied()
+            })
             .or(self.picking);
         if !self.picker.open {
             self.picking = None;
@@ -570,7 +586,10 @@ impl EnvEditorUi {
                 match slot {
                     TexSlot::Cloud => after.cloud_id = id,
                     TexSlot::Sun => after.sun_id = id,
-                    _ => after.moon_id = id,
+                    TexSlot::Moon => after.moon_id = id,
+                    TexSlot::Rainbow => after.rainbow_id = id,
+                    TexSlot::Halo => after.halo_id = id,
+                    TexSlot::Normal => unreachable!(),
                 }
                 doc.edit_sky(&before, &after)
             }
@@ -628,6 +647,8 @@ impl EnvEditorUi {
             TexSlot::Sun => (Some(Uuid::nil()), true),
             TexSlot::Moon => (Some(eep::DEFAULT_MOON_ID), true),
             TexSlot::Normal => (Some(eep::DEFAULT_WATER_NORMAL), false),
+            TexSlot::Rainbow => (Some(eep::DEFAULT_RAINBOW_ID), true),
+            TexSlot::Halo => (Some(eep::DEFAULT_HALO_ID), true),
         };
         self.picker.open_with_defaults(label, id, default, none);
         // Local settings cannot be saved or applied (WLLocalTextureFixedBlock).
@@ -638,254 +659,6 @@ impl EnvEditorUi {
     pub(crate) fn demo_cloud_picker(&mut self) {
         if let Some(doc) = &self.doc {
             self.open_texture(TexSlot::Cloud, aurora_i18n::tr!("ui-env-editor-cloud-image"), doc.sky().cloud_id);
-        }
-    }
-
-    fn atmosphere_panel(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<EditorAction>) {
-        let Some(doc) = &mut self.doc else { return };
-        let before = doc.sky();
-        let mut s = before;
-        let mut extra_changed = false;
-        ui.spacing_mut().slider_width = 200.0;
-        egui::Grid::new("env_editor_atmos_colors")
-            .num_columns(4)
-            .spacing(Vec2::new(8.0, 4.0))
-            .show(ui, |ui| {
-                color(ui, p, aurora_i18n::tr!("common-ambient"), &mut s.ambient, SLIDER_SCALE_SUN_AMBIENT);
-                color(
-                    ui,
-                    p,
-                    aurora_i18n::tr!("ui-environment-blue-horizon"),
-                    &mut s.blue_horizon,
-                    SLIDER_SCALE_BLUE_HORIZON_DENSITY,
-                );
-                ui.end_row();
-                color(
-                    ui,
-                    p,
-                    aurora_i18n::tr!("ui-environment-blue-density"),
-                    &mut s.blue_density,
-                    SLIDER_SCALE_BLUE_HORIZON_DENSITY,
-                );
-                ui.end_row();
-            });
-        ui.add_space(4.0);
-        slider(
-            ui,
-            p,
-            aurora_i18n::tr!("ui-environment-haze-horizon"),
-            &mut s.haze_horizon,
-            0.0..=5.0,
-        );
-        slider(
-            ui,
-            p,
-            aurora_i18n::tr!("ui-environment-haze-density"),
-            &mut s.haze_density,
-            0.0..=5.0,
-        );
-        for (key, label, range) in [
-            (env_edit::MOISTURE_LEVEL, aurora_i18n::tr!("ui-env-editor-moisture"), 0.0..=1.0),
-            (
-                env_edit::DROPLET_RADIUS,
-                aurora_i18n::tr!("ui-env-editor-droplet-radius"),
-                5.0..=1000.0,
-            ),
-            (env_edit::ICE_LEVEL, aurora_i18n::tr!("ui-env-editor-ice-level"), 0.0..=1.0),
-        ] {
-            let mut v = doc.extra(key);
-            if slider(ui, p, label, &mut v, range).changed() {
-                doc.set_extra(key, v);
-                extra_changed = true;
-            }
-        }
-        // shown divided by SLIDER_SCALE_DENSITY_MULTIPLIER
-        let mut density = s.density_multiplier / SLIDER_SCALE_DENSITY_MULTIPLIER;
-        if slider(
-            ui,
-            p,
-            aurora_i18n::tr!("ui-env-editor-density-multiplier"),
-            &mut density,
-            0.0001..=2.0,
-        )
-        .changed()
-        {
-            s.density_multiplier = density * SLIDER_SCALE_DENSITY_MULTIPLIER;
-        }
-        slider(
-            ui,
-            p,
-            aurora_i18n::tr!("ui-env-editor-distance-multiplier"),
-            &mut s.distance_multiplier,
-            0.05..=1000.0,
-        );
-        slider(ui, p, aurora_i18n::tr!("ui-env-editor-max-altitude"), &mut s.max_y, 0.0..=10000.0);
-        let mut ambiance = s.probe_ambiance;
-        if slider(ui, p, aurora_i18n::tr!("ui-environment-probe-ambiance"), &mut ambiance, 0.0..=10.0)
-            .on_hover_text(aurora_i18n::tr!(
-                "ui-environment-intensity-of-indirect-environment-lighting-at-zero-hdr-scale"
-            ))
-            .changed()
-        {
-            s.probe_ambiance = ambiance;
-            s.can_auto_adjust = false;
-        }
-        // updateGammaLabel
-        let hdr = s.probe_ambiance != 0.0;
-        let r = slider(
-            ui,
-            p,
-            if hdr {
-                aurora_i18n::tr!("ui-environment-hdr-scale")
-            } else {
-                aurora_i18n::tr!("common-brightness")
-            },
-            &mut s.gamma,
-            0.0..=20.0,
-        );
-        if hdr {
-            r.on_hover_text(aurora_i18n::tr!(
-                "ui-environment-intensity-of-lighting-effects-such-as-realistic-bright-skies"
-            ));
-        }
-        if doc.edit_sky(&before, &s) || extra_changed {
-            self.mark(out);
-        }
-    }
-
-    fn clouds_panel(&mut self, ui: &mut egui::Ui, p: &Palette, images: &HashMap<Uuid, egui::TextureHandle>, out: &mut Vec<EditorAction>) {
-        let Some(doc) = &self.doc else { return };
-        let before = doc.sky();
-        let mut s = before;
-        ui.spacing_mut().slider_width = 200.0;
-        egui::Grid::new("env_editor_cloud_color").num_columns(2).show(ui, |ui| {
-            color(ui, p, aurora_i18n::tr!("ui-env-editor-cloud-color"), &mut s.cloud_color, 1.0);
-            ui.end_row();
-        });
-        slider(
-            ui,
-            p,
-            aurora_i18n::tr!("ui-environment-cloud-coverage"),
-            &mut s.cloud_shadow,
-            0.0..=1.0,
-        );
-        slider(ui, p, aurora_i18n::tr!("ui-environment-cloud-size"), &mut s.cloud_scale, 0.01..=3.0);
-        slider(
-            ui,
-            p,
-            aurora_i18n::tr!("ui-env-editor-cloud-variance"),
-            &mut s.cloud_variance,
-            0.0..=1.0,
-        );
-        ui.add_space(4.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(aurora_i18n::tr!("ui-env-editor-cloud-scroll"))
-                        .size(12.0)
-                        .color(p.ink),
-                );
-                xy_pad(ui, p, "cloud_scroll", &mut s.cloud_scroll_rate, 30.0, true);
-            });
-            ui.add_space(16.0);
-            let id = s.cloud_id;
-            self.texture(ui, p, images, TexSlot::Cloud, aurora_i18n::tr!("ui-env-editor-cloud-image"), id);
-        });
-        ui.add_space(4.0);
-        for (label, v, d_max) in [
-            (aurora_i18n::tr!("ui-env-editor-cloud-density"), &mut s.cloud_pos_density1, 3.0),
-            (aurora_i18n::tr!("ui-env-editor-cloud-detail"), &mut s.cloud_pos_density2, 1.0),
-        ] {
-            ui.label(RichText::new(label).size(12.5).strong().color(p.ink));
-            slider(ui, p, aurora_i18n::tr!("ui-env-editor-axis-x"), &mut v.x, 0.0..=1.0);
-            slider(ui, p, aurora_i18n::tr!("ui-env-editor-axis-y"), &mut v.y, 0.0..=1.0);
-            slider(ui, p, aurora_i18n::tr!("ui-env-editor-axis-d"), &mut v.z, 0.0..=d_max);
-        }
-        if let Some(doc) = &mut self.doc
-            && doc.edit_sky(&before, &s)
-        {
-            self.mark(out);
-        }
-    }
-
-    fn sun_moon_panel(&mut self, ui: &mut egui::Ui, p: &Palette, images: &HashMap<Uuid, egui::TextureHandle>, out: &mut Vec<EditorAction>) {
-        let Some(doc) = &self.doc else { return };
-        let before = doc.sky();
-        let mut s = before;
-        ui.spacing_mut().slider_width = 180.0;
-        widgets::section_header(ui, p, "sun-filled", aurora_i18n::tr!("ui-environment-sun"));
-        ui.horizontal_top(|ui| {
-            let (mut az, mut el) = azimuth_elevation(s.sun_rotation);
-            if sky_dome(ui, p, "sun_dome", &mut az, &mut el, p.amber) {
-                s.sun_rotation = rotation_from(az, el);
-            }
-            ui.vertical(|ui| {
-                let a = slider(ui, p, aurora_i18n::tr!("ui-environment-azimuth"), &mut az, 0.0..=359.99).changed();
-                let e = slider(ui, p, aurora_i18n::tr!("ui-environment-elevation"), &mut el, -90.0..=90.0).changed();
-                if a || e {
-                    s.sun_rotation = rotation_from(az, el);
-                }
-                slider(ui, p, aurora_i18n::tr!("common-scale"), &mut s.sun_scale, 0.25..=20.0);
-                // glow: size 40..0.2 shown as 0..1.99, focus scaled by -5
-                let mut focus = s.glow.z / SLIDER_SCALE_GLOW_B;
-                let mut size = 2.0 - s.glow.x / SLIDER_SCALE_GLOW_R;
-                let f = slider(ui, p, aurora_i18n::tr!("ui-environment-glare-sharpness"), &mut focus, -2.0..=2.0).changed();
-                let z = slider(ui, p, aurora_i18n::tr!("ui-environment-glow-size"), &mut size, 0.0..=1.99).changed();
-                if f || z {
-                    s.glow = Vec3::new((2.0 - size) * SLIDER_SCALE_GLOW_R, 0.0, focus * SLIDER_SCALE_GLOW_B);
-                }
-                slider(
-                    ui,
-                    p,
-                    aurora_i18n::tr!("ui-environment-star-brightness"),
-                    &mut s.star_brightness,
-                    0.0..=500.0,
-                );
-            });
-        });
-        ui.horizontal_top(|ui| {
-            egui::Grid::new("env_editor_sun_color").num_columns(2).show(ui, |ui| {
-                color(
-                    ui,
-                    p,
-                    aurora_i18n::tr!("ui-env-editor-sun-color"),
-                    &mut s.sunlight,
-                    SLIDER_SCALE_SUN_AMBIENT,
-                );
-                ui.end_row();
-            });
-        });
-        let sun_id = s.sun_id;
-        self.texture(ui, p, images, TexSlot::Sun, aurora_i18n::tr!("ui-env-editor-sun-image"), sun_id);
-        ui.add_space(6.0);
-        widgets::section_header(ui, p, "moon-filled", aurora_i18n::tr!("ui-environment-moon"));
-        ui.horizontal_top(|ui| {
-            let (mut az, mut el) = azimuth_elevation(s.moon_rotation);
-            if sky_dome(ui, p, "moon_dome", &mut az, &mut el, p.violet_light) {
-                s.moon_rotation = rotation_from(az, el);
-            }
-            ui.vertical(|ui| {
-                let a = slider(ui, p, aurora_i18n::tr!("ui-environment-azimuth"), &mut az, 0.0..=359.99).changed();
-                let e = slider(ui, p, aurora_i18n::tr!("ui-environment-elevation"), &mut el, -90.0..=90.0).changed();
-                if a || e {
-                    s.moon_rotation = rotation_from(az, el);
-                }
-                slider(ui, p, aurora_i18n::tr!("common-scale"), &mut s.moon_scale, 0.25..=20.0);
-                slider(
-                    ui,
-                    p,
-                    aurora_i18n::tr!("ui-env-editor-moon-brightness"),
-                    &mut s.moon_brightness,
-                    0.0..=1.0,
-                );
-            });
-        });
-        let moon_id = s.moon_id;
-        self.texture(ui, p, images, TexSlot::Moon, aurora_i18n::tr!("ui-env-editor-moon-image"), moon_id);
-        if let Some(doc) = &mut self.doc
-            && doc.edit_sky(&before, &s)
-        {
-            self.mark(out);
         }
     }
 

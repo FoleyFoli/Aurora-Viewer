@@ -171,13 +171,33 @@ impl SettingsDoc {
         }
     }
 
+    // Replace only edited components; a native or imported sky may have
+    // additional components or higher precision values in its source map.
+    fn set_sky_vector(&mut self, key: &str, old: &[f32], new: &[f32]) {
+        let nested = &self.map["legacy_haze"];
+        let source = if LEGACY_HAZE.contains(&key) && nested.has(key) {
+            &nested[key]
+        } else {
+            &self.map[key]
+        };
+        let mut values = source.as_array().to_vec();
+        for (i, value) in new.iter().enumerate() {
+            if i >= values.len() {
+                values.push(Llsd::Real(*value as f64));
+            } else if old[i] != *value {
+                values[i] = Llsd::Real(*value as f64);
+            }
+        }
+        self.set(key, Llsd::Array(values));
+    }
+
     /// Write the fields of `after` that differ from `before` (the panels'
     /// setters, one per control). Returns whether anything changed.
     pub fn edit_sky(&mut self, before: &SkyFrame, after: &SkyFrame) -> bool {
         let mut changed = false;
         let mut v3 = |doc: &mut Self, key: &str, a: Vec3, b: Vec3| {
             if a != b {
-                doc.set(key, eep::llsd_vec3(b));
+                doc.set_sky_vector(key, &a.to_array(), &b.to_array());
                 changed = true;
             }
         };
@@ -208,8 +228,15 @@ impl SettingsDoc {
         real(self, "moon_brightness", before.moon_brightness, after.moon_brightness);
         real(self, "star_brightness", before.star_brightness, after.star_brightness);
         real(self, "gamma", before.gamma, after.gamma);
+        real(self, "moisture_level", before.moisture_level, after.moisture_level);
+        real(self, "ice_level", before.ice_level, after.ice_level);
+        real(self, "droplet_radius", before.droplet_radius, after.droplet_radius);
         if before.cloud_scroll_rate != after.cloud_scroll_rate {
-            self.set("cloud_scroll_rate", eep::llsd_vec2(after.cloud_scroll_rate));
+            self.set_sky_vector(
+                "cloud_scroll_rate",
+                &before.cloud_scroll_rate.to_array(),
+                &after.cloud_scroll_rate.to_array(),
+            );
             changed = true;
         }
         for (key, a, b) in [
@@ -225,6 +252,8 @@ impl SettingsDoc {
             ("cloud_id", before.cloud_id, after.cloud_id),
             ("sun_id", before.sun_id, after.sun_id),
             ("moon_id", before.moon_id, after.moon_id),
+            ("rainbow_id", before.rainbow_id, after.rainbow_id),
+            ("halo_id", before.halo_id, after.halo_id),
         ] {
             if a != b {
                 self.set(key, Llsd::Uuid(b));
@@ -623,6 +652,35 @@ mod tests {
             "legacy_haze" => llsd_map! {"blue_density" => Llsd::Array(vec![0.1.into(), 0.2.into(), 0.3.into()])},
         })
         .expect("a sky")
+    }
+
+    #[test]
+    fn sky_controls_write_native_optics_and_preserve_unedited_color_components() {
+        let mut doc = sky_doc();
+        let original = Llsd::Array(vec![0.3141592653589.into(), 0.2.into(), 0.3.into(), 0.75.into()]);
+        doc.map.insert("ambient", original.clone());
+        let before = doc.sky();
+        let mut after = before;
+        after.ambient.y = 0.5;
+        after.moisture_level = 0.125;
+        after.ice_level = 0.625;
+        after.droplet_radius = 475.0;
+        after.rainbow_id = uuid::Uuid::from_u128(10);
+        after.halo_id = uuid::Uuid::from_u128(11);
+        assert!(doc.edit_sky(&before, &after));
+        let read = SettingsDoc::from_asset(&doc.to_asset()).unwrap();
+        let haze = &read.llsd_ref()["legacy_haze"];
+        let channels = haze["ambient"].as_array();
+        assert_eq!(channels.len(), 4);
+        assert_eq!(channels[0], original.as_array()[0]);
+        assert_eq!(channels[3], original.as_array()[3]);
+        assert!(!read.llsd_ref().has("ambient"));
+        assert_eq!(read.sky().ambient.y, 0.5);
+        assert_eq!(read.sky().rainbow_id, after.rainbow_id);
+        assert_eq!(read.sky().halo_id, after.halo_id);
+        assert_eq!(read.sky().moisture_level, after.moisture_level);
+        assert_eq!(read.sky().ice_level, after.ice_level);
+        assert_eq!(read.sky().droplet_radius, after.droplet_radius);
     }
 
     #[test]

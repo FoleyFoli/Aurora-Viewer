@@ -14,6 +14,7 @@
 //! at the time cursor.
 
 pub mod orbits;
+pub mod sky_tools;
 
 use super::eep::{self, DayCycle, Settings, SkyFrame, WaterFrame};
 use super::env_edit::SettingsDoc;
@@ -57,8 +58,49 @@ pub enum TrackError {
 pub struct DayDoc {
     /// The day's own keys (name, type, flags…), without frames and tracks.
     map: Llsd,
+    // Native water links can contain external IDs and extra fields that a
+    // sampled WaterFrame cannot express. Keep their source for a sky-only edit.
+    original_water: Option<std::sync::Arc<OriginalWater>>,
     /// Key frames by track, sorted by position.
     pub tracks: [Vec<(f32, Llsd)>; TRACKS],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct OriginalWater {
+    keys: Llsd,
+    frames: aurora_llsd::Map,
+    decoded: Vec<(f32, Llsd)>,
+}
+
+impl OriginalWater {
+    fn capture(map: &Llsd, decoded: &[(f32, Llsd)]) -> Option<std::sync::Arc<Self>> {
+        let keys = map["tracks"].at(TRACK_WATER);
+        if keys.as_array().is_empty() {
+            return None;
+        }
+        let mut frames: aurora_llsd::Map = map["frames"]
+            .as_map()?
+            .iter()
+            .filter(|(_, frame)| frame["type"].as_str() == "water")
+            .map(|(id, f)| (id.clone(), f.clone()))
+            .collect();
+        for key in keys.as_array() {
+            if let Some(name) = key.as_map().and_then(|m| m.get("key_name")).map(Llsd::as_str) {
+                let frame = &map["frames"][name];
+                if !frame.is_map() || (frame.has("type") && frame["type"].as_str() != "water") {
+                    return None;
+                }
+                frames.insert(name.to_owned(), frame.clone());
+            } else if key["key_id"].as_uuid().is_nil() {
+                return None;
+            }
+        }
+        Some(std::sync::Arc::new(Self {
+            keys: keys.clone(),
+            frames,
+            decoded: decoded.to_vec(),
+        }))
+    }
 }
 
 fn frame_type(track: usize) -> &'static str {
@@ -71,17 +113,18 @@ fn reference_sky(base: SkyFrame, sun: glam::Quat, moon: glam::Quat) -> SkyFrame 
     let daylight = ((elevation + 12.0) / 32.0).clamp(0.0, 1.0);
     let warmth = (1.0 - (elevation - 2.0).abs() / 12.0).max(0.0);
     let sunlight = Vec3::new(0.20, 0.24, 0.34).lerp(Vec3::new(1.0, 0.97, 0.91), daylight);
-    SkyFrame {
+    let mut sky = SkyFrame {
         sun_rotation: sun,
         moon_rotation: moon,
         sunlight: sunlight.lerp(Vec3::new(0.91, 0.69, 0.50), warmth),
         ambient: Vec3::new(0.07, 0.09, 0.14).lerp(Vec3::new(0.34, 0.36, 0.40), daylight),
         blue_horizon: Vec3::new(0.14, 0.18, 0.28).lerp(base.blue_horizon, daylight),
-        star_brightness: 180.0 * (1.0 - daylight),
         probe_ambiance: 1.0,
         can_auto_adjust: false,
         ..base
-    }
+    };
+    sky.star_brightness = sky_tools::stars(&sky);
+    sky
 }
 
 impl DayDoc {
@@ -93,6 +136,7 @@ impl DayDoc {
 
         let mut day = Self {
             map: aurora_llsd::llsd_map! { "type" => "daycycle", "name" => "Temperate Equinox" },
+            original_water: None,
             tracks: Default::default(),
         };
         let (sin_lat, cos_lat) = 42.0_f32.to_radians().sin_cos();
@@ -115,9 +159,11 @@ impl DayDoc {
 
     /// A new standard EEP asset. Only the ordinary sky settings and key
     /// positions are stored, so other viewers can play the authored day.
+    #[cfg(test)]
     pub fn orbital_day(settings: orbits::Orbits, name: &str) -> Self {
         let mut day = Self {
             map: aurora_llsd::llsd_map! { "type" => "daycycle", "name" => name },
+            original_water: None,
             tracks: Default::default(),
         };
         let base = SkyFrame::default();
@@ -157,12 +203,17 @@ impl DayDoc {
             }
             track.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
+        let original_water = OriginalWater::capture(&v, &tracks[TRACK_WATER]);
         let mut map = v;
         if let Llsd::Map(m) = &mut map {
             m.remove("frames");
             m.remove("tracks");
         }
-        Some(DayDoc { map, tracks })
+        Some(DayDoc {
+            map,
+            tracks,
+            original_water,
+        })
     }
 
     pub fn from_asset(data: &[u8]) -> Option<DayDoc> {
@@ -175,6 +226,11 @@ impl DayDoc {
         if self.tracks[TRACK_WATER].is_empty() {
             let w = SettingsDoc::snapshot_water(&WaterFrame::default(), "");
             self.tracks[TRACK_WATER].push((0.5, without_name(w.into_llsd())));
+            if let Some(original) = &mut self.original_water
+                && original.decoded.is_empty()
+            {
+                std::sync::Arc::make_mut(original).decoded.clone_from(&self.tracks[TRACK_WATER]);
+            }
         }
         if self.tracks[TRACK_GROUND].is_empty() {
             self.tracks[TRACK_GROUND].push((0.5, SkyFrame::default().settings_llsd()));
@@ -206,15 +262,28 @@ impl DayDoc {
 
     /// The settings map (LLSettingsDay::getSettings).
     pub fn to_llsd(&self) -> Llsd {
-        let mut frames = aurora_llsd::Map::new();
+        let water = self
+            .original_water
+            .as_deref()
+            .filter(|original| original.decoded == self.tracks[TRACK_WATER]);
+        let mut frames = water.map(|original| original.frames.clone()).unwrap_or_default();
         let mut tracks = Vec::with_capacity(TRACKS);
-        for track in &self.tracks {
+        for (index, track) in self.tracks.iter().enumerate() {
+            if index == TRACK_WATER
+                && let Some(original) = water
+            {
+                tracks.push(original.keys.clone());
+                continue;
+            }
             let mut keys = Vec::with_capacity(track.len());
             for (pos, frame) in track {
                 let text = aurora_llsd::to_notation(frame);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 text.hash(&mut h);
-                let name = h.finish().to_string();
+                let mut name = h.finish().to_string();
+                while frames.get(&name).is_some_and(|existing| existing != frame) {
+                    name.push('_');
+                }
                 frames.insert(name.clone(), frame.clone());
                 keys.push(aurora_llsd::llsd_map! {"key_keyframe" => *pos as f64, "key_name" => name});
             }
@@ -241,8 +310,7 @@ impl DayDoc {
     /// selected sky track (the ground when it is empty), or the last sky
     /// track for the water (reblendSettings keeps the sky blender's track).
     pub fn frames_at(&self, day: &DayCycle, pos: f32, sky_track: usize) -> (SkyFrame, WaterFrame) {
-        let t = sky_track.clamp(TRACK_GROUND, TRACKS - 1);
-        let t = if self.tracks[t].is_empty() { TRACK_GROUND } else { t };
+        let t = self.effective_sky(sky_track);
         (day.sky_at(pos, t - 1), day.water_at(pos))
     }
 
@@ -630,6 +698,42 @@ mod tests {
         assert!((result.sky_at(0.5, 0).cloud_shadow - 0.65).abs() < 1e-6);
         assert_eq!(result.water_at(0.5), WaterFrame::default());
         assert_eq!(saved.source_flags(), 0);
+    }
+
+    #[test]
+    fn sky_edits_keep_native_water_links_and_unused_water_assets() {
+        let mut source = day().to_llsd();
+        let names = source["frames"].as_map().unwrap();
+        let water = names
+            .iter()
+            .find(|(_, v)| v["type"].as_str() == "water" && v.has("water_fog_density"))
+            .unwrap()
+            .0
+            .clone();
+        let external = uuid::Uuid::from_u128(42);
+        let link = llsd_map! {"key_name"=>water.clone(),"key_keyframe"=>0.321012345678_f64,"test_metadata"=>Llsd::Binary(vec![1,2,3])};
+        let keys = Llsd::Array(vec![link, llsd_map! {"key_keyframe"=>0.7,"key_id"=>external}]);
+        let mut tracks = source["tracks"].as_array().to_vec();
+        tracks[0] = keys.clone();
+        source.insert("tracks", Llsd::Array(tracks));
+        let mut frames = source["frames"].clone();
+        let unused = llsd_map! {"type"=>"water","custom_metadata"=>Llsd::Date(12.)};
+        frames.insert("unused-water", unused.clone());
+        source.insert("frames", frames);
+        let mut d = DayDoc::from_llsd(source.clone()).unwrap();
+        let mut f = d.frame_doc(1, 0).unwrap();
+        let old = f.sky();
+        f.edit_sky(&old, &SkyFrame { gamma: 1.65, ..old });
+        d.set_frame(1, 0, &f);
+        let saved = d.to_llsd();
+        assert_eq!(saved["tracks"].at(0), &keys);
+        assert_eq!(saved["frames"][water.as_str()], source["frames"][water.as_str()]);
+        assert_eq!(saved["frames"]["unused-water"], unused);
+        assert_eq!(DayDoc::from_asset(&d.to_asset()).unwrap().to_llsd(), saved);
+        d.tracks[0][0].1.insert("water_fog_density", 8.0);
+        let changed = d.to_llsd();
+        let name = changed["tracks"].at(0).at(0)["key_name"].as_str();
+        assert_eq!(changed["frames"][name]["water_fog_density"].as_f32(), 8.0);
     }
 
     /// A sky put in a day loses its name, whatever the name holds (an old

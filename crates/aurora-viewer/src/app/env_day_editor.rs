@@ -127,7 +127,6 @@ impl App {
             self.day_editor.wait_item = None;
             self.day_editor_load(item);
         }
-        self.day_editor_imported();
         if !self.day_editor.open {
             return;
         }
@@ -168,7 +167,10 @@ impl App {
                 continue;
             }
             match action {
-                DayAction::Import => self.day_editor_import(),
+                DayAction::Import => self.choose_eep_import(super::env_files::Target::Day),
+                DayAction::ExportDay => self.choose_eep_export(super::env_files::Target::Day),
+                DayAction::ExportKeySky => self.choose_eep_export(super::env_files::Target::Key),
+                DayAction::ImportKeySky => self.choose_eep_import(super::env_files::Target::Key),
                 DayAction::SaveAsAsk => self.day_editor.ask_save_as(),
                 DayAction::ApplyParcel => self.day_editor_apply(false),
                 DayAction::ApplyRegion => self.day_editor_apply(true),

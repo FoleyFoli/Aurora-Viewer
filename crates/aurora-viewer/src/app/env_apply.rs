@@ -42,9 +42,6 @@ pub(super) struct Applying {
     sender: Sender,
 }
 
-/// A Windlight day read for "Import": None when the dialog was cancelled.
-pub(super) type DayImport = Option<Result<DayDoc, String>>;
-
 /// The parcel or region day an editor clones or opens, with its timing.
 fn day_doc(map: &Llsd) -> Option<DayDoc> {
     let mut map = map.clone();
@@ -698,24 +695,6 @@ impl App {
         self.day_editor.message = Some((aurora_i18n::tr!("ui-env-editor-load-failed", name = "Default Day Cycle"), true));
     }
 
-    /// "Import" of the day cycle editor (doImportFromDisk): a Windlight day
-    /// file and the skies and water next to its folder, read off the frame.
-    pub(super) fn day_editor_import(&mut self) {
-        if self.day_import.is_some() {
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.day_import = Some(rx);
-        std::thread::spawn(move || {
-            let result = rfd::FileDialog::new()
-                .set_title(aurora_i18n::tr!("ui-day-editor-import-tip"))
-                .add_filter("XML", &["xml"])
-                .pick_file()
-                .map(|path| import_day_file(&path));
-            let _ = tx.send(result);
-        });
-    }
-
     /// `AURORA_DEMO_ENV_EDITOR=parcel|region|custom` (`-refused`: the
     /// simulator refuses inline days):
     /// - `parcel`: the sky editor on "My purple sky" (frame 400), applied to
@@ -778,32 +757,13 @@ impl App {
             _ => {}
         }
     }
-
-    /// The imported day, or WLImportFail.
-    pub(super) fn day_editor_imported(&mut self) {
-        let Some(rx) = &self.day_import else { return };
-        let Ok(result) = rx.try_recv() else { return };
-        self.day_import = None;
-        match result {
-            None => {}
-            Some(Ok(doc)) => {
-                log::info!("windlight day imported: {}", doc.name());
-                self.day_editor.imported(doc);
-                self.show_day_edit();
-            }
-            Some(Err(text)) => {
-                log::warn!("windlight day import failed");
-                self.env_alert(aurora_i18n::tr!("ui-day-editor-title"), text);
-            }
-        }
-    }
 }
 
 /// LLEnvironment::createDayCycleFromLegacyPreset on a file: the preset name
 /// is the file's, the skies and water are read from the `skies` and `water`
 /// folders beside its folder, or from Firestorm's built-in presets when a
 /// folder is missing.
-fn import_day_file(path: &Path) -> Result<DayDoc, String> {
+pub(super) fn import_legacy_day_file(path: &Path, data: &[u8]) -> Result<DayDoc, String> {
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let shown = path.display().to_string();
     let fail = |reasons: String| {
@@ -814,10 +774,6 @@ fn import_day_file(path: &Path) -> Result<DayDoc, String> {
             reasons = reasons
         )
     };
-    let data = std::fs::read(path).map_err(|e| {
-        log::warn!("windlight day {}: {e}", path.display());
-        fail(aurora_i18n::tr!("ui-day-editor-import-file-error", file = shown.as_str()))
-    })?;
     let base = path.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let mut read = |folder: LegacyFolder, preset: &str| -> Result<(Vec<u8>, String), String> {
         let dir = base.join(match folder {
@@ -840,7 +796,7 @@ fn import_day_file(path: &Path) -> Result<DayDoc, String> {
         }
         Err(dir.join(&names[0]).display().to_string())
     };
-    DayDoc::import_legacy(&data, &shown, &name, &mut read).map_err(|e| {
+    DayDoc::import_legacy(data, &shown, &name, &mut read).map_err(|e| {
         let reasons = match e {
             LegacyError::Open(file) | LegacyError::Parse(file) => {
                 aurora_i18n::tr!("ui-day-editor-import-file-error", file = file)

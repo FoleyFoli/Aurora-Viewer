@@ -85,6 +85,7 @@ mod egui_shadow;
 mod env_apply;
 mod env_day_editor;
 mod env_editor;
+mod env_files;
 mod external_links;
 mod follow;
 mod game_control;
@@ -1251,7 +1252,7 @@ pub struct App {
     /// A sky, water or day item the day editor waits for, and what for.
     day_fetch: Option<(uuid::Uuid, env_day_editor::DayFetch)>,
     /// A Windlight day being read for the day editor's "Import".
-    day_import: Option<std::sync::mpsc::Receiver<env_apply::DayImport>>,
+    env_file: Option<env_files::Pending>,
     /// The ExtEnvironment update an editor sent and waits for.
     env_applying: Option<env_apply::Applying>,
     /// The sun and moon beacons when the first environment editor opened.
@@ -2420,7 +2421,7 @@ impl App {
             env_import: None,
             day_editor: Default::default(),
             day_fetch: None,
-            day_import: None,
+            env_file: None,
             env_applying: None,
             env_beacons_saved: None,
             demo: false,
@@ -3795,7 +3796,7 @@ impl App {
         self.env_import = None;
         self.day_editor.close();
         self.day_fetch = None;
-        self.day_import = None;
+        self.env_file = None;
         self.env_applying = None;
         self.env_beacons_frame();
         self.world.eep.clear_edit();

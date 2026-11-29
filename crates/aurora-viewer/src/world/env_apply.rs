@@ -94,6 +94,8 @@ pub enum LocalField {
     Sun,
     Moon,
     CloudNoise,
+    Rainbow,
+    Halo,
     Bloom,
     NormalMap,
     Transparent,
@@ -105,6 +107,8 @@ impl LocalField {
             LocalField::Sun => aurora_i18n::tr!("ui-environment-sun"),
             LocalField::Moon => aurora_i18n::tr!("ui-environment-moon"),
             LocalField::CloudNoise => aurora_i18n::tr!("ui-env-apply-cloud-noise"),
+            LocalField::Rainbow => aurora_i18n::tr!("ui-eep-rainbow-image"),
+            LocalField::Halo => aurora_i18n::tr!("ui-eep-halo-image"),
             LocalField::Bloom => aurora_i18n::tr!("ui-env-apply-bloom"),
             LocalField::NormalMap => aurora_i18n::tr!("ui-env-editor-normal-map"),
             LocalField::Transparent => aurora_i18n::tr!("ui-env-apply-transparent"),
@@ -127,6 +131,8 @@ pub fn local_texture(map: &Llsd, water: bool, is_local: &dyn Fn(Uuid) -> bool) -
             ("moon_id", LocalField::Moon),
             ("cloud_id", LocalField::CloudNoise),
             ("bloom_id", LocalField::Bloom),
+            ("rainbow_id", LocalField::Rainbow),
+            ("halo_id", LocalField::Halo),
         ]
     };
     fields
@@ -229,6 +235,16 @@ mod tests {
         assert_eq!(apply_flags(Some(0x4000 | 0x8000), FLAG_NOMOD), FLAG_NOMOD | FLAG_NOTRANS);
         assert_eq!(Target::Region.local_id(), -1);
         assert_eq!(Target::Parcel(3).local_id(), 3);
+    }
+
+    #[test]
+    fn optical_images_use_the_same_local_file_restrictions_as_sun_and_moon() {
+        let local = Uuid::from_u128(144);
+        for (key, field) in [("rainbow_id", LocalField::Rainbow), ("halo_id", LocalField::Halo)] {
+            let mut sky = llsd_map! {"type" => "sky"};
+            sky.insert(key, local);
+            assert_eq!(local_texture(&sky, false, &|id| id == local), Some(field));
+        }
     }
 
     #[test]

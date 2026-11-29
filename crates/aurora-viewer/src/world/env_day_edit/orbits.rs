@@ -1,5 +1,6 @@
 //! A representative solar day in a local east/north/up frame. The Moon has
 //! its own transit and declination. The resulting asset repeats every EEP day.
+#[cfg(test)]
 use super::{MAX_FRAMES, OVERLAP, loop_distance, snap};
 use glam::{Quat, Vec3};
 use std::f32::consts::TAU;
@@ -46,6 +47,7 @@ impl Orbits {
 
     /// Geometric centre crossings, in fractions of the day. At a grazing
     /// transit the body touches this elevation without crossing it.
+    #[cfg(test)]
     pub fn crossings(self, elevation: f32, moon: bool) -> Option<[f32; 2]> {
         let (transit, dec) = self.body(moon);
         let (sl, cl) = self.latitude.to_radians().sin_cos();
@@ -61,6 +63,7 @@ impl Orbits {
         Some([(transit - dt).rem_euclid(1.0), (transit + dt).rem_euclid(1.0)])
     }
 
+    #[cfg(test)]
     pub fn key_times(self) -> Vec<f32> {
         let mut keys = Vec::with_capacity(MAX_FRAMES);
         let mut add = |t: f32| {

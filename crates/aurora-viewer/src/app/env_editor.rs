@@ -140,7 +140,7 @@ impl App {
     }
 
     /// updateEditEnvironment: the edit slot shows the document.
-    fn show_env_edit(&mut self) {
+    pub(super) fn show_env_edit(&mut self) {
         let Some(doc) = &self.env_editor.doc else {
             return;
         };
@@ -152,6 +152,7 @@ impl App {
     }
 
     pub(super) fn draw_env_editor(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        self.poll_eep_file();
         self.env_apply_answers();
         self.env_beacons_frame();
         if let Some(item) = self.env_editor.wait_item
@@ -212,7 +213,11 @@ impl App {
                     self.world.eep.preview_lighting(enhanced);
                 }
                 EditorAction::Load(item) => self.env_editor_load(item),
+                EditorAction::Import if self.env_editor.kind == Some(SettingsKind::Sky) => {
+                    self.choose_eep_import(super::env_files::Target::Sky)
+                }
                 EditorAction::Import => self.env_editor_import(),
+                EditorAction::ExportSky => self.choose_eep_export(super::env_files::Target::Sky),
                 EditorAction::Save => self.env_editor_save(None),
                 EditorAction::SaveAsAsk => self.env_editor.ask_save_as(),
                 EditorAction::SaveAs(name) => self.env_editor_save(Some(name)),
