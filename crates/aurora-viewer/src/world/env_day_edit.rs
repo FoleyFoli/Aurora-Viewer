@@ -13,6 +13,8 @@
 //! loop_overlap), and DEFAULT_FRAME_SLOP_FACTOR to tell whether a frame sits
 //! at the time cursor.
 
+pub mod orbits;
+
 use super::eep::{self, DayCycle, Settings, SkyFrame, WaterFrame};
 use super::env_edit::SettingsDoc;
 use aurora_llsd::Llsd;
@@ -63,6 +65,25 @@ fn frame_type(track: usize) -> &'static str {
     if track == TRACK_WATER { "water" } else { "sky" }
 }
 
+fn reference_sky(base: SkyFrame, sun: glam::Quat, moon: glam::Quat) -> SkyFrame {
+    use glam::Vec3;
+    let elevation = (sun * Vec3::X).z.clamp(-1.0, 1.0).asin().to_degrees();
+    let daylight = ((elevation + 12.0) / 32.0).clamp(0.0, 1.0);
+    let warmth = (1.0 - (elevation - 2.0).abs() / 12.0).max(0.0);
+    let sunlight = Vec3::new(0.20, 0.24, 0.34).lerp(Vec3::new(1.0, 0.97, 0.91), daylight);
+    SkyFrame {
+        sun_rotation: sun,
+        moon_rotation: moon,
+        sunlight: sunlight.lerp(Vec3::new(0.91, 0.69, 0.50), warmth),
+        ambient: Vec3::new(0.07, 0.09, 0.14).lerp(Vec3::new(0.34, 0.36, 0.40), daylight),
+        blue_horizon: Vec3::new(0.14, 0.18, 0.28).lerp(base.blue_horizon, daylight),
+        star_brightness: 180.0 * (1.0 - daylight),
+        probe_ambiance: 1.0,
+        can_auto_adjust: false,
+        ..base
+    }
+}
+
 impl DayDoc {
     /// A new, ordinary EEP day. The astronomical reference is a fixed
     /// equinox at 42 degrees north, with solar noon at half the cycle.
@@ -85,23 +106,29 @@ impl DayDoc {
         // near the horizon describe the changing light on the stock editor grid.
         for position in [0.0, 0.18, 0.215, 0.25, 0.285, 0.36, 0.5, 0.64, 0.715, 0.75, 0.785, 0.82] {
             let sun = Quat::from_axis_angle(pole, TAU * (0.25 - position));
-            let elevation = (sun * Vec3::X).z.clamp(-1.0, 1.0).asin().to_degrees();
-            let daylight = ((elevation + 12.0) / 32.0).clamp(0.0, 1.0);
-            let warmth = (1.0 - (elevation - 2.0).abs() / 12.0).max(0.0);
-            let sunlight = Vec3::new(0.20, 0.24, 0.34).lerp(Vec3::new(1.0, 0.97, 0.91), daylight);
-            let sky = SkyFrame {
-                sun_rotation: sun,
-                moon_rotation: sun * full_moon,
-                sunlight: sunlight.lerp(Vec3::new(0.91, 0.69, 0.50), warmth),
-                ambient: Vec3::new(0.07, 0.09, 0.14).lerp(Vec3::new(0.34, 0.36, 0.40), daylight),
-                blue_horizon: Vec3::new(0.14, 0.18, 0.28).lerp(base.blue_horizon, daylight),
-                star_brightness: 180.0 * (1.0 - daylight),
-                probe_ambiance: 1.0,
-                can_auto_adjust: false,
-                ..base
-            };
+            let sky = reference_sky(base, sun, sun * full_moon);
             day.tracks[TRACK_GROUND].push((position, sky.settings_llsd()));
         }
+        day.ensure_defaults();
+        day
+    }
+
+    /// A new standard EEP asset. Only the ordinary sky settings and key
+    /// positions are stored, so other viewers can play the authored day.
+    pub fn orbital_day(settings: orbits::Orbits, name: &str) -> Self {
+        let mut day = Self {
+            map: aurora_llsd::llsd_map! { "type" => "daycycle", "name" => name },
+            tracks: Default::default(),
+        };
+        let base = SkyFrame::default();
+        day.tracks[TRACK_GROUND] = settings
+            .key_times()
+            .into_iter()
+            .map(|time| {
+                let sky = reference_sky(base, settings.attitude(time, false), settings.attitude(time, true));
+                (time, sky.settings_llsd())
+            })
+            .collect();
         day.ensure_defaults();
         day
     }
@@ -522,6 +549,58 @@ mod tests {
             let sky = day.sky_at(phase, 0);
             assert!(sky.sun_direction().distance(expected) < 0.00001, "sun at {minute}");
             assert!(sky.moon_direction().distance(-expected) < 0.00001, "moon at {minute}");
+        }
+    }
+
+    #[test]
+    fn authored_orbits_play_in_native_eep_after_save() {
+        use glam::Vec3;
+        use orbits::Orbits;
+        for latitude in [-90., -65., -42., 0., 42., 68., 90.] {
+            for sun_declination in [-23.44, 0., 23.44] {
+                let settings = Orbits {
+                    latitude,
+                    sun_declination,
+                    moon_declination: -28.6,
+                    noon: 23.75,
+                    moon_lag: 5.25,
+                };
+                let doc = DayDoc::orbital_day(settings, "Orbit test");
+                let saved = DayDoc::from_asset(&doc.to_asset()).unwrap();
+                let keys = &saved.tracks[TRACK_GROUND];
+                assert!((3..=MAX_FRAMES).contains(&keys.len()));
+                for (i, (p, _)) in keys.iter().enumerate() {
+                    assert!(saved.free_for(TRACK_GROUND, Some(i), *p));
+                    assert!((*p - snap(*p)).abs() < 1e-6);
+                }
+                let day = saved.day();
+                for minute in 0..=1440 {
+                    let phase = minute as f32 / 1440.;
+                    let sky = day.sky_at(phase, 0);
+                    for (moon, actual) in [(false, sky.sun_direction()), (true, sky.moon_direction())] {
+                        // Independent local east/north/up coordinates from hour angle and declination.
+                        let transit = if moon { settings.noon + settings.moon_lag } else { settings.noon };
+                        let dec = if moon {
+                            settings.moon_declination
+                        } else {
+                            settings.sun_declination
+                        };
+                        let (sd, cd) = dec.to_radians().sin_cos();
+                        let (sl, cl) = latitude.to_radians().sin_cos();
+                        let (sh, ch) = (std::f32::consts::TAU * (phase - transit / 24.0)).sin_cos();
+                        let expected = Vec3::new(-cd * sh, cl * sd - sl * cd * ch, sl * sd + cl * cd * ch);
+                        assert!(actual.distance(expected) < 0.0001, "phase={phase}, settings={settings:?}");
+                    }
+                }
+                for moon in [false, true] {
+                    if let Some(times) = settings.crossings(0., moon) {
+                        for t in times {
+                            assert!((settings.attitude(t, moon) * Vec3::X).z.abs() < 1e-5);
+                            assert!(keys.iter().any(|(p, _)| loop_distance(*p, t) < OVERLAP + INCREMENT));
+                        }
+                    }
+                }
+            }
         }
     }
 

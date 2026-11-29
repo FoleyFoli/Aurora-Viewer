@@ -382,7 +382,13 @@ impl Probes {
             filtered |= wgpu::TextureUsages::COPY_SRC;
         }
         let array = mk_cubes("reflection probes", physical * 6, PROBE_RES, PROBE_MIPS, filtered);
-        let irradiance = mk_cubes("reflection probe irradiance", physical * 6, IRRADIANCE_RES, 1, filtered);
+        let irradiance = mk_cubes(
+            "reflection probe irradiance",
+            physical * 6,
+            IRRADIANCE_RES,
+            1,
+            filtered | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        );
         let irradiance_view = irradiance.create_view(&wgpu::TextureViewDescriptor {
             label: Some("reflection probe irradiance"),
             dimension: Some(wgpu::TextureViewDimension::CubeArray),
@@ -763,7 +769,7 @@ pub fn face_view(origin: glam::Vec3, face: u32) -> glam::Mat4 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use glam::{Vec3, Vec4Swizzles};
 
@@ -1077,7 +1083,7 @@ mod tests {
     }
 
     /// One layer of one mip of an Rgba16Float texture, row by row.
-    fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, mip: u32, layer: u32) -> Vec<[f32; 4]> {
+    pub(crate) fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, mip: u32, layer: u32) -> Vec<[f32; 4]> {
         let res = (texture.width() >> mip).max(1);
         let row = (res * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1123,7 +1129,7 @@ mod tests {
         out
     }
 
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    pub(crate) fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::default();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipped");
@@ -1145,7 +1151,15 @@ mod tests {
 
     /// The same into the faces `target` gives.
     fn capture_into<'a>(encoder: &mut wgpu::CommandEncoder, colors: [[f64; 3]; 6], target: impl Fn(u32) -> &'a wgpu::TextureView) {
-        for (face, c) in colors.into_iter().enumerate() {
+        clear_faces(encoder, colors.map(|[r, g, b]| wgpu::Color { r, g, b, a: 1.0 }), target);
+    }
+
+    pub(crate) fn clear_faces<'a>(
+        encoder: &mut wgpu::CommandEncoder,
+        colors: [wgpu::Color; 6],
+        target: impl Fn(u32) -> &'a wgpu::TextureView,
+    ) {
+        for (face, color) in colors.into_iter().enumerate() {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1153,12 +1167,7 @@ mod tests {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: c[0],
-                            g: c[1],
-                            b: c[2],
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1301,6 +1310,42 @@ fn test(@builtin(local_invocation_id) id: vec3<u32>) {
 
     /// The filtering writes every texel of every mip of its slot, each face
     /// in its layer, and nothing else. Needs a GPU:
+    /// The straight directional sky mask survives HDR, Legacy-format HDR and LDR filtering.
+    /// Glossy RGB, scene brightness and the independently filtered irradiance do not carry it.
+    #[test]
+    #[ignore]
+    fn gpu_probe_filter_keeps_directional_sky_visibility() {
+        let _gpu = crate::test_gpu::lock();
+        let Some((device, queue)) = device() else { return };
+        let probes = Probes::new(&device, 1);
+        let openness = [0.0, 1.0, 0.125, 0.75, 0.25, 0.5];
+        let faces = std::array::from_fn(|i| {
+            let [r, g, b] = FACES[i];
+            wgpu::Color {
+                r,
+                g,
+                b,
+                a: 1.0 - openness[i],
+            }
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        clear_faces(&mut encoder, faces, |face| probes.capture_target(face));
+        clear_faces(&mut encoder, [wgpu::Color::BLACK; 6], |face| probes.irr_capture_target(face));
+        for (hdr, separate_irradiance) in [(true, false), (true, true), (false, true)] {
+            probes.filter(&mut encoder, 0, separate_irradiance, hdr);
+            queue.submit([encoder.finish()]);
+            for (face, expected) in openness.into_iter().enumerate() {
+                let texels = read(&device, &queue, &probes.array, 4, face as u32);
+                assert_eq!(texels.len(), 8 * 8);
+                assert!(
+                    texels.iter().all(|texel| (f64::from(texel[3]) - expected).abs() < 0.001),
+                    "face {face}, expected {expected} with hdr={hdr}, separate={separate_irradiance}"
+                );
+            }
+            encoder = device.create_command_encoder(&Default::default());
+        }
+    }
+
     /// `cargo test -p aurora-render probe_filter -- --ignored`.
     #[test]
     #[ignore]
@@ -1310,7 +1355,7 @@ fn test(@builtin(local_invocation_id) id: vec3<u32>) {
             return;
         };
         let probes = Probes::new(&device, 8);
-        let close = |a: [f32; 4], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k] as f32).abs() <= 2e-3 * (1.0 + b[k] as f32)) && a[3] == 1.0;
+        let close = |a: [f32; 4], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k] as f32).abs() <= 2e-3 * (1.0 + b[k] as f32));
         // a cube of one color stays that color at every roughness
         let plain = [0.5, 2.0, 0.125];
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -1321,7 +1366,9 @@ fn test(@builtin(local_invocation_id) id: vec3<u32>) {
             for mip in 0..PROBE_MIPS {
                 let texels = read(&device, &queue, &probes.array, mip, 3 * 6 + face);
                 assert_eq!(texels.len(), ((PROBE_RES >> mip) * (PROBE_RES >> mip)) as usize);
-                let off = texels.iter().position(|t| !close(*t, plain));
+                // A fully covered face has zero sky visibility at 8×8.
+                let alpha = if (PROBE_RES >> mip) == 8 { 0.0 } else { 1.0 };
+                let off = texels.iter().position(|t| !close(*t, plain) || t[3] != alpha);
                 assert_eq!(off, None, "radiance face {face} mip {mip}: {:?}", off.map(|i| texels[i]));
             }
             let texels = read(&device, &queue, &probes.irradiance, 0, 3 * 6 + face);

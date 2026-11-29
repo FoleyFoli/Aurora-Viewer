@@ -184,7 +184,8 @@ mod tests {
     #[test]
     fn enhanced_cloud_layer_fades_across_the_old_dome_cutoff_on_gpu() {
         let common = include_str!("shaders/common.wgsl");
-        let mode = &common[common.find("fn enhanced_eep(").unwrap()..common.find("// Upper air").unwrap()];
+        let mode = &common[common.find("fn enhanced_eep(").unwrap()..];
+        let mode = &mode[..mode.find("\n}").unwrap() + 2];
         let blend = &common[common.find("fn cloud_altitude_blend(").unwrap()..common.find("/// Cloud layer over the sky").unwrap()];
         let shader = format!(
             r#"

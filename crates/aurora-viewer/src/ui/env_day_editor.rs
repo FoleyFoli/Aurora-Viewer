@@ -93,6 +93,7 @@ pub struct DayEditorUi {
     pub item: Option<Uuid>,
     pub rights: Rights,
     pub dirty: bool,
+    orbit_setup: Option<day::orbits::Orbits>,
     pub loading: Option<Uuid>,
     pub saving: Option<Uuid>,
     pub message: Option<(String, bool)>,
@@ -180,6 +181,7 @@ impl DayEditorUi {
         self.item = item;
         self.rights = rights;
         self.dirty = false;
+        self.orbit_setup = None;
         self.loading = None;
         self.track = TRACK_GROUND;
         self.sky_track = TRACK_GROUND;
@@ -195,7 +197,12 @@ impl DayEditorUi {
         self.select_at_cursor();
     }
 
+    pub fn waiting_for_default(&self) -> bool {
+        self.wait_default && self.orbit_setup.is_none()
+    }
+
     pub fn start_loading(&mut self, item: Uuid) {
+        self.orbit_setup = None;
         self.open = true;
         self.loading = Some(item);
         self.message = None;
@@ -453,6 +460,7 @@ impl DayEditorUi {
                 out.push(DayAction::Closed);
             }
         }
+        self.orbit_dialog(ctx, p, &mut out);
         self.dialogs(ctx, p, &mut out);
         out
     }
@@ -460,25 +468,119 @@ impl DayEditorUi {
     fn reference_button(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
         // A new inventory day only, including while the stock default asset is
         // loading. This sample never replaces an item, a land edit or unsaved work.
-        if self.context == DayContext::Inventory
-            && self.item.is_none()
-            && self.loading.is_none()
-            && self.saving.is_none()
-            && !self.dirty
-            && widgets::action_button(
-                ui,
-                p,
-                "sunset-2-filled",
-                aurora_i18n::tr!("ui-day-editor-start-equinox"),
-                ActionKind::Flat,
-                Vec2::new(0.0, 24.0),
-            )
-            .clicked()
+        if self.context != DayContext::Inventory || self.item.is_some() || self.loading.is_some() || self.saving.is_some() || self.dirty {
+            return;
+        }
+        if widgets::action_button(
+            ui,
+            p,
+            "sunset-2-filled",
+            aurora_i18n::tr!("ui-day-editor-start-equinox"),
+            ActionKind::Flat,
+            Vec2::new(0.0, 24.0),
+        )
+        .clicked()
         {
             self.imported(DayDoc::temperate_equinox());
             self.message = None;
             self.set_pos(0.75);
             out.push(DayAction::Changed);
+        } else if widgets::action_button(
+            ui,
+            p,
+            "sunset-2-filled",
+            aurora_i18n::tr!("ui-day-orbits-open"),
+            ActionKind::Flat,
+            Vec2::new(0.0, 24.0),
+        )
+        .clicked()
+        {
+            self.orbit_setup = Some(day::orbits::Orbits::default());
+        }
+    }
+
+    fn orbit_dialog(&mut self, ctx: &egui::Context, p: &Palette, out: &mut Vec<DayAction>) {
+        let Some(mut settings) = self.orbit_setup else { return };
+        let mut create = false;
+        let mut cancel = false;
+        let modal = widgets::Modal::new(egui::Id::unique("env_day_orbits")).show(ctx, |ui| {
+            use aurora_i18n::tr;
+            ui.set_width(380.0);
+            ui.heading(tr!("ui-day-orbits-name"));
+            ui.label(tr!("ui-day-orbits-help"));
+            ui.add_space(6.0);
+            ui.add(
+                egui::Slider::new(&mut settings.latitude, -90.0..=90.0)
+                    .custom_parser(aurora_i18n::parse_number)
+                    .suffix("°")
+                    .text(tr!("ui-options-night-sky-latitude")),
+            );
+            ui.add(
+                egui::Slider::new(&mut settings.sun_declination, -23.44..=23.44)
+                    .custom_parser(aurora_i18n::parse_number)
+                    .suffix("°")
+                    .text(tr!("ui-day-orbits-sun-dec")),
+            )
+            .on_hover_text(tr!("ui-day-orbits-dec-help"));
+            ui.add(
+                egui::Slider::new(&mut settings.moon_declination, -28.6..=28.6)
+                    .custom_parser(aurora_i18n::parse_number)
+                    .suffix("°")
+                    .text(tr!("ui-day-orbits-moon-dec")),
+            )
+            .on_hover_text(tr!("ui-day-orbits-dec-help"));
+            ui.add(
+                egui::Slider::new(&mut settings.noon, 0.0..=24.0)
+                    .step_by(0.25)
+                    .custom_parser(aurora_i18n::parse_number)
+                    .suffix(" h")
+                    .text(tr!("ui-day-orbits-noon")),
+            );
+            ui.add(
+                egui::Slider::new(&mut settings.moon_lag, 0.0..=24.0)
+                    .step_by(0.25)
+                    .custom_parser(aurora_i18n::parse_number)
+                    .suffix(" h")
+                    .text(tr!("ui-day-orbits-lag")),
+            )
+            .on_hover_text(tr!("ui-day-orbits-lag-help"));
+            ui.add_space(6.0);
+            for moon in [false, true] {
+                let body = if moon {
+                    tr!("ui-day-orbits-moon")
+                } else {
+                    tr!("ui-day-orbits-sun")
+                };
+                match settings.crossings(0.0, moon) {
+                    Some([rise, set]) => {
+                        let clock = |t: f32| {
+                            let minutes = (t * 1440.0).round() as u32 % 1440;
+                            format!("{:02}:{:02}", minutes / 60, minutes % 60)
+                        };
+                        ui.label(tr!("ui-day-orbits-events", body = body, rise = clock(rise), set = clock(set)));
+                    }
+                    None => {
+                        ui.label(tr!("ui-day-orbits-no-crossing", body = body));
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let size = Vec2::new(0.0, 26.0);
+                create = widgets::action_button(ui, p, "check", tr!("ui-day-orbits-create"), ActionKind::Primary, size).clicked();
+                cancel = widgets::action_button(ui, p, "x", tr!("common-cancel"), ActionKind::Flat, size).clicked();
+            });
+        });
+        if create {
+            let preview = settings.crossings(0.0, false).map_or(settings.noon / 24.0, |times| times[1]);
+            self.imported(DayDoc::orbital_day(settings, aurora_i18n::tr!("ui-day-orbits-name")));
+            self.message = None;
+            self.set_pos(preview);
+            out.push(DayAction::Changed);
+        } else if cancel || modal.should_close() {
+            self.orbit_setup = None;
+        } else {
+            self.orbit_setup = Some(settings);
         }
     }
 
@@ -1228,6 +1330,39 @@ mod window_tests {
         assert!(editor.dirty);
         assert!(editor.item.is_none());
         assert!(!editor.wait_default);
+    }
+
+    #[test]
+    fn orbit_dialog_can_cancel_then_create_a_native_inventory_day() {
+        let mut ui = crate::ui::texture_picker::tests::PickerUi::new();
+        let mut editor = DayEditorUi {
+            open: true,
+            wait_default: true,
+            ..Default::default()
+        };
+        let inv = Inventory::default();
+        let images = HashMap::new();
+        let mut actions = Vec::new();
+        {
+            let mut draw = |ctx: &egui::Context, p: &Palette| {
+                actions.extend(editor.show(ctx, p, &inv, &images, EditorAccess::default(), true));
+            };
+            ui.settle(&mut draw);
+            ui.click(aurora_i18n::tr!("ui-day-orbits-open"), &mut draw);
+            ui.settle(&mut draw);
+            ui.click(aurora_i18n::tr!("common-cancel"), &mut draw);
+        }
+        assert!(actions.is_empty() && editor.waiting_for_default() && editor.doc.is_none());
+        let mut draw = |ctx: &egui::Context, p: &Palette| {
+            actions.extend(editor.show(ctx, p, &inv, &images, EditorAccess::default(), true));
+        };
+        ui.settle(&mut draw);
+        ui.click(aurora_i18n::tr!("ui-day-orbits-open"), &mut draw);
+        ui.settle(&mut draw);
+        ui.click(aurora_i18n::tr!("ui-day-orbits-create"), &mut draw);
+        assert_eq!(actions, vec![DayAction::Changed]);
+        assert!(editor.dirty && !editor.wait_default && editor.orbit_setup.is_none());
+        assert!(editor.doc.as_ref().unwrap().day().is_valid());
     }
 
     /// The day editor keeps its size.

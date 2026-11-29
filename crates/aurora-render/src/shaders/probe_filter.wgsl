@@ -34,8 +34,7 @@ fn face_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
 // reflectionmipF.glsl: each mip is the bilinear downsample of the previous
 // one (the source view holds that single mip, all six faces).
 fn mip_texel(face: u32, uv: vec2<f32>) -> vec4<f32> {
-    let c = textureSampleLevel(src_faces, lin, uv, i32(face), 0.0).rgb;
-    return vec4<f32>(c, 1.0);
+    return textureSampleLevel(src_faces, lin, uv, i32(face), 0.0);
 }
 
 // The Legacy Viewer keeps every stage of its probes (the capture, each mip,
@@ -153,6 +152,15 @@ const IRR_LOD_BIAS: f32 = 2.0;
 // is the radiance capture's `m + 1`.
 const IRR_CAPTURE_LOD_OFFSET: f32 = CAPTURE_LOD_OFFSET - 1.0;
 
+// Shared by the captured irradiance and the live diffuse-sky correction.
+fn irradiance_direction(i: u32, n: vec3<f32>, t: vec3<f32>, b: vec3<f32>) -> vec4<f32> {
+    let xi = hammersley2d(i, IRR_SAMPLES);
+    let cos_t = sqrt(1.0 - xi.y);
+    let sin_t = sqrt(xi.y);
+    let phi = 2.0 * PI * xi.x;
+    return vec4<f32>(normalize(t * (sin_t * cos(phi)) + b * (sin_t * sin(phi)) + n * cos_t), cos_t / PI);
+}
+
 fn irradiance_texel(face: u32, uv: vec2<f32>, lod_offset: f32) -> vec4<f32> {
     let n = face_dir(face, uv);
     // generateTBN (with the robust bitangent near +-Y LL leaves commented out)
@@ -161,12 +169,9 @@ fn irradiance_texel(face: u32, uv: vec2<f32>, lod_offset: f32) -> vec4<f32> {
     let b = cross(n, t);
     var color = vec3<f32>(0.0);
     for (var i = 0u; i < IRR_SAMPLES; i++) {
-        let xi = hammersley2d(i, IRR_SAMPLES);
-        let cos_t = sqrt(1.0 - xi.y);
-        let sin_t = sqrt(xi.y);
-        let phi = 2.0 * PI * xi.x;
-        let pdf = cos_t / PI;
-        let dir = normalize(t * (sin_t * cos(phi)) + b * (sin_t * sin(phi)) + n * cos_t);
+        let ray = irradiance_direction(i, n, t, b);
+        let pdf = ray.w;
+        let dir = ray.xyz;
         var lod = 0.5 * log2(6.0 * IRR_WIDTH * IRR_WIDTH / (f32(IRR_SAMPLES) * pdf)) + IRR_LOD_BIAS;
         lod = clamp(lod, 0.0, MAX_PROBE_LOD);
         color += textureSampleLevel(src_cube, lin, dir, max(lod + lod_offset, 0.0)).rgb;
@@ -184,16 +189,22 @@ fn cs_mip(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= dims.x || id.y >= dims.y) {
         return;
     }
-    var c = mip_texel(id.z, texel_uv(id, dims)).rgb;
+    var c: vec4<f32>;
     if (LEGACY_FORMAT || LDR_FORMAT) {
-        // the four texels averaged, each as it was stored (the capture
-        // included: the Legacy Viewer draws it into that format too)
+        // Each tap passes through the colour format before averaging.
+        // Geometric blocker coverage stays linear in every storage mode.
         let p = vec2<i32>(id.xy) * 2;
         let f = i32(id.z);
-        c = (legacy_store(textureLoad(src_faces, p, f, 0).rgb) + legacy_store(textureLoad(src_faces, p + vec2<i32>(1, 0), f, 0).rgb)
-            + legacy_store(textureLoad(src_faces, p + vec2<i32>(0, 1), f, 0).rgb) + legacy_store(textureLoad(src_faces, p + vec2<i32>(1, 1), f, 0).rgb)) * 0.25;
+        let c0 = textureLoad(src_faces, p, f, 0);
+        let c1 = textureLoad(src_faces, p + vec2<i32>(1, 0), f, 0);
+        let c2 = textureLoad(src_faces, p + vec2<i32>(0, 1), f, 0);
+        let c3 = textureLoad(src_faces, p + vec2<i32>(1, 1), f, 0);
+        c = vec4<f32>((legacy_store(c0.rgb) + legacy_store(c1.rgb) + legacy_store(c2.rgb) + legacy_store(c3.rgb)) * 0.25,
+                      (c0.a + c1.a + c2.a + c3.a) * 0.25);
+    } else {
+        c = mip_texel(id.z, texel_uv(id, dims));
     }
-    textureStore(dst, vec2<i32>(id.xy), i32(id.z), vec4<f32>(legacy_store(c), 1.0));
+    textureStore(dst, vec2<i32>(id.xy), i32(id.z), vec4<f32>(legacy_store(c.rgb), c.a));
 }
 
 // The mip being written gives the roughness: its size against PROBE_RES.
@@ -204,7 +215,16 @@ fn cs_radiance(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let mip = f32(firstTrailingBit(PROBE_RES / dims.x));
-    textureStore(dst, vec2<i32>(id.xy), i32(id.z), vec4<f32>(legacy_store(radiance_texel(id.z, mip, texel_uv(id, dims)).rgb), 1.0));
+    let uv = texel_uv(id, dims);
+    var alpha = 1.0;
+    if (dims.x == 8u) {
+        // Mip 4 of the 128² GGX cube stores directional sky visibility in
+        // alpha. The matching scratch mip (5) averages original pixel area
+        // straight down the ray, independently of the GGX lobe for RGB.
+        let blocked = textureSampleLevel(src_cube, lin, face_dir(id.z, uv), mip + CAPTURE_LOD_OFFSET).a;
+        alpha = clamp(1.0 - blocked, 0.0, 1.0);
+    }
+    textureStore(dst, vec2<i32>(id.xy), i32(id.z), vec4<f32>(legacy_store(radiance_texel(id.z, mip, uv).rgb), alpha));
 }
 
 @compute @workgroup_size(8, 8, 1)

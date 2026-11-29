@@ -674,7 +674,7 @@ impl App {
     /// parcel or region context it is always committed (the parcel had no
     /// day of its own to compare with).
     pub(super) fn day_editor_default(&mut self) {
-        if !self.day_editor.wait_default {
+        if !self.day_editor.waiting_for_default() {
             return;
         }
         match self.scene.settings.map(eep::DEFAULT_DAY_ASSET) {

@@ -525,6 +525,25 @@ impl Smaa {
     }
 }
 
+fn irradiance_lightness(c: [f32; 4]) -> [f32; 4] {
+    let l = (c[0].max(c[1]).max(c[2]) + c[0].min(c[1]).min(c[2])) * 0.5;
+    [l, l, l, c[3]]
+}
+
+/// Exactly the optical parameters used for open sky in the irradiance pass.
+/// Exclude unrelated fields such as camera matrices, cloud scroll and time.
+fn diffuse_sky_key(f: &FrameU, hdr: bool) -> crate::probe_skylight::SkyKey {
+    crate::probe_skylight::SkyKey([
+        f.sky_light,
+        f.sky_sunlight,
+        irradiance_lightness(f.sky_blue_horizon),
+        irradiance_lightness(f.sky_blue_density),
+        f.sky_glow,
+        [f.sky_misc[0], f.sky_misc[1], f.sky_cloud_pd2[3], f32::from(u8::from(hdr))],
+        [0.0, 0.0, 0.0, f.sky_ambient[3]],
+    ])
+}
+
 /// The irradiance pass of LLReflectionMapManager: direct light only, without
 /// the sky ambient (LLSettingsVOSky::applySpecial) nor the hemisphere colours
 /// the surfaces of a sky with a probe ambiance take it from (shade_pbr); no
@@ -533,12 +552,8 @@ impl Smaa {
 /// draw_color), so that the sky does not tint the world's ambient blue; the
 /// `lights` local lights times `light_scale` (mLightScale).
 fn irradiance_pass_uniforms(u: &mut FrameU, light_scale: f32, lights: usize) {
-    let lightness = |c: [f32; 4]| {
-        let l = (c[0].max(c[1]).max(c[2]) + c[0].min(c[1]).min(c[2])) * 0.5;
-        [l, l, l, c[3]]
-    };
-    u.sky_blue_horizon = lightness(u.sky_blue_horizon);
-    u.sky_blue_density = lightness(u.sky_blue_density);
+    u.sky_blue_horizon = irradiance_lightness(u.sky_blue_horizon);
+    u.sky_blue_density = irradiance_lightness(u.sky_blue_density);
     let no_light = |c: [f32; 4]| [0.0, 0.0, 0.0, c[3]];
     u.sky_ambient = no_light(u.sky_ambient);
     u.sky_zenith = no_light(u.sky_zenith);
@@ -2121,6 +2136,7 @@ pub(crate) struct Backend {
     /// Faces (bit per face) of the probe being captured that have their
     /// irradiance capture: all six, its irradiance comes from it.
     probe_irr_faces: u8,
+    probe_skylight: Option<crate::probe_skylight::LiveSkylight>,
     probe_capture: Option<crate::probe_history::Series<(crate::probe_history::Environment, wgpu::BindGroup)>>,
     groups: FrameGroups,
     gbuf_group: Option<wgpu::BindGroup>,
@@ -4594,6 +4610,7 @@ impl Backend {
             &dummies,
             &targets,
             &probes,
+            None,
             &water_effects,
             &stars,
             &milky_way,
@@ -4713,6 +4730,7 @@ impl Backend {
             hud_depth: None,
             probes,
             probe_irr_faces: 0,
+            probe_skylight: None,
             probe_capture: None,
             groups,
             gbuf_group: None,
@@ -6056,11 +6074,14 @@ impl Backend {
         });
         // planar reflections (single sample; mirrored winding: no culling
         // here, fs_reflect keeps the side facing the mirrored camera)
+        // Enhanced probe captures use alpha for sky occlusion. Solid geometry
+        // replaces the sky pixel's alpha just as it replaces its radiance.
         let refl = |label: &'static str, vs: &'static str, fs: &'static str, vb: Vb| {
             pipe(PipeDesc {
                 vb,
                 cull: None,
                 samples: 1,
+                write_mask: wgpu::ColorWrites::ALL,
                 depth_compare: wgpu::CompareFunction::Greater,
                 ..base(label, vs, fs)
             })
@@ -6070,6 +6091,7 @@ impl Backend {
             cull: None,
             samples: 1,
             depth_write: false,
+            write_mask: wgpu::ColorWrites::ALL,
             depth_compare: wgpu::CompareFunction::Always,
             ..base("reflection sky", "vs_sky", "fs_sky")
         });
@@ -6618,6 +6640,7 @@ impl Backend {
         dummies: &Dummies,
         t: &Targets,
         probes: &crate::probes::Probes,
+        capture_irradiance: Option<&wgpu::TextureView>,
         water_effects: &crate::water_effects::WaterGpu,
         stars: &wgpu::Buffer,
         milky_way: &wgpu::TextureView,
@@ -6637,6 +6660,7 @@ impl Backend {
                   sample_water: bool,
                   sample_mask: bool,
                   soft: Option<&wgpu::TextureView>| {
+            let probe_capture = std::ptr::eq(buffer, &refl_buffers[2]) || std::ptr::eq(buffer, &refl_buffers[8]);
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout,
@@ -6678,13 +6702,7 @@ impl Backend {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         // the captures of a probe read its own shadow map
-                        resource: wgpu::BindingResource::TextureView(
-                            if std::ptr::eq(buffer, &refl_buffers[2]) || std::ptr::eq(buffer, &refl_buffers[8]) {
-                                probe_shadow_view
-                            } else {
-                                shadow_view
-                            },
-                        ),
+                        resource: wgpu::BindingResource::TextureView(if probe_capture { probe_shadow_view } else { shadow_view }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -6732,7 +6750,13 @@ impl Backend {
                     },
                     wgpu::BindGroupEntry {
                         binding: 12,
-                        resource: wgpu::BindingResource::TextureView(&probes.irradiance_view),
+                        // A rapidly moving EEP sky corrects the display atlas between
+                        // cube faces. Capture diffuse from completed native cubes only.
+                        resource: wgpu::BindingResource::TextureView(if probe_capture {
+                            capture_irradiance.unwrap_or(&probes.irradiance_view)
+                        } else {
+                            &probes.irradiance_view
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 13,
@@ -7111,6 +7135,7 @@ impl Backend {
             &self.dummies,
             &self.targets,
             &self.probes,
+            self.probe_skylight.as_ref().map(|live| &live.capture_irradiance),
             &self.water_effects,
             &self.stars,
             &self.milky_way,
@@ -7591,6 +7616,7 @@ impl Backend {
             self.probe_capture = None;
         }
         if probes_dirty {
+            self.probe_skylight = None;
             self.probes = crate::probes::Probes::new(&self.device, slots);
         }
         // the atlas is two tiles wide
@@ -10595,6 +10621,35 @@ impl Backend {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        // The secondary view has no capture requests and samples the window's
+        // already relit irradiance. Allocate the extra resources on the primary
+        // renderer's first eligible capture, including the sky-only default.
+        let live_sky = enhanced && !f.sky.classic && !f.sky.no_post && f.sky.studio_aurora[0][3] == 0.0;
+        let face_zero = capture.is_some_and(|c| c.face == 0);
+        if live_sky && face_zero && self.probe_skylight.is_none() {
+            self.probe_skylight = Some(crate::probe_skylight::LiveSkylight::new(&self.device, &self.probes));
+            self.remake_frame_groups();
+        }
+        if let Some(live) = &mut self.probe_skylight {
+            if rebased {
+                live.reset(&mut encoder);
+            } else if !live_sky || (!probe_enabled && capture.is_none()) {
+                live.suspend(&mut encoder);
+            }
+            if live_sky && (probe_enabled || capture.is_some()) {
+                let hdr = self.settings.hdr;
+                live.begin(
+                    &self.queue,
+                    &mut encoder,
+                    diffuse_sky_key(&main, hdr),
+                    face_zero,
+                    hdr,
+                    probe_time,
+                    &self.probes.shader_probes,
+                );
+            }
+        }
+
         if self.motion_cut && self.motion_now {
             self.motion_history.encode(&self.device, &mut encoder, &scene);
         }
@@ -11576,6 +11631,9 @@ impl Backend {
             {
                 self.probes
                     .filter(&mut encoder, destination, self.probe_irr_faces == 0x3f, self.settings.hdr);
+                if let Some(live) = &mut self.probe_skylight {
+                    live.publish(&self.queue, &mut encoder, destination, live_sky && self.probe_irr_faces == 0x3f);
+                }
             }
         }
 
@@ -13955,6 +14013,10 @@ impl Backend {
             .blocking(&self.device, &self.queue, &self.lost, &self.targets.depth_ss, px)
     }
 }
+
+#[cfg(test)]
+#[path = "probe_skylight_tests.rs"]
+mod probe_skylight_tests;
 
 #[cfg(test)]
 mod tests {

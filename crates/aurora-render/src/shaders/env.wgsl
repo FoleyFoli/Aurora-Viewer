@@ -672,7 +672,8 @@ fn sky_pixel(in: SkyOut) -> vec4<f32> {
     // no water pass, so this stands in for the open sea around the terrain: the
     // sky in the mirror, by a Fresnel term. Haze here lit the sides of everything
     // outdoors; black left a band the Legacy Viewer does not have.
-    if ((frame.light_mode.z & PROBE_CAPTURE_DOME) != 0u) {
+    let capture = (frame.light_mode.z & PROBE_CAPTURE_DOME) != 0u;
+    if (capture) {
         let rim_up = 0.92387953 - frame.sky_misc.x;
         let d = normalize(dir);
         var sea = d.z < rim_up / sqrt(0.14644661 + rim_up * rim_up);
@@ -690,7 +691,10 @@ fn sky_pixel(in: SkyOut) -> vec4<f32> {
         let wf = water_fog_view(dir * 512.0, frame.water_normal.w);
         col = col * wf.transmission + wf.color;
     }
-    return vec4<f32>(col, 1.0);
+    // The probe filter averages this unused alpha as a geometric blocker.
+    // Sea returned above and depth-winning terrain and objects write one.
+    // Discarded alpha-mask texels leave the open sky beneath them.
+    return vec4<f32>(col, select(1.0, 0.0, capture && enhanced_eep()));
 }
 
 @fragment
