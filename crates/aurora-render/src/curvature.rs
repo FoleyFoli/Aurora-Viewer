@@ -142,4 +142,118 @@ mod tests {
         assert_eq!(Curvature::new(Vec3::ZERO, Some(1.0)).inv_2r, 0.5 / RADIUS_MIN);
         assert_eq!(Curvature::new(Vec3::ZERO, Some(1e12)).inv_2r, 0.5 / RADIUS_MAX);
     }
+
+    /// Probe captures omit the water mesh. Exercise their production shader
+    /// against both sides of known silhouettes, including the near edge of
+    /// the finite sea when the observer stands outside its footprint.
+    #[test]
+    fn probe_sea_mask_follows_flat_and_bent_water_on_gpu() {
+        let env = include_str!("shaders/env.wgsl");
+        let hit = &env[env.find("fn probe_hits_sea(").unwrap()..env.find("fn sky_pixel(").unwrap()];
+        let shader = format!(
+            r#"{hit}
+@group(0) @binding(0) var<storage, read_write> results:array<u32>;
+@compute @workgroup_size(1) fn test() {{
+    let flat = vec4f(0, 0, 0, 16384);
+    let earth = vec4f(128, 1, 0.5 / 6371000.0, 131072);
+    let above = vec3f(128, 1, 320);
+    let outside = vec3f(17000, 0, 50);
+    let submerged = vec3f(0, 0, 0);
+    let tests = array(
+        // Flat sea ends 16 km out. Its dip from 300 m is about 1.05 degrees.
+        probe_hits_sea(vec3f(0,-1,-0.020), above, 20, flat),
+        probe_hits_sea(vec3f(0,-1,-0.017), above, 20, flat),
+        // On Earth the tangent is at about 0.556 degrees, well inside the mesh.
+        probe_hits_sea(vec3f(0,-1,-0.010), above, 20, earth),
+        probe_hits_sea(vec3f(0,-1,-0.009), above, 20, earth),
+        // Entering the square above the sea, or already below it.
+        probe_hits_sea(vec3f(-1,0,-0.01), outside, 20, flat),
+        probe_hits_sea(vec3f(-1,0,-1), outside, 20, flat),
+        // A submerged capture uses the open-sea hemisphere.
+        probe_hits_sea(vec3f(0,0,-1), submerged, 20, flat),
+        probe_hits_sea(vec3f(0,0,1), submerged, 20, flat),
+        // No water geometry or a vertical ray outside its footprint.
+        probe_hits_sea(vec3f(0,0,-1), above, 20, vec4f(0)),
+        probe_hits_sea(vec3f(0,0,-1), outside, 20, flat));
+    for (var i = 0u; i < 10u; i++) {{ results[i] = select(0u, 1u, tests[i]); }}
+}}"#
+        );
+        assert_shader_words(shader, &[1, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn enhanced_cloud_layer_fades_across_the_old_dome_cutoff_on_gpu() {
+        let common = include_str!("shaders/common.wgsl");
+        let mode = &common[common.find("fn enhanced_eep(").unwrap()..common.find("// Upper air").unwrap()];
+        let blend = &common[common.find("fn cloud_altitude_blend(").unwrap()..common.find("/// Cloud layer over the sky").unwrap()];
+        let shader = format!(
+            r#"
+struct Frame {{ sky_optics:vec4f }}
+var<private> frame:Frame;
+{mode}
+{blend}
+@group(0) @binding(0) var<storage, read_write> results:array<u32>;
+@compute @workgroup_size(1) fn test() {{
+    // The two rays straddle the legacy cutoff. Both modes agree above it.
+    let above = cloud_altitude_blend(0.01, 1605.0);
+    let below = cloud_altitude_blend(-0.01, 1605.0);
+    frame.sky_optics.w = 1.0;
+    let tests = array(above > 0.318 && above < 0.320, below == 0.0,
+        abs(cloud_altitude_blend(-0.01, 1605.0) - above) < 0.00002,
+        cloud_altitude_blend(0.01, 1605.0) == above,
+        cloud_altitude_blend(-512.0, 1605.0) == 0.0);
+    for (var i = 0u; i < 5u; i++) {{ results[i] = select(0u, 1u, tests[i]); }}
+}}"#
+        );
+        assert_shader_words(shader, &[1; 5]);
+    }
+
+    fn assert_shader_words(shader: String, expected: &[u32]) {
+        use crate::pipeline_cache::CachedPipelines as _;
+        let _gpu = crate::test_gpu::lock();
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("environment horizon check"),
+            source: wgpu::ShaderSource::Wgsl(shader.into()),
+        });
+        let pipeline = device.create_compute_pipeline_cached(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("test"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: crate::readback::readback_size(std::mem::size_of_val(expected) as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit([enc.finish()]);
+        let (send, recv) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &buffer.slice(..), move |r| send.send(r).unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = recv.recv().unwrap().unwrap();
+        assert_eq!(crate::readback::u32s(&bytes[..std::mem::size_of_val(expected)]), expected);
+    }
 }

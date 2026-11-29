@@ -231,7 +231,7 @@ struct FrameU {
     /// x: how far the snow lying is drawn (m), whatever falls
     /// (`RainLook::snow_distance`); yzw unused.
     snow_far: [f32; 4],
-    /// Planet curvature (`Curvature::uniform`): xy the main camera, z 1 / 2R.
+    /// Planet curvature (`Curvature::uniform`): xy the main camera, z 1 / 2R, w void water extent.
     curvature: [f32; 4],
 }
 
@@ -2121,6 +2121,7 @@ pub(crate) struct Backend {
     /// Faces (bit per face) of the probe being captured that have their
     /// irradiance capture: all six, its irradiance comes from it.
     probe_irr_faces: u8,
+    probe_capture: Option<crate::probe_history::Series<(crate::probe_history::Environment, wgpu::BindGroup)>>,
     groups: FrameGroups,
     gbuf_group: Option<wgpu::BindGroup>,
     ssao_groups: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
@@ -4712,6 +4713,7 @@ impl Backend {
             hud_depth: None,
             probes,
             probe_irr_faces: 0,
+            probe_capture: None,
             groups,
             gbuf_group: None,
             ssao_groups: None,
@@ -7585,6 +7587,9 @@ impl Backend {
         }
         let slots = crate::probes::Probes::fitted_slots(&self.device, s.probe_slots);
         let probes_dirty = slots != self.probes.slots;
+        if probes_dirty || s.hdr != self.settings.hdr {
+            self.probe_capture = None;
+        }
         if probes_dirty {
             self.probes = crate::probes::Probes::new(&self.device, slots);
         }
@@ -8040,6 +8045,7 @@ impl Backend {
         // centred on the main camera in every pass (`f` is the main view's,
         // reflections and probes included)
         u.curvature = Curvature::new(f.camera_pos, f.curvature).uniform();
+        u.curvature[3] = f.void_water_extent;
         u.rain_look = [
             f32::from(u8::from(f.rain_look.puddles)),
             f.rain_look.distance,
@@ -9593,15 +9599,35 @@ impl Backend {
         let probe_walk = crate::probes::ProbeWalk::from_env();
         // (the viewer asks for what the device holds, `fitted_probe_slots`:
         // this is for the frames until a new number of slots is applied)
-        let probe_list: std::borrow::Cow<[crate::types::ProbeGpu]> = if f.probes.probes.iter().any(|p| p.slot[0] >= self.probes.slots) {
-            f.probes.probes.iter().filter(|p| p.slot[0] < self.probes.slots).copied().collect()
-        } else {
-            std::borrow::Cow::Borrowed(&f.probes.probes)
+        let enhanced = f.sky.enhanced_eep;
+        let probe_time = Instant::now();
+        let rebased = self.probes.history.rebase(f.vr_origin);
+        self.probes.history.advance(probe_time, enhanced);
+        if rebased || !enhanced || f.probes.probes.is_empty() {
+            self.probe_capture = None;
+        }
+        let requested = f.probes.capture.filter(|c| c.slot < self.probes.slots && c.face < 6);
+        if let Some(c) = requested.filter(|c| c.face == 0) {
+            self.probes.history.begin_capture(probe_time);
+            if !c.resident {
+                self.probes.history.forget(c.slot);
+            }
+        }
+        let (capture, capture_environment) = match requested {
+            Some(c) if enhanced => crate::probe_history::Series::face(&mut self.probe_capture, c, || {
+                (crate::probe_history::Environment::of(f), scene.textures.clone())
+            })
+            .map_or((None, None), |(c, environment)| (Some(c), Some(environment))),
+            _ => (requested, None),
         };
+        // A newly created renderer can receive the middle of a capture. Wait
+        // for its first actual cube before permitting the shader to sample it.
+        let probe_enabled = f.probes.enabled && (!enhanced || self.probes.history.ready(0));
+        self.probes.prepare_list(&f.probes.probes, enhanced, probe_time);
         let probe_sets = if f.probes.enabled && probe_walk.tiles(f.probe_walk_list) {
             let size = [world_size.0, world_size.1];
             let eye = Vec3::from_slice(&main.camera_pos[..3]);
-            crate::probes::tiles(fu.view, fu.proj, eye, size, &probe_list)
+            crate::probes::tiles(fu.view, fu.proj, eye, size, &self.probes.shader_probes)
         } else {
             crate::probes::ProbeSets::whole()
         };
@@ -9914,15 +9940,20 @@ impl Backend {
             self.queue.write_buffer(&self.refl_buffers[1], 0, bytemuck::bytes_of(&u));
         }
         // ---- reflection probes: list for the shaders, face capture uniforms
-        self.probes.upload(&self.queue, f.probes.enabled, &probe_list, &probe_sets);
-        let capture = f.probes.capture;
+        self.probes
+            .upload(&self.queue, probe_enabled, &self.probes.shader_probes, &probe_sets);
         // skies with a probe ambiance light with the probes' irradiance
         // (shade_pbr), which gets a capture of its own
-        let irr_capture = capture.is_some() && !f.sky.classic && !f.sky.no_post;
+        let mut irr_capture = false;
         let mut probe_vp = Mat4::IDENTITY;
         let mut probe_shadow_now: Option<Mat4> = None;
         if let Some(c) = &capture {
             let mut cf = f.clone();
+            if let Some((environment, _)) = &capture_environment {
+                environment.apply(&mut cf);
+            }
+            irr_capture = !cf.sky.classic && !cf.sky.no_post;
+            let capture_shadows = cf.shadows;
             cf.shadows = false;
             // RenderReflectionProbeDrawDistance only culls: setup3DRender keeps
             // the far clip at MAX_FAR_CLIP * 2, so the terrain goes on past it.
@@ -9944,9 +9975,9 @@ impl Backend {
                 gi_points[0] = Some(c.origin);
             }
             // the sun stops at the roofs (display_cube_face, generateSunShadow)
-            if !c.sky_only && irr_capture && f.shadows {
+            if !c.sky_only && irr_capture && capture_shadows {
                 if c.face == 0 {
-                    let vp = crate::probes::shadow_matrix(c.origin, f.sun_dir);
+                    let vp = crate::probes::shadow_matrix(c.origin, cf.sun_dir);
                     self.probe_shadow_vp = vp;
                     probe_shadow_now = Some(vp);
                     let shadow = ShadowU {
@@ -11522,8 +11553,16 @@ impl Backend {
                     multiview_mask: None,
                 });
                 bind_mesh(&mut pass, group);
+                // Asset slots can be recycled while a cube is in progress. The
+                // captured sky's slots belong to its original texture group.
+                if let Some((_, sky_textures)) = &capture_environment {
+                    pass.set_bind_group(2, sky_textures, &[]);
+                }
                 pass.set_pipeline(&self.pipelines.refl_sky);
                 pass.draw(0..3, 0..1);
+                if capture_environment.is_some() {
+                    pass.set_bind_group(2, &scene.textures, &[]);
+                }
                 // the default probe sees sky, terrain and water only
                 draw(&mut pass, &self.pipelines.refl_terrain, rg.refl_terrain_probe);
                 draw(&mut pass, &self.pipelines.refl_terrain_pbr, rg.refl_terrain_pbr_probe);
@@ -11532,9 +11571,11 @@ impl Backend {
                     draw_bin(&mut pass, Some(&self.pipelines.refl_obj), BIN_PROBE, BIN_PROBE);
                 }
             }
-            if c.finish {
+            if c.finish
+                && let Some(destination) = self.probes.history.publish(*c, enhanced, probe_time)
+            {
                 self.probes
-                    .filter(&mut encoder, c.slot, self.probe_irr_faces == 0x3f, self.settings.hdr);
+                    .filter(&mut encoder, destination, self.probe_irr_faces == 0x3f, self.settings.hdr);
             }
         }
 

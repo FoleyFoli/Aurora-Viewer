@@ -274,13 +274,13 @@ fn milky_way(q: vec3<f32>, ax: vec3<f32>, ay: vec3<f32>, pixel: f32) -> vec3<f32
 fn sky_stars(d: vec3<f32>, background: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     let catalogue = frame.sky_stars[0].w;
     let gain = min(smoothstep(0.0, 0.9, frame.sky_misc.w / 500.0) * 8.0, 1.0);
-    if (catalogue < 0.0 || gain <= 0.0 || d.z <= 0.0) {
+    if (catalogue < 0.0 || gain <= 0.0 || (!enhanced_eep() && d.z <= 0.0)) {
         return vec3<f32>(0.0);
     }
     let q = vec3<f32>(dot(frame.sky_stars[0].xyz, d), dot(frame.sky_stars[1].xyz, d), dot(frame.sky_stars[2].xyz, d));
     let legacy = catalogue > 0.5;
     // atmospheric extinction: stars dim and vanish towards the horizon
-    let airmass = 1.0 / (d.z + 0.025);
+    let airmass = 1.0 / (max(d.z, 0.0) + 0.025);
     let extinction = select(exp(-0.3 * (airmass - 1.0)), 1.0, legacy);
     let glow = dot(background, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.045;
     let glow2 = glow * glow;
@@ -432,23 +432,23 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     // alpha <= 2/255. Premultiplying in linear and adding the sun x 6 (moon at
     // 90 % opacity) blew soft halos out to a white disc with stepped rings and
     // a visible quad (#2782).
-    // In the enhanced sky the lower limb meets the geometric horizon first.
-    let horizon_mask = select(1.0, smoothstep(-0.0004, 0.0004, d.z), enhanced_eep());
+    // The background extends behind the scene. The rendered waves, terrain and
+    // geometry establish the visible limb, also when the sea dips below eye level.
     var hidden = 0.0;
     let sd = normalize(frame.sky_sun.xyz);
     if (frame.tex_slots.y != 0u) {
         let s = body_disc(d, sd, 0.5, frame.sky_sun.w, frame.tex_slots.y);
-        c = mix(c, s.rgb, s.a * horizon_mask);
+        c = mix(c, s.rgb, s.a);
         // the Legacy Viewer's sun quad writes depth and hides every star
         // behind it, even where it is clear: here only as much as it covers
-        hidden = s.a * horizon_mask;
+        hidden = s.a;
     }
     if (frame.tex_slots.z != 0u) {
         let md = normalize(frame.sky_moon.xyz);
         let m = body_disc(d, md, 0.45, frame.sky_moon.w, frame.tex_slots.z);
         if (m.a > 2.0 / 255.0) {
             let legacy_fade = select(1.0, clamp(md.z * md.z * 4.0, 0.0, 1.0), md.z > 0.0);
-            let fade = select(legacy_fade, horizon_mask, enhanced_eep());
+            let fade = select(legacy_fade, 1.0, enhanced_eep());
             c = mix(c, m.rgb * frame.sky_misc.z, m.a * fade);
             // SL-14113: the moon's kept texels write depth, the stars behind
             // them are hidden
@@ -469,14 +469,14 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     col += (sky_stars(d, col, foot) * (1.0 - hidden) + aurora_sky(d)) * cover;
     if (frame.tex_slots.y == 0u) {
         let mu = dot(d, sd);
-        let disk = smoothstep(0.99955, 0.9997, mu) * clamp(sd.z * 10.0 + 1.0, 0.0, 1.0);
+        let disk = smoothstep(0.99955, 0.9997, mu) * select(clamp(sd.z * 10.0 + 1.0, 0.0, 1.0), 1.0, enhanced_eep());
         var solar_color = frame.sun_color.rgb;
         if (enhanced_eep()) {
             // The light slot can already belong to the Moon. The Sun's own
             // colour and transmission still set its independently visible disk.
             solar_color = srgb_to_linear(frame.sky_sunlight.rgb * exp(-a.light_atten / max(sd.z, 0.05))) * 3.0;
         }
-        col += solar_color * disk * 6.0 * cover * horizon_mask;
+        col += solar_color * disk * 6.0 * cover;
     }
     return col;
 }
@@ -627,6 +627,40 @@ fn lightning_glow(dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.78, 0.82, 1.0) * l.w * above * (around * height * 1.6 + 0.15);
 }
 
+// Captures omit the water draw. Test their ray against the same finite
+// open sea as the main view. Its drawn height at p is level - k*|p-centre|².
+// A displaced probe sees a tilted local tangent to that same paraboloid.
+fn probe_hits_sea(d: vec3<f32>, eye: vec3<f32>, level: f32, curve: vec4<f32>) -> bool {
+    let extent = curve.w;
+    let parallel = abs(d.xy) < vec2<f32>(1e-8);
+    if (extent <= 0.0 || any(parallel & (abs(eye.xy) > vec2<f32>(extent)))) { return false; }
+    // Visible interval inside the void mesh's square, including an eye outside it.
+    let divisor = select(d.xy, vec2<f32>(1.0), parallel);
+    let first = (-vec2<f32>(extent) - eye.xy) / divisor;
+    let last = (vec2<f32>(extent) - eye.xy) / divisor;
+    let near = select(min(first, last), vec2<f32>(0.0), parallel);
+    let far = select(max(first, last), vec2<f32>(1e20), parallel);
+    let t0 = max(0.0, max(near.x, near.y));
+    let t1 = min(far.x, far.y);
+    if (t1 < t0) { return false; }
+    // Height of the ray above the sea is h + b*t + a*t². Check whether
+    // this interval crosses zero without subtracting two planet-sized
+    // radii. Submerged probes use the surface hemisphere.
+    let k = max(curve.z, 0.0);
+    let offset = eye.xy - curve.xy;
+    let h = max(0.0, eye.z - level + k * dot(offset, offset));
+    let b = d.z + 2.0 * k * dot(offset, d.xy);
+    if (b >= 0.0) { return false; }
+    let a = k * dot(d.xy, d.xy);
+    var t = t1;
+    if (a > 0.0) { t = clamp(-0.5 * b / a, t0, t1); }
+    // A ray entering the finite footprint already below the water can
+    // pass entirely under it. Inside the footprint the near height is h.
+    let enters_above = (h + t0 * (b + a * t0)) >= 0.0;
+    let leaves_above = (h + t1 * (b + a * t1)) >= 0.0;
+    return h + t * (b + a * t) <= 0.0 && (enters_above || leaves_above);
+}
+
 fn sky_pixel(in: SkyOut) -> vec4<f32> {
     // from the camera, not region positions minus the camera: those rounded
     // differently each frame and the sky shook as it moved (#1059)
@@ -641,7 +675,11 @@ fn sky_pixel(in: SkyOut) -> vec4<f32> {
     if ((frame.light_mode.z & PROBE_CAPTURE_DOME) != 0u) {
         let rim_up = 0.92387953 - frame.sky_misc.x;
         let d = normalize(dir);
-        if (d.z < rim_up / sqrt(0.14644661 + rim_up * rim_up)) {
+        var sea = d.z < rim_up / sqrt(0.14644661 + rim_up * rim_up);
+        if (enhanced_eep()) {
+            sea = frame.water_air.y < 0.5 && probe_hits_sea(d, frame.camera_pos.xyz, frame.params.y, frame.curvature);
+        }
+        if (sea) {
             let fresnel = 0.02 + 0.98 * pow(1.0 - min(abs(d.z), 1.0), 5.0);
             return vec4<f32>(sky_color(vec3<f32>(d.x, d.y, abs(d.z))) * fresnel, 1.0);
         }

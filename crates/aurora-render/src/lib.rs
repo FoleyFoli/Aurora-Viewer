@@ -61,6 +61,7 @@ mod portal_tests;
 pub mod present;
 pub mod preview;
 mod preview_mesh;
+mod probe_history;
 pub mod probes;
 pub mod projector_shadows;
 mod readback;
@@ -171,6 +172,8 @@ pub const BACKENDS: wgpu::Backends = if cfg!(target_os = "macos") {
 pub(crate) const COMMON_SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
     "\n",
+    include_str!("shaders/probe_history.wgsl"),
+    "\n",
     include_str!("shaders/water_spectrum.wgsl")
 );
 
@@ -197,7 +200,7 @@ pub(crate) fn water_shader_source(files: &[&str], baked: &'static str) -> std::b
 }
 
 pub(crate) fn common_shader_source() -> std::borrow::Cow<'static, str> {
-    water_shader_source(&["common.wgsl", "water_spectrum.wgsl"], COMMON_SHADER)
+    water_shader_source(&["common.wgsl", "probe_history.wgsl", "water_spectrum.wgsl"], COMMON_SHADER)
 }
 
 /// object.wgsl as the device takes it: without the attributes of the early

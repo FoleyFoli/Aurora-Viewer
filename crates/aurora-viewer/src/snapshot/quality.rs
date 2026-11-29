@@ -307,6 +307,11 @@ const GROUND_BYTES_PER_M2: f64 = 512.0;
 /// their levels, and its irradiance).
 const PROBE_BYTES: u64 = 1_100_000;
 
+fn probe_bytes(count: u32) -> u64 {
+    // Budget the spare filtered cubes even when the device will fit fewer.
+    u64::from(aurora_render::probes::physical_slots(count.clamp(8, 256), u32::MAX)) * PROBE_BYTES
+}
+
 /// The window the boost draws in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
@@ -335,7 +340,7 @@ fn held_bytes(v: &Values, screen: Screen) -> u64 {
     let ground = std::f64::consts::PI * f64::from(v.draw_distance).powi(2) * GROUND_BYTES_PER_M2;
     // HDR colour and depth at a fraction of the screen
     let reflection = |step: u8| (px * f64::from(Settings::reflection_scale(step)).powi(2) * 12.0) as u64;
-    let probes = u64::from(v.probe_count.clamp(8, 256)) * PROBE_BYTES;
+    let probes = probe_bytes(v.probe_count);
     msaa + shadows + ground as u64 + reflection(v.water_reflections) + reflection(v.mirrors) + probes
 }
 
@@ -369,7 +374,7 @@ pub fn made_bytes(from: &Values, to: &Values, screen: Screen) -> u64 {
         }
     };
     let probes = if from.probe_count != to.probe_count {
-        u64::from(from.probe_count.clamp(8, 256)) * PROBE_BYTES
+        probe_bytes(from.probe_count)
     } else {
         0
     };

@@ -5,7 +5,7 @@
 //! project).
 //!
 //! - The default probe (slot 0) sees the sky and the terrain from 64 m above
-//!   the camera; it is refreshed every 2 s (RenderDefaultProbeUpdatePeriod).
+//!   the camera. Its normal refresh interval is 2 s (RenderDefaultProbeUpdatePeriod).
 //! - Automatic probes: one per cell holding objects that fit in a 16 m node
 //!   (LL registers a probe per 16 m octree node of the volume partition),
 //!   its origin at the objects' bounds center, raised over the ground. The
@@ -23,9 +23,10 @@
 //! what replaces it is ready (`commit`, `retire`).
 //!
 //! The closest probes get the cube slots; one cube face is captured per frame,
-//! the probe needing it most first (never captured by distance, then the
-//! best `update_score`). Once every probe kept has its capture, the refresh
-//! is paced in time instead ([`REFRESH_FACES_PER_SEC`]).
+//! Legacy EEP uses the original distance-weighted priority. Enhanced EEP
+//! interleaves a sweep of resident slots with nearby outdated lighting and
+//! gives the default probe an earlier turn after an evaluated sky change.
+//! After initial captures, refreshes are paced at [`REFRESH_FACES_PER_SEC`].
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ use glam::{IVec3, Mat4, Vec3};
 use uuid::Uuid;
 
 use super::{ObjGpu, Scene};
-use crate::world::World;
+use crate::world::{World, env::Environment};
 
 /// LLReflectionMap::ProbeLevel (RenderReflectionProbeLevel).
 pub mod level {
@@ -129,6 +130,7 @@ struct Probe {
     slot: Option<u32>,
     complete: bool,
     last_update: Option<Instant>,
+    lighting_generation: u64,
     fade: f32,
     /// Distance to the camera minus the radius (sorting, LL mDistance).
     distance: f32,
@@ -155,12 +157,52 @@ struct ScanPass {
     found: HashMap<Key, Probe>,
 }
 
+/// Light at the last significant change. Compare against this sample so a
+/// slow day cycle accumulates the same change as a single editor adjustment.
+#[derive(Clone, Copy)]
+struct ProbeLighting {
+    sun: Vec3,
+    moon: Vec3,
+    colors: [Vec3; 4],
+    cloud_shadow: f32,
+}
+
+impl ProbeLighting {
+    fn from_env(env: &Environment) -> Self {
+        Self {
+            sun: env.sky.sun_dir,
+            moon: env.sky.moon_dir,
+            colors: [env.sun_color, env.zenith, env.horizon, env.sky.blue_horizon],
+            cloud_shadow: env.sky.cloud_shadow,
+        }
+    }
+
+    fn changed(self, next: Self) -> bool {
+        // Squared chord lengths for approximately 0.75° around the horizon
+        // and 3° elsewhere. Ignore sub-threshold motion and cloud scrolling.
+        let orb_moved = |a: Vec3, b: Vec3| {
+            let near_horizon = a.z.abs().min(b.z.abs()) < 0.15;
+            a.distance_squared(b) > if near_horizon { 0.000_171 } else { 0.002_741 }
+        };
+        orb_moved(self.sun, next.sun)
+            || orb_moved(self.moon, next.moon)
+            || (self.cloud_shadow - next.cloud_shadow).abs() > 0.08
+            || self.colors.into_iter().zip(next.colors).any(|(a, b)| {
+                let threshold = a.abs().max(b.abs()) * 0.12 + Vec3::splat(0.008);
+                (b - a).abs().cmpgt(threshold).any()
+            })
+    }
+}
+
 /// Probe currently being captured (one face per frame).
 #[derive(Debug, Clone, Copy)]
 struct Updating {
     /// None: the default probe.
     key: Option<Key>,
     face: u32,
+    lighting_generation: u64,
+    resident: bool,
+    origin: Vec3,
 }
 
 pub struct ProbeManager {
@@ -174,7 +216,14 @@ pub struct ProbeManager {
     default_complete: bool,
     default_last: Option<Instant>,
     updating: Option<Updating>,
-    /// Faces the paced refresh may capture now, up to 1
+    region: Option<u64>,
+    lighting: Option<ProbeLighting>,
+    lighting_generation: u64,
+    default_generation: u64,
+    last_fair_slot: u32,
+    fair_turn: bool,
+    last_was_default: bool,
+    /// Accumulated credit for the paced refresh
     /// ([`REFRESH_FACES_PER_SEC`]).
     refresh_budget: f32,
     last_scan: Option<Instant>,
@@ -202,6 +251,13 @@ impl Default for ProbeManager {
             default_complete: false,
             default_last: None,
             updating: None,
+            region: None,
+            lighting: None,
+            lighting_generation: 0,
+            default_generation: 0,
+            last_fair_slot: 0,
+            fair_turn: false,
+            last_was_default: false,
             refresh_budget: 0.0,
             last_scan: None,
             pass: None,
@@ -293,6 +349,33 @@ impl ProbeManager {
         self.pass = None;
         self.anchor = None;
         self.edge = None;
+        self.last_frame = None;
+        self.refresh_budget = 0.0;
+        self.last_fair_slot = 0;
+        self.fair_turn = false;
+        self.last_was_default = false;
+    }
+
+    pub fn set_environment(&mut self, env: &Environment, region: Option<u64>) {
+        let next = env.sky.enhanced_eep.then(|| ProbeLighting::from_env(env));
+        // The scan, cells and capture origins are in main-region coordinates.
+        if self.region != region && (next.is_some() || self.lighting.is_some()) {
+            self.reset();
+        }
+        self.region = region;
+        self.observe_lighting(next);
+    }
+
+    fn observe_lighting(&mut self, next: Option<ProbeLighting>) {
+        if self.lighting.is_some() != next.is_some() {
+            // Discard an unfinished cube once on a mode switch. Valid cubes
+            // stay visible until their six replacement faces are complete.
+            self.refresh();
+        } else if !self.lighting.zip(next).is_some_and(|(old, new)| old.changed(new)) {
+            return;
+        }
+        self.lighting = next;
+        self.lighting_generation = self.lighting_generation.wrapping_add(1);
     }
 
     /// Draw every capture again, the default probe first then the closest,
@@ -306,6 +389,7 @@ impl ProbeManager {
         }
         self.default_last = None;
         self.updating = None;
+        self.last_was_default = false;
     }
 
     /// Probes for the debug overlay: (origin, radius, kind: 0 automatic,
@@ -493,7 +577,18 @@ impl ProbeManager {
                 .take(keep)
                 .filter_map(live)
                 .any(|p| !p.complete || p.last_update.is_none());
-        self.refresh_budget = (self.refresh_budget + dt * REFRESH_FACES_PER_SEC).min(1.0);
+        let earned = dt * REFRESH_FACES_PER_SEC;
+        self.refresh_budget = if self.lighting.is_some() {
+            // Carry the sub-face remainder across refreshes (e.g. 144 Hz).
+            // Discard stall debt; at most one face can run in a frame.
+            if waiting {
+                0.0
+            } else {
+                (self.refresh_budget + earned.min(1.0)).min(2.0)
+            }
+        } else {
+            (self.refresh_budget + earned).min(1.0)
+        };
         if !waiting && self.refresh_budget < 1.0 {
             return None;
         }
@@ -504,25 +599,84 @@ impl ProbeManager {
         capture
     }
 
+    /// Alternate a priority local capture (nearby outdated light or a new
+    /// probe) with a round-robin turn over resident GPU slots. Unlike an age
+    /// minus distance score, the latter makes progress even if the sky or
+    /// the nearest candidates change before every capture completes.
+    /// Some(None) selects the default sky; None leaves the GPU idle.
+    fn enhanced_candidate(&mut self, order: &[Key], keep: usize, now: Instant) -> Option<Option<Key>> {
+        let mut fair = None;
+        let mut priority = None;
+        // Retiring and unassigned candidates can appear before a live slot
+        // in distance order. Only occupied live slots consume the limit.
+        let residents = order.iter().filter_map(|&key| {
+            let p = self.probes.get(&key)?;
+            Some((key, p, p.slot.filter(|_| p.retired.is_none())?))
+        });
+        for (key, p, slot) in residents.take(keep) {
+            let rank = (slot <= self.last_fair_slot, slot);
+            if fair.is_none_or(|(best, _)| rank < best) {
+                fair = Some((rank, key));
+            }
+            // The input is sorted by distance. Among outdated captures this
+            // keeps the nearest; among current ones refresh the oldest first.
+            let current = p.complete && p.last_update.is_some() && p.lighting_generation == self.lighting_generation;
+            let rank = (current, if current { p.last_update } else { None });
+            if priority.is_none_or(|(best, _)| rank < best) {
+                priority = Some((rank, key));
+            }
+        }
+        let period = if self.default_generation == self.lighting_generation {
+            DEFAULT_PERIOD
+        } else {
+            Duration::from_millis(350)
+        };
+        let due = self.default_last.is_none_or(|t| now.duration_since(t) >= period);
+        if !self.default_complete || (due && (!self.last_was_default || priority.is_none())) {
+            self.last_was_default = true;
+            return Some(None);
+        }
+        let ((_, slot), fair) = fair?;
+        let (_, priority) = priority?;
+        let selected = if self.fair_turn { fair } else { priority };
+        if selected == fair {
+            self.last_fair_slot = slot;
+        }
+        self.fair_turn = !self.fair_turn;
+        self.last_was_default = false;
+        Some(Some(selected))
+    }
+
     /// The next face of the probe in progress, or of the next probe due.
     fn next_face(&mut self, order: &[Key], keep: usize, eye: Vec3, now: Instant) -> Option<ProbeCapture> {
         if self.updating.is_none() {
-            let default_due = !self.default_complete || self.default_last.is_none_or(|t| now.duration_since(t) >= DEFAULT_PERIOD);
-            let candidate = order
-                .iter()
-                .take(keep)
-                .filter(|k| self.probes.get(k).is_some_and(|p| p.slot.is_some() && p.retired.is_none()))
-                .min_by(|a, b| {
-                    let (pa, pb) = (&self.probes[a], &self.probes[b]);
-                    capture_order((pa.last_update, pa.distance), (pb.last_update, pb.distance), now)
-                })
-                .copied();
-            let first_pass = candidate.is_some_and(|k| self.probes.get(&k).is_some_and(|p| !p.complete));
-            self.updating = if default_due && !(self.default_complete && first_pass) {
-                Some(Updating { key: None, face: 0 })
+            let key = if self.lighting.is_some() {
+                self.enhanced_candidate(order, keep, now)
             } else {
-                candidate.map(|k| Updating { key: Some(k), face: 0 })
-            };
+                let default_due = !self.default_complete || self.default_last.is_none_or(|t| now.duration_since(t) >= DEFAULT_PERIOD);
+                let candidate = order
+                    .iter()
+                    .take(keep)
+                    .filter(|k| self.probes.get(k).is_some_and(|p| p.slot.is_some() && p.retired.is_none()))
+                    .min_by(|a, b| {
+                        let (pa, pb) = (&self.probes[a], &self.probes[b]);
+                        capture_order((pa.last_update, pa.distance), (pb.last_update, pb.distance), now)
+                    })
+                    .copied();
+                let first_pass = candidate.is_some_and(|k| self.probes.get(&k).is_some_and(|p| !p.complete));
+                if default_due && !(self.default_complete && first_pass) {
+                    Some(None)
+                } else {
+                    candidate.map(Some)
+                }
+            }?;
+            self.updating = Some(Updating {
+                key,
+                face: 0,
+                lighting_generation: self.lighting_generation,
+                resident: key.map_or(self.default_complete, |k| self.probes[&k].complete),
+                origin: key.map_or(eye + Vec3::Z * 64.0, |k| self.probes[&k].origin),
+            });
         }
         let u = self.updating?;
         let finish = u.face == 5;
@@ -531,14 +685,16 @@ impl ProbeManager {
                 if finish {
                     self.default_complete = true;
                     self.default_last = Some(now);
+                    self.default_generation = u.lighting_generation;
                 }
                 Some(ProbeCapture {
                     slot: 0,
-                    origin: eye + Vec3::Z * 64.0,
+                    origin: if self.lighting.is_some() { u.origin } else { eye + Vec3::Z * 64.0 },
                     near: 1.0,
                     reach: 0.0,
                     face: u.face,
                     sky_only: true,
+                    resident: u.resident,
                     finish,
                     light_scale: 1.0,
                 })
@@ -549,10 +705,11 @@ impl ProbeManager {
                     if finish {
                         p.complete = true;
                         p.last_update = Some(now);
+                        p.lighting_generation = u.lighting_generation;
                     }
                     Some(ProbeCapture {
                         slot,
-                        origin: p.origin,
+                        origin: if self.lighting.is_some() { u.origin } else { p.origin },
                         near: p.near,
                         reach: if p.kind == 0.0 {
                             p.radius.max(CAPTURE_REACH)
@@ -561,6 +718,7 @@ impl ProbeManager {
                         },
                         face: u.face,
                         sky_only: false,
+                        resident: u.resident,
                         finish,
                         light_scale: local_light_scale(p.ambiance),
                     })
@@ -645,6 +803,7 @@ impl ProbeManager {
                         slot: None,
                         complete: false,
                         last_update: None,
+                        lighting_generation: 0,
                         fade: 0.0,
                         distance: 0.0,
                         retired: None,
@@ -685,6 +844,7 @@ impl ProbeManager {
                     slot: None,
                     complete: false,
                     last_update: None,
+                    lighting_generation: 0,
                     fade: 0.0,
                     distance: 0.0,
                     retired: None,
@@ -696,7 +856,13 @@ impl ProbeManager {
         for (k, mut p) in found {
             if let Some(old) = self.probes.remove(&k) {
                 let moved = (old.origin - p.origin).length() > 0.5 || (old.radius - p.radius).abs() > 0.5;
+                if moved && p.kind != 0.0 && self.lighting.is_some() && self.updating.is_some_and(|u| u.key == Some(k)) {
+                    // A moving authored volume hides its old capture. The
+                    // partially drawn cube still belongs to its old origin.
+                    self.updating = None;
+                }
                 p.slot = old.slot;
+                p.lighting_generation = old.lighting_generation;
                 // a manual probe that moved is drawn again before it shows,
                 // as in the Legacy Viewer. An automatic one keeps showing its
                 // capture until the new one replaces it (`refresh`), its
@@ -878,6 +1044,7 @@ mod tests {
             slot: complete.then_some(1),
             complete,
             last_update: None,
+            lighting_generation: 0,
             fade: if complete { 1.0 } else { 0.0 },
             distance: 0.0,
             retired: None,
@@ -932,6 +1099,226 @@ mod tests {
         // under 60 fps the pacing changes nothing: a face every frame
         let later = start + Duration::from_secs(1);
         assert_eq!(faces_over(&mut m, &order, later, 30, 1.0 / 30.0), 30);
+    }
+
+    fn fixture_lighting() -> ProbeLighting {
+        ProbeLighting {
+            sun: Vec3::X,
+            moon: -Vec3::X,
+            colors: [Vec3::splat(0.4); 4],
+            cloud_shadow: 0.2,
+        }
+    }
+
+    fn dense_field(start: Instant, slots: u32, enhanced: bool) -> (ProbeManager, Vec<Key>) {
+        let mut m = ProbeManager {
+            slots,
+            lighting: enhanced.then(fixture_lighting),
+            default_complete: true,
+            default_last: Some(start),
+            ..Default::default()
+        };
+        let mut order = Vec::new();
+        for slot in 1..slots {
+            let distance = 500.0 * (slot - 1) as f32 / (slots - 2) as f32;
+            let key = cell_key(slot as i32);
+            let mut probe = cell_probe(Vec3::X * distance, 8.0, true);
+            probe.distance = distance;
+            probe.slot = Some(slot);
+            probe.last_update = Some(start);
+            m.probes.insert(key, probe);
+            order.push(key);
+        }
+        (m, order)
+    }
+
+    #[test]
+    fn enhanced_refresh_preserves_fractional_face_credit() {
+        let start = Instant::now();
+        for fps in [15, 30, 60, 75, 90, 120, 144, 165, 240] {
+            let (mut m, order) = dense_field(start, 64, true);
+            let faces = faces_over(&mut m, &order, start, 5 * fps, 1.0 / fps as f32);
+            let expected = 5 * fps.min(60);
+            assert!(faces.abs_diff(expected) <= 1, "{fps} FPS: {faces} faces, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn small_changes_accumulate_and_an_inflight_cube_retains_its_lighting_generation() {
+        let start = Instant::now();
+        let (mut m, order) = dense_field(start, 8, true);
+        let first = m.next_face(&order, 7, Vec3::ZERO, start).unwrap();
+        assert!(first.resident && first.face == 0 && first.slot != 0);
+        let light = fixture_lighting();
+        for i in 1..=3 {
+            let angle = (0.3 * i as f32).to_radians();
+            m.observe_lighting(Some(ProbeLighting {
+                sun: Vec3::new(angle.cos(), 0.0, angle.sin()),
+                ..light
+            }));
+            assert_eq!(m.lighting_generation, u64::from(i == 3));
+            let face = m.next_face(&order, 7, Vec3::ZERO, start).unwrap();
+            assert_eq!((face.slot, face.face), (first.slot, i));
+        }
+        for _ in 0..2 {
+            m.next_face(&order, 7, Vec3::ZERO, start);
+        }
+        assert_eq!(m.probes[&order[0]].lighting_generation, 0);
+        assert_eq!(m.lighting_generation, 1);
+        m.observe_lighting(m.lighting);
+        assert_eq!(m.lighting_generation, 1);
+
+        // A rendering mode switch discards only the unfinished cube and
+        // retains the published lighting until the replacement is complete.
+        m.next_face(&order, 7, Vec3::ZERO, start);
+        m.observe_lighting(None);
+        assert!(m.updating.is_none() && m.default_complete && m.probes[&order[0]].complete);
+        let first = m.next_face(&order, 7, Vec3::ZERO, start).unwrap();
+        assert!(first.face == 0 && first.resident);
+        m.observe_lighting(Some(light));
+        assert!(m.updating.is_none());
+        m.reset();
+        let first = m.next_face(&[], 0, Vec3::ZERO, start).unwrap();
+        assert!(first.face == 0 && !first.resident);
+    }
+
+    #[test]
+    fn enhanced_region_rebase_discards_old_origins_and_slot_history() {
+        let start = Instant::now();
+        let (mut m, order) = dense_field(start, 8, true);
+        let mut env = Environment::from_sun(Vec3::X, 256.0);
+        env.sky.enhanced_eep = true;
+        m.region = Some(0x10);
+        m.set_environment(&env, Some(0x10));
+        let c = m.next_face(&order, 7, Vec3::ZERO, start).unwrap();
+        assert!(c.resident && m.updating.is_some());
+        m.set_environment(&env, Some(0x20));
+        assert!(m.probes.is_empty() && m.updating.is_none() && !m.default_complete);
+        let eye = Vec3::new(128.0, 150.0, 12.0);
+        let c = m.next_face(&[], 7, eye, start).unwrap();
+        assert!(c.face == 0 && c.slot == 0 && !c.resident);
+        let second = m.next_face(&[], 7, eye + Vec3::X, start).unwrap();
+        assert_eq!((second.face, second.origin), (1, c.origin));
+    }
+
+    #[test]
+    fn enhanced_selection_skips_retired_candidates_and_keeps_authored_capture_parameters() {
+        let start = Instant::now();
+        let (mut m, _) = dense_field(start, 3, true);
+        let a = cell_key(1);
+        let b = cell_key(2);
+        let retired = cell_key(3);
+        let mut leaving = cell_probe(Vec3::ZERO, 8.0, true);
+        leaving.retired = Some(start);
+        m.probes.insert(retired, leaving);
+        let order = [retired, a, b];
+        for (i, key) in [a, b].into_iter().enumerate() {
+            let p = m.probes.get_mut(&key).unwrap();
+            p.kind = if i == 0 { 1.0 } else { -1.0 };
+            p.ambiance = 8.0;
+            p.near = 0.3;
+            p.radius = 128.0;
+        }
+        for (i, key) in [a, b].into_iter().enumerate() {
+            for face in 0..6 {
+                let c = m.next_face(&order, 2, Vec3::ZERO, start).unwrap();
+                assert_eq!((c.slot, c.face), (i as u32 + 1, face));
+                assert_eq!(
+                    (c.origin, c.near, c.reach, c.light_scale),
+                    (m.probes[&key].origin, 0.3, CAPTURE_REACH, 0.5)
+                );
+                assert!(c.resident && !c.sky_only);
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_residents_and_default_keep_turns_during_continuous_new_arrivals() {
+        let start = Instant::now();
+        for (slots, fps) in [(64, 144), (64, 15), (256, 30)] {
+            let (mut m, order) = dense_field(start, slots, true);
+            let mut seen = vec![false; slots as usize];
+            let mut defaults = 0;
+            let dt = 1.0 / fps as f32;
+            let frame_count = slots * 4 * 6;
+            for frame in 1..=frame_count {
+                // The nearest slot is continually replaced. The other slots
+                // stay resident and eligible throughout the test.
+                if m.updating.is_none() {
+                    let nearest = m.probes.get_mut(&order[0]).unwrap();
+                    nearest.complete = false;
+                    nearest.last_update = None;
+                }
+                if let Some(c) = m.next_capture(&order, Vec3::ZERO, start + Duration::from_secs_f32(frame as f32 * dt), dt)
+                    && c.finish
+                {
+                    seen[c.slot as usize] = true;
+                    defaults += u32::from(c.slot == 0);
+                }
+                if defaults > 1 && seen.iter().all(|s| *s) {
+                    break;
+                }
+            }
+            assert!(seen.iter().all(|s| *s) && defaults > 1, "{slots} slots at {fps} FPS");
+        }
+    }
+
+    #[test]
+    fn dense_field_reaches_a_new_lighting_state() {
+        let start = Instant::now();
+        for (slots, fps) in [(64, 144), (64, 60), (256, 30)] {
+            let mut latencies = [0.0; 2];
+            for enhanced in [false, true] {
+                let (mut m, order) = dense_field(start, slots, enhanced);
+                let dt = 1.0 / fps as f32;
+                // Warm both schedulers for two minutes before the one EEP step.
+                let warmup = 120 * fps;
+                let faces = faces_over(&mut m, &order, start, warmup, dt);
+                let switch = start + Duration::from_secs(120);
+                let oldest = m
+                    .probes
+                    .values()
+                    .map(|p| switch.saturating_duration_since(p.last_update.unwrap()))
+                    .max()
+                    .unwrap();
+                if enhanced {
+                    m.observe_lighting(Some(ProbeLighting {
+                        cloud_shadow: 0.9,
+                        ..fixture_lighting()
+                    }));
+                }
+                let mut seen = vec![false; slots as usize];
+                let mut valid = false;
+                let mut nearest = None;
+                for frame in 1..=240 * fps {
+                    let now = switch + Duration::from_secs_f32(frame as f32 * dt);
+                    if let Some(c) = m.next_capture(&order, Vec3::ZERO, now, dt) {
+                        if c.face == 0 {
+                            valid = true;
+                        }
+                        if c.finish && valid {
+                            seen[c.slot as usize] = true;
+                            if c.slot == 1 {
+                                nearest.get_or_insert(frame as f32 * dt);
+                            }
+                            if seen.iter().all(|s| *s) {
+                                latencies[usize::from(enhanced)] = frame as f32 * dt;
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert!(seen.iter().all(|s| *s));
+                eprintln!(
+                    "{slots} occupied slots at {fps} FPS, enhanced={enhanced}: {:.2} faces/s; oldest local {:.2}s; nearest {:.2}s; all six-face replacements {:.2}s",
+                    faces as f32 / 120.0,
+                    oldest.as_secs_f32(),
+                    nearest.unwrap(),
+                    latencies[usize::from(enhanced)]
+                );
+            }
+            assert!(latencies[1] < latencies[0], "{slots} slots, {fps} FPS: {latencies:?}");
+        }
     }
 
     #[test]

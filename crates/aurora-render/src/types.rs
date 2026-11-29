@@ -1863,6 +1863,8 @@ pub struct FrameParams {
     /// threshold spread around the bright parts, 0 = off.
     pub bloom: f32,
     pub water_height: f32,
+    /// Actual far edge of the void sea in main-region coordinates (m); zero without a mesh.
+    pub void_water_extent: f32,
     pub shadows: bool,
     /// Distance covered by the shadow cascades.
     pub shadow_distance: f32,
@@ -2046,7 +2048,8 @@ pub struct ProbeGpu {
     /// x irradiance (ambiance) scale, y radiance scale, z fade in (0..1),
     /// w kind: 0 automatic, 1 manual sphere, -1 manual box.
     pub params: [f32; 4],
-    /// x cube slot in the probe array.
+    /// Logical cube slot in x. At upload the renderer supplies physical slots
+    /// (x current, y previous) and the previous cube's weight (z, f32 bits).
     pub slot: [u32; 4],
     /// World -> unit box ([-1, 1]^3 inside) for box probes.
     pub box_inv: [[f32; 4]; 4],
@@ -2056,6 +2059,8 @@ pub struct ProbeGpu {
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeCapture {
     pub slot: u32,
+    /// A completed cube of the same probe already occupies this logical slot.
+    pub resident: bool,
     pub origin: Vec3,
     /// Near clip of the capture (LLReflectionMap::getNearClip).
     pub near: f32,

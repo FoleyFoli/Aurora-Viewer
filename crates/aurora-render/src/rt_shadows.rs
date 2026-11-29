@@ -3498,7 +3498,11 @@ pub(crate) fn source(parts: &[&str]) -> String {
 const RT_VIEW: &str = include_str!("shaders/rt_view.wgsl");
 pub(crate) const RT_LIGHT: &str = include_str!("shaders/rt_light.wgsl");
 const RT_HISTORY: &str = include_str!("shaders/rt_history.wgsl");
-const RT_PROBES: &str = include_str!("shaders/rt_probes.wgsl");
+const RT_PROBES: &str = concat!(
+    include_str!("shaders/rt_probes.wgsl"),
+    "\n",
+    include_str!("shaders/probe_history.wgsl")
+);
 
 /// A posed face's geometry: `vertices` unindexed, three a triangle; an
 /// alpha-masked face is tested at its hits.

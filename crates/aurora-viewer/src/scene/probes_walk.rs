@@ -315,6 +315,7 @@ fn walk_why() {
                             slot: p.slot,
                             complete: p.complete,
                             last_update: p.last_update,
+                            lighting_generation: p.lighting_generation,
                             fade: p.fade,
                             distance: p.distance,
                             retired: p.retired,

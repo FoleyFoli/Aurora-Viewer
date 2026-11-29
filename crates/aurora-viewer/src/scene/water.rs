@@ -93,6 +93,13 @@ pub struct WaterGpu {
     pub height: Option<f32>,
 }
 
+impl super::Scene {
+    /// Extent of the open-sea mesh currently available for reflection captures.
+    pub fn void_water_extent(&self) -> f32 {
+        self.water.height.map_or(0.0, |_| self.water.reach)
+    }
+}
+
 impl WaterGpu {
     pub fn clear(&mut self, renderer: &mut Renderer) {
         for r in self.records.drain(..) {
@@ -107,6 +114,8 @@ impl WaterGpu {
             }
         }
         self.tiles.clear();
+        self.reach = 0.0;
+        self.height = None;
         self.key = 0;
     }
 
@@ -148,6 +157,7 @@ impl WaterGpu {
         if key == self.key && self.quad.is_some() {
             return;
         }
+        self.reach = 0.0;
         for r in self.records.drain(..) {
             renderer.records.free(r);
         }
@@ -167,7 +177,6 @@ impl WaterGpu {
             return;
         }
         self.key = key;
-        self.reach = reach;
         self.tiles.clear();
         let mut add = |renderer: &mut Renderer, x: f32, y: f32, w: f32, h: f32, z: f32| {
             let mut allocate = |x: f32, y: f32, w: f32, h: f32| {
@@ -231,6 +240,7 @@ impl WaterGpu {
             for (x, y, w, h) in slabs {
                 add(renderer, x, y, w, h, main_height);
             }
+            self.reach = reach;
             return;
         }
         // A curved planet bends them at their vertices: graded grids on
@@ -261,6 +271,9 @@ impl WaterGpu {
                 mesh: Some(slab),
             });
             self.slabs.push(slab);
+        }
+        if self.slabs.len() == 4 {
+            self.reach = reach;
         }
     }
 

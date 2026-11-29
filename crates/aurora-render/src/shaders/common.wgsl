@@ -134,7 +134,7 @@ struct Frame {
     soft: vec4<f32>,            // x: 1 = the soft shadows' mask is read (main view), y: share of the light the sun's shadows let through (1 - intensity), z: projectors' light size in metres (0: the 5-tap filter), main view only
     snow_stamp_z: array<vec4<f32>, 4>, // the soles' heights of snow_stamps (m), four to a vec4
     snow_far: vec4<f32>,        // x how far the snow lying is drawn (m), whatever falls (while it snows and while it melts); yzw unused
-    curvature: vec4<f32>,       // planet curvature (apply_curvature): xy the main camera (region m), z 1 / 2R (0: flat), w unused
+    curvature: vec4<f32>,       // planet curvature (apply_curvature): xy the main camera (region m), z 1 / 2R (0: flat), w void water extent
 };
 
 // frame.features.x: "HDR and Emissive" off, the Legacy Viewer's G-buffer has
@@ -727,10 +727,10 @@ fn sample_probes_ex(pos: vec3<f32>, dir: vec3<f32>, lod: f32, irradiance: bool, 
         }
         var refcol: vec3<f32>;
         if (irradiance) {
-            let irr = textureSampleLevel(probe_irr_tex, probe_sampler, v, i32(p.slot.x), 0.0).rgb * p.params.x;
+            let irr = filtered_probe(probe_irr_tex, v, p.slot, 0.0) * p.params.x;
             refcol = mix(amblit, irr, min(p.params.x, 1.0));
         } else {
-            refcol = textureSampleLevel(probe_tex, probe_sampler, v, i32(p.slot.x), lod).rgb * p.params.y;
+            refcol = filtered_probe(probe_tex, v, p.slot, lod) * p.params.y;
             if (i == 0u) {
                 refcol = mix(outside.rgb, refcol, outside.a);
             }
@@ -774,13 +774,13 @@ struct ProbePair {
 // A probe's contribution to a lookup, along `v` in its cube (tapRefMap,
 // tapIrradianceMap); `outside` as `default_probe_outside`'s.
 fn probe_tap(i: u32, v: vec3<f32>, lookup: ProbeLookup, amblit: vec3<f32>, outside: vec4<f32>) -> vec3<f32> {
-    let slot = i32(probe_set.probes[i].slot.x);
+    let slots = probe_set.probes[i].slot;
     let scale = probe_set.probes[i].params;
     if (lookup.irradiance) {
-        let irr = textureSampleLevel(probe_irr_tex, probe_sampler, v, slot, 0.0).rgb * scale.x;
+        let irr = filtered_probe(probe_irr_tex, v, slots, 0.0) * scale.x;
         return mix(amblit, irr, min(scale.x, 1.0));
     }
-    let rad = textureSampleLevel(probe_tex, probe_sampler, v, slot, lookup.lod).rgb * scale.y;
+    let rad = filtered_probe(probe_tex, v, slots, lookup.lod) * scale.y;
     if (i == 0u) {
         return mix(outside.rgb, rad, outside.a);
     }
@@ -1212,6 +1212,14 @@ fn cloud_noise(uv: vec2<f32>) -> f32 {
     return sample_tex_level(frame.tex_slots.x, uv, 0.0).x;
 }
 
+// The legacy dome ends its cloud layer abruptly below this height. A high
+// camera can see the step above the sea. Enhanced EEP retains the existing
+// density fade down to zero behind the scene's visible horizon.
+fn cloud_altitude_blend(rel_z: f32, max_y: f32) -> f32 {
+    if (rel_z < 0.0 && !enhanced_eep()) { return 0.0; }
+    return clamp((rel_z + 512.0) / max_y, 0.0, 1.0);
+}
+
 /// Cloud layer over the sky (cloudsV/F.glsl), in the sky's sRGB-like space.
 /// Returns rgb and coverage.
 fn sky_clouds(dir: vec3<f32>) -> vec4<f32> {
@@ -1232,11 +1240,7 @@ fn sky_clouds(dir: vec3<f32>) -> vec4<f32> {
     let tc3 = tc1 * 16.0;
 
     let a = atmos_eval(d, true);
-    let max_y = frame.sky_glow.w;
-    var altitude_blend = clamp((a.rel_z + 512.0) / max_y, 0.0, 1.0);
-    if (a.rel_z < 0.0) {
-        altitude_blend = 0.0;
-    }
+    let altitude_blend = cloud_altitude_blend(a.rel_z, frame.sky_glow.w);
     // cloud lighting
     let cloud_color = frame.sky_cloud_color.rgb;
     let off_axis = 1.0 / max(1e-6, sky_illumination_height(ln.z) * 2.0);

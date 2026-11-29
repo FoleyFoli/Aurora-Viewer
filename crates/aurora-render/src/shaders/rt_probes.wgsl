@@ -116,13 +116,13 @@ fn probes_along(pos: vec3<f32>, dir: vec3<f32>, lod: f32, irradiance: bool, ambl
             dw = base * atten * max(r, 1.0) * 4.0;
             w = base * atten;
         }
-        let slot = i32(probe_set.probes[i].slot.x);
+        let slots = probe_set.probes[i].slot;
         var refcol: vec3<f32>;
         if (irradiance) {
-            let irr = textureSampleLevel(probe_irr_tex, probe_sampler, v, slot, 0.0).rgb * scale.x;
+            let irr = filtered_probe(probe_irr_tex, v, slots, 0.0) * scale.x;
             refcol = mix(amblit, irr, min(scale.x, 1.0));
         } else {
-            refcol = textureSampleLevel(probe_tex, probe_sampler, v, slot, lod).rgb * scale.y;
+            refcol = filtered_probe(probe_tex, v, slots, lod) * scale.y;
         }
         if (manual) {
             col1 += refcol * w;

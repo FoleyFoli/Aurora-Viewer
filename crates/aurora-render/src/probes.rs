@@ -303,6 +303,8 @@ pub fn box_mask(probes: &[ProbeGpu]) -> [u32; WORDS] {
 
 pub(crate) struct Probes {
     pub slots: u32,
+    pub(crate) history: crate::probe_history::History,
+    pub(crate) shader_probes: Vec<ProbeGpu>,
     /// Cube array view sampled by the scene shaders.
     pub array_view: wgpu::TextureView,
     /// Irradiance cubes (ambient of non classic skies), same slots.
@@ -341,6 +343,12 @@ pub(crate) struct Probes {
     irradiance: wgpu::Texture,
 }
 
+/// At most four additional RGBA16F radiance/irradiance pairs (~4.05 MiB).
+/// A full array retains every logical slot and publishes directly without history.
+pub fn physical_slots(logical: u32, layer_limit: u32) -> u32 {
+    logical.saturating_add(crate::probe_history::HISTORY_CUBES).min(layer_limit / 6)
+}
+
 impl Probes {
     /// The cube slots a device can hold of the `slots` asked: six layers
     /// per cube, 256 probes want 1536 (desktop GPUs allow 2048).
@@ -351,6 +359,7 @@ impl Probes {
 
     pub fn new(device: &wgpu::Device, slots: u32) -> Probes {
         let slots = Self::fitted_slots(device, slots);
+        let physical = physical_slots(slots, device.limits().max_texture_array_layers);
         let mk_cubes = |label: &str, layers: u32, res: u32, mips: u32, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -372,8 +381,8 @@ impl Probes {
         if cfg!(test) {
             filtered |= wgpu::TextureUsages::COPY_SRC;
         }
-        let array = mk_cubes("reflection probes", slots * 6, PROBE_RES, PROBE_MIPS, filtered);
-        let irradiance = mk_cubes("reflection probe irradiance", slots * 6, IRRADIANCE_RES, 1, filtered);
+        let array = mk_cubes("reflection probes", physical * 6, PROBE_RES, PROBE_MIPS, filtered);
+        let irradiance = mk_cubes("reflection probe irradiance", physical * 6, IRRADIANCE_RES, 1, filtered);
         let irradiance_view = irradiance.create_view(&wgpu::TextureViewDescriptor {
             label: Some("reflection probe irradiance"),
             dimension: Some(wgpu::TextureViewDimension::CubeArray),
@@ -559,7 +568,7 @@ impl Probes {
         };
         let cube = cube_of(&scratch);
         let irr_cube = cube_of(&irr_scratch);
-        let radiance_bgs = (0..slots)
+        let radiance_bgs = (0..physical)
             .map(|slot| {
                 (0..PROBE_MIPS)
                     .map(|mip| {
@@ -570,7 +579,7 @@ impl Probes {
             })
             .collect();
         let irradiance_from = |source: &wgpu::TextureView| -> Vec<wgpu::BindGroup> {
-            (0..slots)
+            (0..physical)
                 .map(|slot| {
                     let target = faces(&irradiance, "probe irradiance target", 0, slot * 6);
                     group(&radiance_layout, "probe irradiance", (1, source), &target)
@@ -581,6 +590,8 @@ impl Probes {
         let irr_source_bgs = irradiance_from(&irr_cube);
         Probes {
             slots,
+            history: crate::probe_history::History::new(slots, physical),
+            shader_probes: Vec::with_capacity(slots as usize),
             array_view,
             irradiance_view,
             capture_targets,
@@ -612,7 +623,11 @@ impl Probes {
     /// when they are already shared or the slots differ (settings not yet
     /// applied to this renderer).
     pub(crate) fn share_cubes(&mut self, from: &Probes) -> bool {
-        if self.slots != from.slots || (self.array_view == from.array_view && self.irradiance_view == from.irradiance_view) {
+        if self.slots != from.slots {
+            return false;
+        }
+        self.history.share(&from.history);
+        if self.array_view == from.array_view && self.irradiance_view == from.irradiance_view {
             return false;
         }
         self.array_view = from.array_view.clone();
@@ -628,6 +643,20 @@ impl Probes {
     /// Render target of a face of the irradiance capture.
     pub fn irr_capture_target(&self, face: u32) -> &wgpu::TextureView {
         &self.irr_capture_targets[(face % 6) as usize]
+    }
+
+    /// Map the viewer's logical records once for this view and reuse their
+    /// storage. Both tiled and reference walks read this exact list.
+    pub(crate) fn prepare_list(&mut self, probes: &[ProbeGpu], enhanced: bool, now: std::time::Instant) {
+        self.shader_probes.clear();
+        for probe in probes {
+            let logical = probe.slot[0];
+            if logical < self.slots && (!enhanced || logical == 0 || self.history.ready(logical)) {
+                let mut gpu = *probe;
+                gpu.slot = self.history.sample(logical, now);
+                self.shader_probes.push(gpu);
+            }
+        }
     }
 
     /// Upload the probe list (index 0 = default probe) and the sets the
@@ -665,7 +694,8 @@ impl Probes {
     /// wgpu 30's Vulkan path otherwise submits this chain with mismatched
     /// image layouts. The final, independent filtering shares one pass.
     pub fn filter(&self, encoder: &mut wgpu::CommandEncoder, slot: u32, irr_capture: bool, hdr: bool) {
-        let slot = slot.min(self.slots - 1) as usize;
+        let slot = slot as usize;
+        debug_assert!(slot < self.radiance_bgs.len());
         let dispatch = |pass: &mut wgpu::ComputePass, bg: &wgpu::BindGroup, res: u32| {
             let groups = res.div_ceil(WORKGROUP);
             pass.set_bind_group(0, bg, &[]);
@@ -1148,6 +1178,126 @@ mod tests {
         [0.0, 0.0, 0.0],
         [0.5, 3.0, 0.75],
     ];
+
+    /// Sample the production temporal tap on a filtered red/blue sky transition.
+    /// The diffuse captures use independent colours to also verify their binding.
+    #[test]
+    #[ignore]
+    fn gpu_probe_history_samples_filtered_cubes() {
+        use crate::probe_history::test_capture;
+        use std::time::{Duration, Instant};
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut probes = Probes::new(&device, 2);
+        let now = Instant::now();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (resident, rad, irr) in [(false, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), (true, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])] {
+            let slot = probes.history.publish(test_capture(0, 5, resident), true, now).unwrap();
+            capture(&probes, &mut encoder, [rad; 6]);
+            capture_into(&mut encoder, [irr; 6], |face| probes.irr_capture_target(face));
+            probes.filter(&mut encoder, slot, true, true);
+        }
+        let slots = [0, 120, 240].map(|ms| probes.history.sample(0, now + Duration::from_millis(ms)));
+        let metadata = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&slots),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let result = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 3,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: PROBE_FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/probe_history.wgsl"),
+                    r#"
+@group(0) @binding(0) var rad: texture_cube_array<f32>;
+@group(0) @binding(1) var irr: texture_cube_array<f32>;
+@group(0) @binding(2) var probe_sampler: sampler;
+@group(0) @binding(3) var<storage, read> slots: array<vec4<u32>, 3>;
+@group(0) @binding(4) var result: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(3, 3)
+fn test(@builtin(local_invocation_id) id: vec3<u32>) {
+    let dir = vec3<f32>(1.0, 0.0, 0.0);
+    var color = filtered_probe(rad, dir, slots[id.x], f32(id.y) * 6.0);
+    if (id.y == 2u) { color = filtered_probe(irr, dir, slots[id.x], 0.0); }
+    textureStore(result, id.xy, vec4<f32>(color, 1.0));
+}"#
+                )
+                .into(),
+            ),
+        });
+        let pipe = device.create_compute_pipeline_cached(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("test"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let view = result.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&probes.array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&probes.irradiance_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&probes.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: metadata.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+        let pixels = read(&device, &queue, &result, 0, 0);
+        for (row, (old, new)) in [(0usize, 2usize), (0, 2), (1, 0)].into_iter().enumerate() {
+            let [before, halfway, after] = pixels[row * 3..][..3] else {
+                unreachable!()
+            };
+            assert!(
+                before[old] > 0.6 && after[new] > 0.6 && before[new] < 0.01 && after[old] < 0.01,
+                "row {row}: {before:?} -> {after:?}"
+            );
+            for k in 0..3 {
+                assert!((halfway[k] - (before[k] + after[k]) * 0.5).abs() < 0.002, "row {row}: {halfway:?}");
+            }
+        }
+    }
 
     /// The filtering writes every texel of every mip of its slot, each face
     /// in its layer, and nothing else. Needs a GPU:
