@@ -152,6 +152,7 @@ struct Frame {
 // faces it draws deferred (opaque, alpha-masked, terrain) lose their
 // emissive; blended and HUD faces keep it (pbralphaF, pbropaqueF IS_HUD)
 const FEATURE_NO_EMISSIVE: u32 = 1u;
+const FEATURE_ARRANGE_CONTOURS: u32 = 2u;
 
 // frame.features.z: the slot of the face-select pattern's texture (0: the
 // procedural stand-in), see FEATURE_FACE_SELECT_SLOT in renderer.rs

@@ -320,7 +320,7 @@ pub(super) struct Frame {
     pub(super) bounds: Bounds,
     pub(super) pivot: Vec3,
     pub(super) grid: Grid,
-    prims: usize,
+    pub(super) prims: usize,
     /// `BuildSettings::gizmo_scale`: factor of every on-screen size.
     pub(super) size: f32,
 }
@@ -431,7 +431,7 @@ impl Manip {
         self.hover = None;
     }
 
-    fn animate(&mut self, active: Option<Part>) {
+    pub(super) fn animate(&mut self, active: Option<Part>) {
         let now = Instant::now();
         let dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.016);
         self.last = Some(now);
@@ -521,7 +521,7 @@ impl Manip {
     #[allow(clippy::too_many_arguments)]
     pub fn try_grab(
         &mut self,
-        world: &mut World,
+        world: &World,
         s: &BuildSettings,
         cam: &Cam,
         sel: &[ObjKey],
@@ -548,6 +548,74 @@ impl Manip {
         } else {
             Vec::new()
         };
+        let (first_pos, first_rotation) = (movers[0].pos, movers[0].rot);
+        let moving = super::highlighted_of(world, sel, linked).into_iter().map(|(i, _)| i).collect();
+        self.grab_frame(
+            s,
+            cam,
+            f,
+            part,
+            mode,
+            cursor,
+            first_pos,
+            first_rotation,
+            world.prim_limits(),
+            movers,
+            moving,
+            textures,
+            linked,
+        )
+    }
+
+    // Local drafts use the ordinary handle geometry and drag solver. They have
+    // no simulator mover IDs, so committing them never enters send_updates.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn grab_local(
+        &mut self,
+        s: &BuildSettings,
+        cam: &Cam,
+        f: Frame,
+        part: Part,
+        mode: EditMode,
+        cursor: (f32, f32),
+        first_pos: Vec3,
+        first_rotation: Quat,
+        limits: PrimLimits,
+    ) -> bool {
+        self.grab_frame(
+            s,
+            cam,
+            f,
+            part,
+            mode,
+            cursor,
+            first_pos,
+            first_rotation,
+            limits,
+            vec![],
+            HashSet::new(),
+            vec![],
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grab_frame(
+        &mut self,
+        s: &BuildSettings,
+        cam: &Cam,
+        f: Frame,
+        part: Part,
+        mode: EditMode,
+        cursor: (f32, f32),
+        first_pos: Vec3,
+        first_rotation: Quat,
+        limits: PrimLimits,
+        movers: Vec<Mover>,
+        moving: HashSet<usize>,
+        textures: Vec<TexSave>,
+        linked: bool,
+    ) -> bool {
         let (o, dir) = cam.ray(cursor.0, cursor.1);
         let mut d = Drag {
             part,
@@ -562,7 +630,7 @@ impl Manip {
             edge_pan_blocked: false,
             started: false,
             linked,
-            limits: world.prim_limits(),
+            limits,
             axis: Vec3::X,
             normal: Vec3::Z,
             start_hit: f.pivot,
@@ -570,7 +638,7 @@ impl Manip {
             snap_offset: 0.0,
             in_snap: false,
             delta: Vec3::ZERO,
-            moving: super::highlighted_of(world, sel, linked).into_iter().map(|(i, _)| i).collect(),
+            moving,
             snap_targets: None,
             snap_guides: Vec::new(),
             snap_box: None,
@@ -596,7 +664,7 @@ impl Manip {
                 d.normal = d.axis.cross(cam.at).cross(d.axis).try_normalize().unwrap_or(cam.at);
                 let rel = (g.inverse() * cam.direction_to(f.pivot)).abs();
                 d.snap_axis = g * unit(snap_offset_axis(i, rel));
-                d.snap_offset = arrow_length(cam, &f, d.movers[0].pos) * 1.5;
+                d.snap_offset = arrow_length(cam, &f, first_pos) * 1.5;
             }
             Part::Plane(i) => {
                 d.normal = g * unit(i);
@@ -610,7 +678,7 @@ impl Manip {
                     d.down_vec = (q - f.pivot).try_normalize().unwrap_or(Vec3::X);
                 }
                 // object axis nearest the grab point (for absolute snapping)
-                let r = d.movers[0].rot;
+                let r = first_rotation;
                 let mut best = (f32::MIN, Vec3::X);
                 for k in 0..3 {
                     for sgn in [1.0f32, -1.0] {
@@ -705,11 +773,7 @@ impl Manip {
             // the grid stays where it was when the drag began
             f.grid = d.grid;
         }
-        match mode {
-            EditMode::Move => self.draw_translate(p, s, &f, drag),
-            EditMode::Rotate => self.draw_rotate(p, s, &f, drag, world, sel, now),
-            EditMode::Stretch | EditMode::Face | EditMode::Align => self.draw_scale(p, s, &f, drag),
-        }
+        self.draw_handles(p, s, &f, mode);
         // position / rotation / size readout (LLManip::renderXYZ)
         let values = match mode {
             EditMode::Move => {
@@ -740,6 +804,15 @@ impl Manip {
         // LLManipRotate::render and LLManipScale::render call renderXYZ
         // whenever the handles are drawn (#4716)
         readout(p, values);
+    }
+
+    pub(super) fn draw_handles(&self, p: &mut Painter3d, s: &BuildSettings, f: &Frame, mode: EditMode) {
+        let drag = self.drag.as_ref().filter(|d| d.started);
+        match mode {
+            EditMode::Move => self.draw_translate(p, s, f, drag),
+            EditMode::Rotate => self.draw_rotate(p, s, f, drag),
+            EditMode::Stretch | EditMode::Face | EditMode::Align => self.draw_scale(p, s, f, drag),
+        }
     }
 
     /// LLManipTranslate::render draws guidelines with depth testing before
@@ -908,16 +981,7 @@ impl Manip {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_rotate(
-        &self,
-        p: &mut Painter3d,
-        s: &BuildSettings,
-        f: &Frame,
-        drag: Option<&Drag>,
-        world: &World,
-        sel: &[ObjKey],
-        now: Instant,
-    ) {
+    fn draw_rotate(&self, p: &mut Painter3d, s: &BuildSettings, f: &Frame, drag: Option<&Drag>) {
         let cam = p.cam;
         let c = drag.map(|d| d.pivot).unwrap_or(f.pivot);
         if cam.depth(c) <= 0.05 {
@@ -929,7 +993,6 @@ impl Manip {
         let stroke = (STROKE_PX.0 * f.size, STROKE_PX.1 * f.size);
         let g = f.grid.rotation;
         let active = drag.map(|d| d.part);
-        let _ = (world, sel, now);
         if active.is_none() {
             // free-rotate sphere and roll ring (screen circles)
             if let (Some(sc), Some(edge)) = (cam.project(c), cam.project(c + cam.up * r)) {
@@ -1674,6 +1737,7 @@ fn drag_update(
                 let copies: Vec<BuildCmd> = by_region
                     .into_iter()
                     .map(|(handle, local_ids)| BuildCmd::Duplicate {
+                        placement_source: None,
                         handle,
                         local_ids,
                         offset: Vec3::ZERO,
@@ -1697,6 +1761,38 @@ fn drag_update(
             }
         }
     }
+    if !solve_drag(d, world, scene, s, cam, cursor, now) {
+        return;
+    }
+    // new transforms
+    let targets: Vec<(Vec3, Quat, Vec3)> = d
+        .movers
+        .iter()
+        .map(|m| match d.mode {
+            EditMode::Move | EditMode::Face | EditMode::Align => (m.pos + d.delta, m.rot, m.scale),
+            EditMode::Rotate => (d.pivot + d.rotation * (m.pos - d.pivot), (d.rotation * m.rot).normalize(), m.scale),
+            EditMode::Stretch => scale_target(d, m),
+        })
+        .collect();
+    apply(world, d, &targets);
+    if d.mode == EditMode::Stretch && adjust_textures(world, &d.textures, d.stretch_textures) {
+        d.te_due = true;
+    }
+    d.changed = true;
+    // stretching streams updates (LLManipScale::sendUpdates, 10 per second)
+    if d.mode == EditMode::Stretch
+        && !d.linked
+        && d.last_send
+            .is_none_or(|t| now.duration_since(t).as_secs_f32() >= SCALE_UPDATE_DELAY)
+    {
+        d.last_send = Some(now);
+        send_updates(world, d, d.linked, out);
+        // the textures follow locally (adjustTexturesByScale(false) in
+        // handleHover); the simulator gets them once, on release
+    }
+}
+
+fn solve_drag(d: &mut Drag, world: &World, scene: Option<&Scene>, s: &BuildSettings, cam: &Cam, cursor: (f32, f32), now: Instant) -> bool {
     // Test the real mouse movement for slop before constraining the ray.
     let plane_offset = if matches!(d.part, Part::Plane(_)) {
         plane_cursor_offset(&d.camera, d.pivot, d.start_cursor)
@@ -1723,10 +1819,12 @@ fn drag_update(
     d.edge_pan_blocked = true;
     match d.part {
         Part::Arrow(i) => {
-            let Some(hit) = ray_plane(o, dir, d.pivot, d.normal) else { return };
+            let Some(hit) = ray_plane(o, dir, d.pivot, d.normal) else {
+                return false;
+            };
             let rel = hit - d.start_hit;
             if s.drag_limit().is_some_and(|max| rel.length() > max) {
-                return;
+                return false;
             }
             d.edge_pan_blocked = false;
             let mut mag = rel.dot(d.axis);
@@ -1750,10 +1848,12 @@ fn drag_update(
             d.delta = d.axis * mag;
         }
         Part::Plane(i) => {
-            let Some(hit) = ray_plane(o, dir, d.pivot, d.normal) else { return };
+            let Some(hit) = ray_plane(o, dir, d.pivot, d.normal) else {
+                return false;
+            };
             let mut rel = hit - d.start_hit;
             if s.drag_limit().is_some_and(|max| rel.length() > max) {
-                return;
+                return false;
             }
             d.edge_pan_blocked = false;
             d.in_snap = false;
@@ -1783,7 +1883,7 @@ fn drag_update(
                 // edge-on ring: drag across it (LLManipRotate, mCamEdgeOn)
                 let up = a.cross(cam.at).normalize_or_zero();
                 let (Some(p0), Some(p1)) = (cam.project(d.pivot), cam.project(d.pivot + up * r)) else {
-                    return;
+                    return false;
                 };
                 let screen_up = (p1 - p0).normalized();
                 let px = (cursor.0 - d.start_cursor.0, cursor.1 - d.start_cursor.1);
@@ -1796,7 +1896,7 @@ fn drag_update(
                 ang
             } else {
                 let Some(q) = ray_plane(o, dir, d.pivot, a).or_else(|| ray_plane(o, -dir, d.pivot, a)) else {
-                    return;
+                    return false;
                 };
                 let v = q - d.pivot;
                 if s.snap && v.length() > 2.0 * r {
@@ -1824,7 +1924,7 @@ fn drag_update(
             d.rotation = Quat::from_rotation_arc(d.down_vec, cur);
         }
         Part::Roll => {
-            let Some(c) = cam.project(d.pivot) else { return };
+            let Some(c) = cam.project(d.pivot) else { return false };
             let c = (c.x * cam.ppp, c.y * cam.ppp);
             let v0 = (d.start_cursor.0 - c.0, d.start_cursor.1 - c.1);
             let v1 = (cursor.0 - c.0, cursor.1 - c.1);
@@ -1837,31 +1937,37 @@ fn drag_update(
         Part::Corner(c) => scale_corner(d, s, cam, o, dir, cursor, c),
         Part::Face(i, pos) => scale_face(d, s, cam, o, dir, cursor, i, pos),
     }
-    // new transforms
-    let targets: Vec<(Vec3, Quat, Vec3)> = d
-        .movers
-        .iter()
-        .map(|m| match d.mode {
-            EditMode::Move | EditMode::Face | EditMode::Align => (m.pos + d.delta, m.rot, m.scale),
-            EditMode::Rotate => (d.pivot + d.rotation * (m.pos - d.pivot), (d.rotation * m.rot).normalize(), m.scale),
-            EditMode::Stretch => scale_target(d, m),
-        })
-        .collect();
-    apply(world, d, &targets);
-    if d.mode == EditMode::Stretch && adjust_textures(world, &d.textures, d.stretch_textures) {
-        d.te_due = true;
+    true
+}
+
+impl Drag {
+    pub(super) fn solve_local(&mut self, world: &World, scene: Option<&Scene>, s: &BuildSettings, cam: &Cam, cursor: (f32, f32)) -> bool {
+        let moved = (cursor.0 - self.start_cursor.0).abs() + (cursor.1 - self.start_cursor.1).abs();
+        if !self.started && moved < DRAG_SLOP_PX {
+            return false;
+        }
+        self.started = true;
+        solve_drag(self, world, scene, s, cam, cursor, Instant::now())
     }
-    d.changed = true;
-    // stretching streams updates (LLManipScale::sendUpdates, 10 per second)
-    if d.mode == EditMode::Stretch
-        && !d.linked
-        && d.last_send
-            .is_none_or(|t| now.duration_since(t).as_secs_f32() >= SCALE_UPDATE_DELAY)
-    {
-        d.last_send = Some(now);
-        send_updates(world, d, d.linked, out);
-        // the textures follow locally (adjustTexturesByScale(false) in
-        // handleHover); the simulator gets them once, on release
+
+    pub(super) fn limit_local_stretch(&mut self, range: (f32, f32)) {
+        if matches!(self.part, Part::Corner(_)) {
+            // Every member uses the same factor, preserving group spacing when
+            // any member reaches a region or draft scale limit.
+            self.factor = Vec3::splat(self.factor.x.clamp(range.0, range.1.max(range.0)));
+        }
+    }
+
+    pub(super) fn local_pose(&self, pos: Vec3, rot: Quat, size: Vec3) -> (Vec3, Quat, Vec3) {
+        match self.mode {
+            EditMode::Rotate => (
+                self.pivot + self.rotation * (pos - self.pivot),
+                (self.rotation * rot).normalize(),
+                size,
+            ),
+            EditMode::Stretch => scaled_pose(self, pos, rot, size, 1.),
+            _ => (pos + self.delta, rot, size),
+        }
     }
 }
 
@@ -1965,15 +2071,19 @@ fn draw_object_snap(p: &mut Painter3d, guides: &[object_snap::Guide]) {
 
 /// Fixed-point stretch of one mover.
 fn scale_target(d: &Drag, m: &Mover) -> (Vec3, Quat, Vec3) {
+    scaled_pose(d, m.pos, m.rot, m.scale, m.visual_scale)
+}
+
+fn scaled_pose(d: &Drag, pos: Vec3, rot: Quat, size: Vec3, visual_scale: f32) -> (Vec3, Quat, Vec3) {
     match d.part {
         Part::Corner(_) => {
             let f = d.factor.x;
-            (d.anchor + (m.pos - d.anchor) * f, m.rot, d.limits.clamp3(m.scale * f))
+            (d.anchor + (pos - d.anchor) * f, rot, d.limits.clamp3(size * f))
         }
         Part::Face(i, _) => {
             // one prim: its axis nearest to the box axis
             let box_axis = d.bounds.rotation * unit(i);
-            let local = m.rot.inverse() * box_axis;
+            let local = rot.inverse() * box_axis;
             let k = if local.x.abs() >= local.y.abs() && local.x.abs() >= local.z.abs() {
                 0
             } else if local.y.abs() >= local.z.abs() {
@@ -1981,19 +2091,19 @@ fn scale_target(d: &Drag, m: &Mover) -> (Vec3, Quat, Vec3) {
             } else {
                 2
             };
-            let mut sc = m.scale;
-            sc[k] = d.limits.clamp(m.scale[k] * d.factor[i]);
-            let grown = (sc[k] - m.scale[k]) * m.visual_scale;
+            let mut sc = size;
+            sc[k] = d.limits.clamp(size[k] * d.factor[i]);
+            let grown = (sc[k] - size[k]) * visual_scale;
             let pos = if (d.anchor - d.bounds.center).length_squared() < 1e-10 {
-                m.pos
+                pos
             } else {
                 // the anchored face stays: the center moves half the growth
                 let toward = (d.bounds.center - d.anchor).normalize_or_zero();
-                m.pos + toward * grown * 0.5
+                pos + toward * grown * 0.5
             };
-            (pos, m.rot, sc)
+            (pos, rot, sc)
         }
-        _ => (m.pos, m.rot, m.scale),
+        _ => (pos, rot, size),
     }
 }
 
@@ -2323,7 +2433,7 @@ mod tests {
                     None,
                 );
                 assert!(
-                    matches!(&out[..], [BuildCmd::Duplicate { handle, local_ids, offset, flags, group_id }]
+                    matches!(&out[..], [BuildCmd::Duplicate { handle, local_ids, offset, flags, group_id, .. }]
                     if *handle == key.region && local_ids == &[key.local_id] && *offset == Vec3::ZERO && *flags == 0 && *group_id == expected),
                     "axis {axis}, land mode {under_land}: {out:?}"
                 );

@@ -903,26 +903,6 @@ impl Scene {
         self.inventory_surface_among(world, ray, far, Some(candidates))
     }
 
-    /// The visible camera ray hit the asset being placed. Recover the support
-    /// behind its entire linkset. An opaque GPU hit under a blended preview
-    /// can also describe posed geometry unavailable to the CPU.
-    pub(crate) fn camera_behind_placement(
-        &self,
-        world: &World,
-        ray: (Vec3, Vec3),
-        far: f32,
-        preview: usize,
-        opaque: Option<(Vec3, Option<usize>)>,
-    ) -> Option<(Vec3, Option<usize>)> {
-        let outside = |idx| world.objects.linkset_root(idx) != preview;
-        let opaque = opaque.filter(|(point, idx)| point.is_finite() && idx.is_none_or(outside));
-        let far = opaque.map_or(far, |(point, _)| (point - ray.0).dot(ray.1).max(0.0));
-        let mut candidates = Vec::new();
-        self.pick.ray_candidates(ray, &mut candidates);
-        candidates.retain(|&idx| outside(idx));
-        self.inventory_surface_among(world, ray, far, Some(&candidates)).or(opaque)
-    }
-
     fn inventory_surface_among(
         &self,
         world: &World,
@@ -3483,22 +3463,6 @@ pub(crate) mod tests {
         for stacked in [false, true] {
             assert!(hits(&world, Some(front), stacked).is_empty());
         }
-    }
-
-    #[test]
-    fn placer_camera_focus_picks_through_a_root_and_children_to_solid_terrain_or_sky() {
-        let (mut world, scene, preview, behind) = indexed_scene_with_two_objects();
-        let ray = (Vec3::new(0.0, 0.0, 50.0), Vec3::X);
-        let result = scene.camera_behind_placement(&world, ray, 100.0, preview, None);
-        assert_eq!(result.map(|(_, idx)| idx), Some(Some(behind)));
-        let root = world.objects.get(preview).unwrap().key.local_id;
-        world.objects.get_mut(behind).unwrap().parent_id = root;
-        let child = Some((ray.0 + Vec3::X * 6.5, Some(behind)));
-        assert_eq!(scene.camera_behind_placement(&world, ray, 100.0, preview, child), None);
-        // A terrain record underneath the blended preview is a world point,
-        // never a tracking reference to a prim whose bounds contain it.
-        let terrain = Some((ray.0 + Vec3::X * 9.0, None));
-        assert_eq!(scene.camera_behind_placement(&world, ray, 100.0, preview, terrain), terrain);
     }
 
     /// Runs `walk` on what `setup` builds, on a thread of its own, and fails

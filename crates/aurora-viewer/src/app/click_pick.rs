@@ -81,8 +81,8 @@ pub(super) enum Held {
         over_ui: bool,
         at: Restore,
     },
-    /// Relative camera motion, coalesced only within the same Ctrl/Shift chord.
-    Motion(f32, f32, [bool; 2]),
+    /// Relative camera motion, coalesced only within the same Alt/Ctrl/Shift chord.
+    Motion(f32, f32, [bool; 3]),
     Click(Click),
     LeftRelease(MouseRelease),
     /// The build tools' own release (demo script).
@@ -1398,7 +1398,7 @@ mod tests {
     #[test]
     fn older_motion_and_release_stay_before_the_new_press() {
         let mut h = ReplayHarness::default();
-        h.clicks.hold(Held::Motion(5.0, -2.0, [false; 2]));
+        h.clicks.hold(Held::Motion(5.0, -2.0, [false; 3]));
         h.clicks.hold(release());
         h.clicks.hold(ui_turn());
         h.clicks.hold(press());
@@ -1406,7 +1406,7 @@ mod tests {
         assert_eq!(
             h.seen,
             [
-                (Held::Motion(5.0, -2.0, [false; 2]), None),
+                (Held::Motion(5.0, -2.0, [false; 3]), None),
                 (release(), None),
                 (press(), Some(((10.0, 20.0), [false, false, true])))
             ]
@@ -1544,11 +1544,21 @@ mod tests {
     }
 
     #[test]
+    fn arrange_camera_keeps_preheld_zoom_separate_when_alt_changes_before_a_pick_returns() {
+        let mut w = ClickWait::default();
+        let zoom = Held::Motion(0., -7., [true, false, false]);
+        let orbit = Held::Motion(6., 1., [false, false, false]);
+        w.hold(zoom.clone());
+        w.hold(orbit.clone());
+        assert_eq!(w.held.into_iter().collect::<Vec<_>>(), vec![zoom, orbit]);
+    }
+
+    #[test]
     fn placer_alt_camera_keeps_zoom_orbit_pan_and_release_in_arrival_order() {
         let mut w = ClickWait::default();
-        let zoom = [false, false];
-        let orbit = [true, false];
-        let pan = [true, true];
+        let zoom = [true, false, false];
+        let orbit = [true, true, false];
+        let pan = [true, true, true];
         let motion = |dy, mods| Held::Motion(0.0, dy, mods);
         w.hold(motion(3.0, zoom));
         w.hold(motion(4.0, orbit));
@@ -1580,19 +1590,19 @@ mod tests {
     fn what_follows_a_waiting_click_keeps_its_order() {
         let mut w = ClickWait::default();
         assert!(!w.waiting());
-        w.hold(Held::Motion(1.0, 2.0, [false; 2]));
-        w.hold(Held::Motion(3.0, -1.0, [false; 2]));
+        w.hold(Held::Motion(1.0, 2.0, [false; 3]));
+        w.hold(Held::Motion(3.0, -1.0, [false; 3]));
         w.hold(release());
-        w.hold(Held::Motion(1.0, 1.0, [false; 2]));
+        w.hold(Held::Motion(1.0, 1.0, [false; 3]));
         w.hold(Held::Click(Click::Menu));
         // motion is summed only while nothing comes between: a drag held
         // before the release must not move the camera after it
         assert_eq!(
             w.held,
             [
-                Held::Motion(4.0, 1.0, [false; 2]),
+                Held::Motion(4.0, 1.0, [false; 3]),
                 release(),
-                Held::Motion(1.0, 1.0, [false; 2]),
+                Held::Motion(1.0, 1.0, [false; 3]),
                 Held::Click(Click::Menu)
             ]
         );

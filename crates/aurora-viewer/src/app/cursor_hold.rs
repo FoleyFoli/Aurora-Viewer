@@ -430,7 +430,7 @@ impl App {
         self.move_cursor((size.width as f32 / 2.0, size.height as f32 / 2.0));
     }
 
-    fn move_cursor(&mut self, (x, y): (f32, f32)) {
+    pub(super) fn move_cursor(&mut self, (x, y): (f32, f32)) {
         let Some(g) = &self.gfx else {
             return;
         };

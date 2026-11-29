@@ -241,6 +241,7 @@ pub(crate) struct PlacerSources {
     next_read: Option<Instant>,
     filter_key: Option<(Option<u32>, Option<u32>, bool)>,
     filter_time: Option<Instant>,
+    pub(super) filter_revision: u64,
     offered: Option<Uuid>,
     // A deliberately chosen asset remains on offer, even when a budget
     // filter prevents its rez. Never replace it silently before a placement.
@@ -298,6 +299,25 @@ impl PlacerSources {
             .or_else(|| self.offered_rows.get(&item).copied().filter(|row| object(inv, *row) == Some(item)))
             .unwrap_or(item);
         self.select(inv, row);
+    }
+
+    /// Restore the originating pack and focus the picked member within it.
+    /// Missing pack links fall back to the original eligible inventory item.
+    pub(super) fn restore_line_offer(&mut self, inv: &Inventory, row: Uuid, item: Uuid) {
+        let row = if pack_folder(inv, row) || object(inv, row).is_some() {
+            row
+        } else {
+            item
+        };
+        if object(inv, item).is_none() && !pack_folder(inv, row) && object(inv, row).is_none() {
+            self.clear_source();
+            return;
+        }
+        self.select(inv, row);
+        if object(inv, item) == Some(item) {
+            self.offered = Some(item);
+            self.explicit_offer = true;
+        }
     }
 
     pub(crate) fn browse(&mut self, inv: &Inventory) {
@@ -610,6 +630,9 @@ impl PlacerSources {
     }
 
     pub(crate) fn apply_filter(&mut self, allowed: Vec<Uuid>) {
+        if self.allowed != allowed {
+            self.filter_revision = self.filter_revision.wrapping_add(1);
+        }
         self.allowed = allowed;
         if self
             .offered
@@ -619,6 +642,16 @@ impl PlacerSources {
         }
         self.explicit_offer = false;
         self.offered = self.allowed.first().or_else(|| self.candidates.first()).copied();
+    }
+
+    /// Draw repeat variants from the same LI-filtered pack as the Direct
+    /// placer. A stable key keeps an edited path from shuffling its assets.
+    pub(in crate::build) fn repeat_variant(&self, key: u64, first: Uuid) -> Uuid {
+        if self.random && !self.allowed.is_empty() {
+            self.allowed[(key % self.allowed.len() as u64) as usize]
+        } else {
+            first
+        }
     }
 
     pub(crate) fn current_item(&self, world: &World) -> Option<Uuid> {

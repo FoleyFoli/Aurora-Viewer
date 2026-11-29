@@ -29,8 +29,13 @@ pub(crate) enum PlacementScale {
 
 pub(super) mod batch;
 mod direct;
+mod draft_input;
+pub(super) mod selection;
+pub(in crate::build) use draft_input::LayoutInputs;
 mod history;
+pub(super) mod prepare;
 mod preview_history;
+pub(super) mod publish;
 
 const ORIGINAL: u16 = 100;
 pub(crate) const MIN_SCALE_PERCENT: u16 = 1;
@@ -76,6 +81,7 @@ fn dimension_key(size: Vec3) -> [u32; 3] {
     size.to_array().map(f32::to_bits)
 }
 
+#[derive(Clone)]
 struct Sample {
     /// The exact inventory row and asset version observed in full properties.
     asset: Uuid,
@@ -83,6 +89,8 @@ struct Sample {
     authored_rotation: Quat,
     authored_size: Vec3,
     fresh_rez: bool,
+    // In-memory result measured before an explicitly prepared sample was removed.
+    prepared_scale: Option<PlacementScale>,
     quotes: BTreeMap<[u32; 3], u32>,
     shown_size: Vec3,
 }
@@ -165,7 +173,7 @@ struct ReleasedPose {
 /// A position lock belongs to one verified simulator copy. It holds just
 /// the picked contact, normal and support; the transform is still editable.
 #[derive(Clone, Copy)]
-pub(crate) struct LockedPosition {
+struct LockedPosition {
     ray: (Vec3, Vec3),
     point: Vec3,
     normal: Vec3,
@@ -290,6 +298,7 @@ struct Receipt {
     root: Option<Uuid>,
     local_id: Option<u32>,
     cancelled: bool,
+    copy_birth: Option<publish::CopyBirth>,
     birth_offset: Vec3,
     removal_sent: Option<Instant>,
     last_pose: Option<(Vec3, Quat, Vec3, Instant)>,
@@ -306,7 +315,7 @@ struct DeferredRemoval {
     sent: Option<Instant>,
 }
 
-enum Removal {
+pub(super) enum Removal {
     Sent,
     Querying,
     Restricted,
@@ -315,6 +324,7 @@ enum Removal {
 
 pub(crate) struct ObjectPlacer {
     direct: direct::Direct,
+    draft_input: draft_input::DraftInput,
     pub(super) history: history::History,
     pub(crate) sources: PlacerSources,
     pub(crate) mode: SurfaceMode,
@@ -362,6 +372,7 @@ impl Default for ObjectPlacer {
     fn default() -> Self {
         Self {
             direct: Default::default(),
+            draft_input: Default::default(),
             history: Default::default(),
             sources: Default::default(),
             mode: SurfaceMode::default(),
@@ -405,6 +416,53 @@ impl Default for ObjectPlacer {
 }
 
 impl ObjectPlacer {
+    fn observe_visual_reference(
+        &mut self,
+        world: &World,
+        root: &crate::world::objects::Object,
+        props: &aurora_net::build::ObjectProps,
+        cost: Option<u32>,
+    ) {
+        if root.parent_id != 0
+            || root.is_avatar()
+            || !props.full
+            || props.object_id != root.full_id
+            || props.owner_id != world.agent_id
+            || (!root.owner_id.is_nil() && root.owner_id != world.agent_id)
+            || super::object_placer_source::object(&world.inventory, props.item_id) != Some(props.item_id)
+        {
+            return;
+        }
+        let Some(item) = crate::app::inventory_drag::placer_cargo(world, props.item_id) else {
+            return;
+        };
+        let make = || Sample {
+            asset: item.asset_id,
+            root: root.full_id,
+            authored_rotation: root.rotation,
+            authored_size: root.scale,
+            fresh_rez: false,
+            prepared_scale: None,
+            quotes: BTreeMap::new(),
+            shown_size: root.scale,
+        };
+        let sample = self.samples.entry(item.id).or_insert_with(make);
+        if sample.asset != item.asset_id
+            || (!sample.fresh_rez && sample.root != root.full_id && world.objects.index_of_uuid(&sample.root).is_none())
+        {
+            *sample = make();
+        }
+        if sample.root == root.full_id
+            && sample.quote(sample.shown_size).is_none()
+            && same_dimensions(root.scale, sample.shown_size)
+            && let Some(cost) = cost
+        {
+            sample.quotes.insert(dimension_key(sample.shown_size), cost);
+        }
+    }
+}
+
+impl ObjectPlacer {
     fn sync_inventory(&mut self, world: &World) {
         let items = &world.inventory.items;
         let now = items.revision();
@@ -439,6 +497,9 @@ impl ObjectPlacer {
     }
     pub(crate) fn scale_availability(&self, world: &World, item: Uuid) -> PlacementScale {
         use PlacementScale::*;
+        if self.draft_input.handle.is_some_and(|(it, _)| it == item) {
+            return self.draft_scale_class(world, item);
+        }
         let Some(sample) = self.samples.get(&item) else { return Waiting };
         // Samples survive placements. Only the currently held copy can be adjusted.
         let Some(receipt) = self
@@ -528,11 +589,10 @@ impl ObjectPlacer {
             && self.mode == lock.mode
             && self.sources.selected == lock.source
             && self.sources.retains_offer(&world.inventory, lock.item)
-            && self
-                .receipt
-                .as_ref()
-                .is_some_and(|r| !r.cancelled && !r.disputed && r.item == lock.item && r.source == lock.source && r.root == Some(lock.root))
-            && world.objects.index_of_uuid(&lock.root).is_some()
+            && (self.draft_input.handle == Some((lock.item, lock.root))
+                || (self.receipt.as_ref().is_some_and(|r| {
+                    !r.cancelled && !r.disputed && r.item == lock.item && r.source == lock.source && r.root == Some(lock.root)
+                }) && world.objects.index_of_uuid(&lock.root).is_some()))
             && lock.support.is_none_or(|support| world.objects.index_of_uuid(&support).is_some())
     }
 
@@ -542,8 +602,9 @@ impl ObjectPlacer {
         }
         let (ray, source, item) = self.last_world?;
         let aim = self.aim?;
-        let root = self.receipt.as_ref()?.root?;
-        if aim.item != item || self.visual_pose.is_none_or(|(visible, _)| visible != root) {
+        let local = self.draft_input.handle.filter(|(it, _)| *it == item);
+        let root = local.map(|(_, token)| token).or_else(|| self.receipt.as_ref()?.root)?;
+        if aim.item != item || (local.is_none() && self.visual_pose.is_none_or(|(visible, _)| visible != root)) {
             return None;
         }
         let lock = LockedPosition {
@@ -560,20 +621,8 @@ impl ObjectPlacer {
         self.lock_matches(world, lock).then_some(lock)
     }
 
-    /// Alt camera temporarily suspends picking. Capture the surface before
-    /// its first tap, then revalidate the world copy and support on release.
-    pub(crate) fn position_lock_target(&self, world: &World) -> Option<LockedPosition> {
-        self.locked.or_else(|| self.lock_candidate(world))
-    }
-
-    pub(crate) fn toggle_captured_position(&mut self, world: &World, target: LockedPosition) {
-        if self.lock_matches(world, target) && self.press.is_none() && self.released.is_none() && !self.adjusting() {
-            self.locked = self.locked.is_none().then_some(target);
-        }
-    }
-
     pub(crate) fn can_lock_position(&self, world: &World) -> bool {
-        self.position_lock_target(world).is_some()
+        self.locked.is_some() || self.lock_candidate(world).is_some()
     }
 
     pub(crate) fn toggle_position_lock(&mut self, world: &World) -> bool {
@@ -594,6 +643,7 @@ impl ObjectPlacer {
     // Returning to the contact cursor discards just the staged copy. A
     // confirmed Undo/Redo can still be waiting for its own simulator echo.
     fn retire_stage(&mut self) {
+        self.draft_input = Default::default();
         self.direct.reset(self.sources.manual_revision);
         self.sources.sample = Default::default();
         self.locked = None;
@@ -820,10 +870,11 @@ impl ObjectPlacer {
             || aim.item != item
             || v.item != item
             || v.source != source
-            || self
-                .receipt
-                .as_ref()
-                .is_none_or(|r| r.cancelled || r.disputed || r.item != item || r.source != source || r.root.is_none())
+            || (self.draft_input.handle.is_none_or(|(it, _)| it != item)
+                && self
+                    .receipt
+                    .as_ref()
+                    .is_none_or(|r| r.cancelled || r.disputed || r.item != item || r.source != source || r.root.is_none()))
             || (mode == PlacementAdjustment::Scale && !self.scale_available(world, item))
         {
             return false;
@@ -847,11 +898,17 @@ impl ObjectPlacer {
     }
 
     pub(crate) fn show_panel_guide(&mut self, guide: Guide) {
-        self.panel_guide = self.visual_pose.map(|(root, _)| PanelGuide {
-            root,
-            guide,
-            at: Instant::now(),
-        });
+        self.draft_input.panel_dirty = self.draft_input.handle.is_some();
+        self.panel_guide = self
+            .draft_input
+            .handle
+            .map(|(_, handle)| handle)
+            .or_else(|| self.visual_pose.map(|(root, _)| root))
+            .map(|root| PanelGuide {
+                root,
+                guide,
+                at: Instant::now(),
+            });
     }
 
     fn transform_guide(&self, root: Uuid, mods: super::Mods, now: Instant) -> Option<Guide> {
@@ -939,6 +996,39 @@ fn measured(cost: f32) -> Option<u32> {
 }
 
 impl BuildTool {
+    /// Scene appearances can be sampled only from a root already attributed by
+    /// this tool, an owned selection with verified inventory properties, or a
+    /// confirmed publication in this account's draft. These ids stay local.
+    pub(crate) fn arrange_visual_source(&self, world: &World, item: Uuid) -> Option<(Uuid, Option<(Vec3, Quat)>)> {
+        if let Some((id, root, size, rot)) = self.prepare_sample().filter(|(id, ..)| *id == item) {
+            debug_assert_eq!(id, item);
+            return Some((root, Some((size, rot))));
+        }
+        if let Some(s) = self.object_placer.samples.get(&item)
+            && world.inventory.items.get(&item).is_some_and(|row| row.asset_id == s.asset)
+            && world.objects.index_of_uuid(&s.root).is_some()
+        {
+            return Some((s.root, Some((s.authored_size, s.authored_rotation))));
+        }
+        self.draft_sample_root()
+            .filter(|(id, _)| *id == item)
+            .map(|(_, root)| (root, self.draft_sample_authored(item)))
+            .or_else(|| self.draft_known_root(item).map(|root| (root, None)))
+    }
+
+    pub(crate) fn arrange_visual_seed(&self) -> Option<Uuid> {
+        self.prepare_sample()
+            .map(|(item, ..)| item)
+            .or_else(|| self.draft_sample_root().map(|(item, _)| item))
+            .or_else(|| {
+                self.object_placer
+                    .receipt
+                    .as_ref()
+                    .filter(|r| !r.cancelled && !r.disputed && r.root.is_some())
+                    .map(|r| r.item)
+            })
+    }
+
     /// Import an explicitly selected in-world reference only when full
     /// properties bind its UUID to an accessible owned inventory original.
     /// A later cost reply can fill the same sample before any placer rez.
@@ -953,34 +1043,27 @@ impl BuildTool {
             let Some(root) = world.objects.index_of(key).and_then(|i| world.objects.get(i)) else {
                 continue;
             };
-            let Some(props) = self.props.get(&root.full_id) else { continue };
-            if root.parent_id != 0
-                || !props.full
-                || props.object_id != root.full_id
-                || props.owner_id != world.agent_id
-                || props.item_id.is_nil()
-                || super::object_placer_source::object(&world.inventory, props.item_id) != Some(props.item_id)
-            {
-                continue;
+            if let Some(props) = self.props.get(&root.full_id) {
+                p.observe_visual_reference(
+                    world,
+                    root,
+                    props,
+                    self.costs.objects.get(&root.full_id).and_then(|c| measured(c.linked_set)),
+                );
             }
-            let item = &world.inventory.items[&props.item_id];
-            let sample = p.samples.entry(item.id).or_insert(Sample {
-                asset: item.asset_id,
-                root: root.full_id,
-                authored_rotation: root.rotation,
-                authored_size: root.scale,
-                fresh_rez: false,
-                quotes: BTreeMap::new(),
-                shown_size: root.scale,
-            });
-            if sample.asset == item.asset_id
-                && sample.root == root.full_id
-                && sample.quote(sample.shown_size).is_none()
-                && same_dimensions(root.scale, sample.shown_size)
-                && let Some(cost) = self.costs.objects.get(&root.full_id).and_then(|cost| measured(cost.linked_set))
-            {
-                sample.quotes.insert(dimension_key(sample.shown_size), cost);
-            }
+        }
+    }
+
+    pub(in crate::build) fn remember_eyedropper_visual(&mut self, world: &World, root: Uuid) {
+        if let Some(o) = world.objects.index_of_uuid(&root).and_then(|i| world.objects.get(i))
+            && let Some(props) = self.props.get(&root)
+        {
+            self.object_placer.observe_visual_reference(
+                world,
+                o,
+                props,
+                self.costs.objects.get(&root).and_then(|c| measured(c.linked_set)),
+            );
         }
     }
     /// The offline workshop creates its two reference objects with the
@@ -1008,6 +1091,7 @@ impl BuildTool {
                 authored_rotation: root.rotation,
                 authored_size: root.scale,
                 fresh_rez: true,
+                prepared_scale: None,
                 quotes: BTreeMap::from([(dimension_key(root.scale), cost)]),
                 shown_size: root.scale,
             },
@@ -1092,11 +1176,13 @@ impl BuildTool {
     }
 
     pub(crate) fn staged_placer_root(&self) -> Option<Uuid> {
-        self.object_placer.excluded_root()
+        self.object_placer
+            .excluded_root()
+            .or_else(|| self.prepare_sample().map(|(_, root, ..)| root))
     }
 
     pub(crate) fn placer_cleanup_pending(&self) -> bool {
-        self.object_placer.receipt.is_some() || self.object_placer.history.replay_receipt().is_some()
+        self.preparing_previews() || self.object_placer.receipt.is_some() || self.object_placer.history.replay_receipt().is_some()
     }
 
     pub(crate) fn cancel_placer_for_exit(&mut self, world: &World) {
@@ -1104,16 +1190,20 @@ impl BuildTool {
     }
 
     fn cancel_placer_for_exit_at(&mut self, world: &World, now: Instant) {
+        self.cancel_draft_preparation(world);
         self.object_placer.exit_tool();
         self.update_placer_receipt(world, now);
         self.advance_placement_history(world, &BuildSettings::default(), now);
     }
 
     pub(crate) fn placer_waiting_for_identity(&self) -> bool {
-        self.object_placer
-            .receipt
-            .as_ref()
-            .is_some_and(|r| r.root.is_none() && !r.disputed && self.object_placer.retry_on_click.is_none())
+        self.prepare_waits_for_identity()
+            || self.draft_waiting_for_identity()
+            || self
+                .object_placer
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.root.is_none() && !r.disputed && self.object_placer.retry_on_click.is_none())
     }
 
     pub(crate) fn external_placement_rez(&mut self, single: Option<RegionHandle>) {
@@ -1124,6 +1214,8 @@ impl BuildTool {
     }
 
     fn another_rez_started(&mut self) {
+        self.dispute_prepare_identity();
+        self.interrupt_draft_identity();
         self.object_placer.history.external_rez();
         self.object_placer.foreign_single = None;
         self.object_placer.next_preview = Some(Instant::now() + REPLY_TIMEOUT);
@@ -1787,6 +1879,21 @@ impl BuildTool {
     }
 
     fn request_preview(&mut self, world: &World, s: &BuildSettings, aim: Aim, handle: RegionHandle, now: Instant) {
+        self.request_placement_birth(world, s, aim, handle, now, None);
+    }
+
+    fn request_placement_birth(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        aim: Aim,
+        handle: RegionHandle,
+        now: Instant,
+        copy_birth: Option<publish::CopyBirth>,
+    ) {
+        if self.preparing_previews() {
+            return;
+        }
         let id = aim.item;
         let p = &self.object_placer;
         if !p.parcel.rez_allowed(world, now) {
@@ -1856,8 +1963,13 @@ impl BuildTool {
             next_probe: now,
             old,
             queried: HashSet::new(),
-            name: rez.item.name.clone(),
-            creator: rez.item.creator,
+            name: copy_birth
+                .and_then(|c| self.props.get(&c.source))
+                .map_or_else(|| rez.item.name.clone(), |p| p.name.clone()),
+            creator: copy_birth
+                .and_then(|c| self.props.get(&c.source))
+                .map_or(rez.item.creator, |p| p.creator_id),
+            copy_birth,
             baseline,
             origin_parcel,
             foreign_visual: false,
@@ -1882,7 +1994,19 @@ impl BuildTool {
         });
         rez.group = self.object_placer.parcel.rez_group(world, now, s.rez_under_land_group);
         self.object_placer.parcel.invalidate();
-        self.out.push(aurora_net::NetCommand::Build(BuildCmd::RezInventory(rez)));
+        let command = if let Some(copy) = copy_birth {
+            BuildCmd::Duplicate {
+                placement_source: Some(copy.source),
+                handle,
+                local_ids: vec![copy.local_id],
+                offset: copy.offset,
+                flags: super::FLAGS_CREATE_SELECTED,
+                group_id: rez.group,
+            }
+        } else {
+            BuildCmd::RezInventory(rez)
+        };
+        self.send(command);
         self.status = aurora_i18n::tr!("placer-waiting-rez").into();
     }
 
@@ -2145,7 +2269,7 @@ impl BuildTool {
 
     /// Recheck the full UUID, current owner, region-local identity and RLVa
     /// permission before every removal, including retries after reconnection.
-    fn remove_placer_root(&mut self, world: &World, idx: usize, root_id: Uuid, agent: Uuid) -> Removal {
+    pub(super) fn remove_placer_root(&mut self, world: &World, idx: usize, root_id: Uuid, agent: Uuid) -> Removal {
         let Some(root) = world.objects.get(idx).filter(|o| o.full_id == root_id && o.parent_id == 0) else {
             return Removal::Foreign;
         };
@@ -2447,7 +2571,11 @@ impl BuildTool {
             let reach = bounds_of(world, &[object.key], false, now).map_or(object.scale.length(), |b| {
                 (object.position + off - b.center).length() + b.half.length()
             });
-            if (object.position + off).distance(r.aim.contact) <= reach.clamp(2., 128.) {
+            let separation = (object.position + off).distance(r.aim.contact);
+            let matches_birth = r.copy_birth.map_or(separation <= reach.clamp(2., 128.), |copy| {
+                separation <= 0.05 && same_dimensions(object.scale, copy.size) && object.rotation.dot(copy.rotation).abs() >= 0.9999
+            });
+            if matches_birth {
                 if matched.is_some() {
                     r.disputed = true;
                     self.status = aurora_i18n::tr!("placer-waiting-other").into();
@@ -2466,11 +2594,12 @@ impl BuildTool {
         r.old.clear();
         r.root = Some(id);
         r.local_id = Some(object.key.local_id);
+        let authored_size = r.copy_birth.map_or(object.scale, |c| c.authored_size);
         let quotes = self
             .object_placer
             .samples
             .get(&r.item)
-            .filter(|p| p.asset == r.asset && p.fresh_rez && same_dimensions(p.authored_size, object.scale))
+            .filter(|p| p.asset == r.asset && p.fresh_rez && same_dimensions(p.authored_size, authored_size))
             .map(|p| p.quotes.clone())
             .unwrap_or_default();
         self.object_placer.samples.insert(
@@ -2478,9 +2607,10 @@ impl BuildTool {
             Sample {
                 asset: r.asset,
                 root: id,
-                authored_rotation: object.rotation,
-                authored_size: object.scale,
+                authored_rotation: r.copy_birth.map_or(object.rotation, |c| c.authored_rotation),
+                authored_size,
                 fresh_rez: true,
+                prepared_scale: None,
                 quotes,
                 shown_size: object.scale,
             },
@@ -2497,7 +2627,10 @@ impl BuildTool {
         }
     }
 
-    pub(super) fn placer_draw(&self, p: &mut Painter3d, world: &World, settings: &BuildSettings, mods: super::Mods) {
+    pub(super) fn placer_draw(&self, p: &mut Painter3d, world: &World, scene: &Scene, settings: &BuildSettings, mods: super::Mods) {
+        if self.arrange_selecting() {
+            return;
+        }
         self.arrange_marker(p);
         let placer = &self.object_placer;
         let Some(aim) = placer.aim else { return };
@@ -2506,6 +2639,15 @@ impl BuildTool {
             self.placer_contact_guide(p, world, aim, now, !mods.ctrl && placer.press.is_some_and(|press| press.adjusting));
         }
         if mods.alt || placer.sources.picker.is_some() || placer.released.is_some() {
+            return;
+        }
+        if let Some((_, handle)) = placer.draft_input.handle {
+            if let Some(guide) = placer.transform_guide(handle, mods, now)
+                && (!matches!(guide, Guide::UniformScale | Guide::Dimension(_)) || placer.scale_available(world, aim.item))
+                && let Some((_, transform)) = self.direct_draft_guide(world, scene)
+            {
+                transform.draw(p, guide, settings.gizmo_scale());
+            }
             return;
         }
         let Some((root, pose)) = placer.visual_pose else { return };
@@ -2556,7 +2698,7 @@ impl BuildTool {
         let a = n.any_orthonormal_vector();
         let b = n.cross(a);
         let c = aim.contact + n * 0.015;
-        let valid = if self.object_placer.receipt.is_some() {
+        let valid = if self.local_mode || self.object_placer.receipt.is_some() {
             self.object_placer.legal_pose
         } else {
             self.apply_placer_gate(world, aim.item, now)
@@ -2587,6 +2729,9 @@ mod tests {
     use aurora_net::{NetCommand, NetEvent, ParcelInfo};
     use std::sync::Arc;
 
+    include!("object_placer/publish_tests.rs");
+    include!("object_placer/prepare_tests.rs");
+
     struct Harness {
         world: World,
         tool: BuildTool,
@@ -2597,6 +2742,7 @@ mod tests {
         source: Uuid,
         point: Vec3,
         sends: usize,
+        duplicates: usize,
         transforms: Vec<TransformUpdate>,
         deletes: Vec<u32>,
     }
@@ -2665,6 +2811,7 @@ mod tests {
                 source,
                 point,
                 sends: 0,
+                duplicates: 0,
                 transforms: vec![],
                 deletes: vec![],
             }
@@ -2709,6 +2856,10 @@ mod tests {
                     BuildCmd::RezInventory(rez) => {
                         self.sends += 1;
                         assert!(rez.selected && !rez.remove);
+                    }
+                    BuildCmd::Duplicate { placement_source: Some(_), .. } => {
+                        assert!(self.tool.dispatch_draft_copy(&self.world, &BuildSettings::default(), &command, true));
+                        self.duplicates += 1;
                     }
                     BuildCmd::Transform { updates, .. } => self.transforms.extend(updates.iter().cloned()),
                     BuildCmd::DeRez {
@@ -2934,6 +3085,555 @@ mod tests {
         pump_placement_history(&mut h, Undo);
         assert!(h.world.objects.index_of_uuid(&restored_id).is_none());
         assert!(h.world.objects.index_of_uuid(&held).is_some());
+    }
+
+    fn draft_gesture_fixture() -> (Harness, Scene, BuildSettings) {
+        let (mut h, scene, _) = batch_fixture();
+        let at = h.point;
+        let eye = at + Vec3::Z * 45.;
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(1., 1., 0.1)
+            * glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Y);
+        h.tool.cam = super::super::geom::Cam::new(eye, at, projection, 1., 600., 600., 1.);
+        h.tool.use_memory_draft(&h.world);
+        (h, scene, BuildSettings::default())
+    }
+
+    #[test]
+    fn arrange_local_native_handle_previews_then_commits_one_undoable_edit() {
+        let (mut h, mut scene, settings) = draft_gesture_fixture();
+        let mods = Mods::default();
+        let at = (300., 300.);
+        h.tool.arrange_down(&h.world, &settings, &scene, at, mods);
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), at, mods);
+        h.tool.enter_arrange_select(&h.world);
+        scene.load_test_arrange_instances(&h.world, &h.tool);
+        h.tool.arrange_down(&h.world, &settings, &scene, at, mods);
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), at, mods);
+        let id = h.tool.selected_draft_ids()[0];
+        let before = h.tool.draft_book.as_ref().unwrap().entry(id).unwrap().clone();
+        let revision = h.tool.draft_book.as_ref().unwrap().revision();
+        let grab = (10..65)
+            .map(|n| (at.0 + n as f32, at.1))
+            .find(|p| h.tool.draft_gizmo_down(&h.world, &settings, &scene, *p))
+            .expect("native X handle");
+        let to = (grab.0 + 22., grab.1);
+        assert!(h.tool.draft_gizmo_hover(&h.world, &settings, Some(&scene), to, false));
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().revision(), revision);
+        let mut previews = Vec::new();
+        h.tool.arrange_preview_instances(&h.world, &mut previews);
+        let visible = previews.iter().find(|e| e.entry_id == Some(id)).unwrap();
+        assert!(visible.position.distance(Vec3::from_array(before.position)) > 0.1);
+        let end = visible.position;
+        assert!(h.tool.draft_gizmo_up(&h.world, to, true));
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entry(id), Some(&before));
+        assert!(h.tool.draft_gizmo_down(&h.world, &settings, &scene, grab));
+        h.tool.draft_gizmo_hover(&h.world, &settings, Some(&scene), to, false);
+        assert!(h.tool.draft_gizmo_up(&h.world, to, false));
+        let book = h.tool.draft_book.as_mut().unwrap();
+        assert_eq!(book.revision(), revision + 1);
+        assert!(Vec3::from_array(book.entry(id).unwrap().position).abs_diff_eq(end, 0.002));
+        book.undo().unwrap();
+        assert_eq!(book.entry(id), Some(&before));
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_selection_click_drag_modifiers_and_camera_cancel_leave_drafts_untouched() {
+        let (mut h, mut scene, settings) = draft_gesture_fixture();
+        let click = |h: &mut Harness, scene: &Scene, p, mods| {
+            h.tool.arrange_down(&h.world, &settings, scene, p, mods);
+            h.tool.arrange_up(&h.world, &settings, Some(scene), p, mods);
+        };
+        let plain = Mods::default();
+        let shift = Mods { shift: true, ..plain };
+        let ctrl = Mods { ctrl: true, ..plain };
+        let a = (290.0, 300.0);
+        let b = (342.0, 310.0);
+        click(&mut h, &scene, a, plain);
+        click(&mut h, &scene, b, plain);
+        let ids: Vec<_> = h.tool.draft_book.as_ref().unwrap().entries().iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 2);
+        h.tool.enter_arrange_select(&h.world);
+        scene.load_test_arrange_instances(&h.world, &h.tool);
+        h.tool.arrange_hover(&h.world, &settings, Some(&scene), a, plain, false);
+        assert!(h.tool.arrange_local_highlighted(ids[0]));
+        click(&mut h, &scene, a, plain);
+        assert_eq!(h.tool.selected_draft_ids(), [ids[0]]);
+        click(&mut h, &scene, a, shift);
+        assert_eq!(h.tool.selected_draft_ids(), [ids[0]], "adding twice is idempotent");
+        click(&mut h, &scene, b, shift);
+        assert_eq!(h.tool.selected_draft_ids().len(), 2);
+        click(&mut h, &scene, b, ctrl);
+        assert_eq!(h.tool.selected_draft_ids(), [ids[0]]);
+        let drag = |h: &mut Harness, from, to, mods| {
+            h.tool.arrange_down(&h.world, &settings, &scene, from, mods);
+            h.tool.arrange_hover(&h.world, &settings, Some(&scene), to, mods, false);
+            h.tool.arrange_up(&h.world, &settings, Some(&scene), to, mods);
+        };
+        drag(&mut h, (275., 280.), (355., 325.), shift);
+        assert_eq!(h.tool.selected_draft_ids().len(), 2);
+        drag(&mut h, (280., 290.), (299., 309.), ctrl);
+        assert_eq!(h.tool.selected_draft_ids(), [ids[1]]);
+        h.tool.arrange_down(&h.world, &settings, &scene, a, shift);
+        h.tool.suspend_arrange_pointer();
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), a, plain);
+        assert_eq!(h.tool.selected_draft_ids(), [ids[1]]);
+        h.tool.enter_arrange_select(&h.world);
+        assert!(h.tool.selected_draft_ids().is_empty());
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 2);
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_local_gestures_stay_editable_while_the_automatic_sample_loads_and_alt_cancels_an_unfinished_click() {
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        h.world.agent.position = h.point + Vec3::Z;
+        let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+        let (sample, _) = wait_for_auto_sample(&mut h, &scene, item);
+        let cursor = (300., 300.);
+        let mods = Mods::default();
+        h.tool.arrange_hover(&h.world, &settings, Some(&scene), cursor, mods, false);
+        assert!(h.tool.has_direct_draft());
+        let engine = &mut h.tool.object_placer;
+        assert!(engine.begin_adjustment(&h.world, PlacementAdjustment::Offset));
+        engine.adjust_by(&h.world, PlacementAdjustment::Offset, 0., -15.);
+        engine.finish_adjustment(false);
+        h.tool.arrange_down(&h.world, &settings, &scene, cursor, mods);
+        h.tool.suspend_arrange_pointer();
+        // Alt and LMB can both be released before another render tick.
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, mods);
+        assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+        h.tool.arrange_down(&h.world, &settings, &scene, cursor, mods);
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, mods);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+        assert!(h.tool.preparing_previews());
+        assert!(h.world.objects.index_of_uuid(&sample).is_some());
+        assert_eq!(h.sends, 1);
+    }
+
+    #[test]
+    fn arrange_local_gestures_show_rotation_and_height_on_each_direct_preview_without_a_rezzed_sample() {
+        let (mut h, scene, s) = draft_gesture_fixture();
+        let cursor = (300., 300.);
+        let mods = Mods::default();
+        let mut previous = None;
+        for _ in 0..2 {
+            h.tool.arrange_hover(&h.world, &s, Some(&scene), cursor, mods, false);
+            let (id, before) = h.tool.direct_draft_guide(&h.world, &scene).unwrap();
+            assert_ne!(Some(id), previous);
+            let start_offset = before.offset;
+            assert!(h.tool.object_placer.visual_pose.is_none());
+            for mode in [PlacementAdjustment::Rotation, PlacementAdjustment::Offset] {
+                let p = &mut h.tool.object_placer;
+                assert!(p.begin_adjustment(&h.world, mode));
+                p.adjust_by(&h.world, mode, 30., -20.);
+                h.tool.arrange_hover(&h.world, &s, Some(&scene), (450., 340.), mods, false);
+                let (same, shown) = h.tool.direct_draft_guide(&h.world, &scene).unwrap();
+                let guide = if mode == PlacementAdjustment::Rotation {
+                    Guide::Rotation
+                } else {
+                    Guide::Offset
+                };
+                assert_eq!(same, id);
+                assert_eq!(h.tool.object_placer.transform_guide(same, mods, Instant::now()), Some(guide));
+                assert_eq!(before.contact, shown.contact, "the transform uses the original support");
+                if mode == PlacementAdjustment::Rotation {
+                    assert!(shown.bounds.rotation.angle_between(before.bounds.rotation).abs() > 0.01);
+                } else {
+                    assert!(shown.offset > start_offset);
+                    assert!(shown.bounds.center.z > before.bounds.center.z);
+                }
+                h.tool.object_placer.finish_adjustment(false);
+            }
+            h.tool.object_placer.set_current_heading(90.);
+            h.tool.object_placer.show_panel_guide(Guide::Rotation);
+            assert_eq!(
+                h.tool.object_placer.transform_guide(id, mods, Instant::now()),
+                Some(Guide::Rotation)
+            );
+            h.tool.arrange_hover(&h.world, &s, Some(&scene), (520., 135.), mods, true);
+            let (_, panel) = h.tool.direct_draft_guide(&h.world, &scene).unwrap();
+            assert_eq!(panel.contact, before.contact);
+            assert!(
+                panel
+                    .bounds
+                    .rotation
+                    .angle_between(Quat::from_rotation_z(90_f32.to_radians()))
+                    .abs()
+                    < 0.001
+            );
+            h.tool.arrange_down(&h.world, &s, &scene, cursor, mods);
+            h.tool.arrange_up(&h.world, &s, Some(&scene), cursor, mods);
+            assert!(h.tool.direct_draft_guide(&h.world, &scene).is_none());
+            previous = Some(id);
+        }
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 2);
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_local_gestures_prepared_single_keeps_scale_after_cleanup_and_rechecks_permissions() {
+        let mut h = Harness::new();
+        h.ready();
+        let item = h.tool.object_placer.receipt.as_ref().unwrap().item;
+        let root = h.tool.object_placer.samples[&item].root;
+        let idx = h.world.objects.index_of_uuid(&root).unwrap();
+        let key = h.world.objects.get(idx).unwrap().key;
+        assert!(h.tool.object_placer.draft_scalable(&h.world, item));
+        h.tool.object_placer.remember_draft_scale(&h.world, item);
+        h.world.objects.remove(&key);
+        assert!(h.tool.object_placer.draft_scalable(&h.world, item));
+        h.world.inventory.items.get_mut(&item).unwrap().owner_mask &= !crate::world::inventory::actions::MODIFY;
+        assert!(!h.tool.object_placer.draft_scalable(&h.world, item));
+    }
+
+    #[test]
+    fn arrange_local_gestures_leave_between_press_and_release_preserves_region_draft() {
+        let (mut h, scene, s) = draft_gesture_fixture();
+        let cursor = (300., 300.);
+        let mods = Mods::default();
+        h.tool.arrange_down(&h.world, &s, &scene, cursor, mods);
+        h.tool.arrange_up(&h.world, &s, Some(&scene), cursor, mods);
+        h.tool.arrange_down(&h.world, &s, &scene, cursor, mods);
+        h.world.teleporting = true;
+        h.tool.arrange_up(&h.world, &s, Some(&scene), cursor, mods);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+        h.tool.reset_draft_gestures();
+        h.world.teleporting = false;
+        h.tool.arrange_up(&h.world, &s, Some(&scene), cursor, mods);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_local_gestures_place_line_are_local_and_use_displayed_poses() {
+        let (mut h, scene, s) = draft_gesture_fixture();
+        let origin = (300., 300.);
+        let end = (412., 300.);
+        let mods = Mods::default();
+        let mut instances = Vec::new();
+        h.tool.arrange_hover(&h.world, &s, Some(&scene), origin, mods, false);
+        h.tool.arrange_preview_instances(&h.world, &mut instances);
+        assert_eq!(instances.len(), 1);
+        let shown = instances[0];
+        assert!((shown.position.z - 32.5).abs() < 0.002, "cold 1m box rests on the known terrain");
+        assert!(h.tool.object_placer.toggle_position_lock(&h.world));
+        h.tool.arrange_down(&h.world, &s, &scene, end, mods);
+        h.tool.arrange_up(&h.world, &s, Some(&scene), end, mods);
+        let entries = h.tool.draft_book.as_ref().unwrap().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(Vec3::from_array(entries[0].position), shown.position);
+        assert_eq!(entries[0].rotation, shown.rotation.to_array());
+        assert!(h.tool.out.is_empty());
+
+        h.tool.begin_arrange_line(&h.world);
+        h.tool.arrange_down(&h.world, &s, &scene, origin, mods);
+        h.tool.arrange_up(&h.world, &s, Some(&scene), origin, mods);
+        for x in 320..412 {
+            h.tool.arrange_hover(&h.world, &s, Some(&scene), (x as f32, 300.), mods, false);
+        }
+        instances.clear();
+        h.tool.append_draft_aims(&h.world, &mut instances);
+        assert!(instances.len() > 1, "one anchor and a moving cursor extend the live row");
+        h.tool.arrange_down(&h.world, &s, &scene, end, mods);
+        h.tool.arrange_up(&h.world, &s, Some(&scene), end, mods);
+        instances.clear();
+        h.tool.arrange_preview_instances(&h.world, &mut instances);
+        instances.remove(0); // The previously placed direct asset.
+        assert!(h.tool.active_line_id().is_none(), "the finished line releases its editor");
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 1);
+        h.tool.apply_arrange_line(&h.world, &scene);
+        let entries = h.tool.draft_book.as_ref().unwrap().entries();
+        assert!(instances.len() > 1);
+        assert_eq!(entries.len(), instances.len() + 1);
+        for (entry, preview) in entries[1..].iter().zip(instances) {
+            assert_eq!(entry.position, preview.position.to_array());
+            assert_eq!(entry.item, preview.item);
+        }
+        assert!(h.tool.out.is_empty(), "zero outbound commands during local gestures");
+        assert!(!h.tool.draft_publishing());
+        h.tool.draft_book.as_mut().unwrap().undo().unwrap();
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+    }
+
+    fn last_saved_line(tool: &BuildTool) -> Uuid {
+        tool.draft_book.as_ref().unwrap().lines().max_by_key(|line| line.number).unwrap().id
+    }
+
+    #[test]
+    fn arrange_line_next_line_and_member_edit_replace_source_and_rules_without_moving_neighbors() {
+        let (mut h, mut scene, settings) = draft_gesture_fixture();
+        let draw = |tool: &mut BuildTool, y| {
+            for px in [(280., y), (400., y)] {
+                tool.arrange_down(&h.world, &settings, &scene, px, Mods::default());
+                tool.arrange_up(&h.world, &settings, Some(&scene), px, Mods::default());
+            }
+        };
+        h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+        h.tool.begin_arrange_line(&h.world);
+        draw(&mut h.tool, 300.);
+        let first = last_saved_line(&h.tool);
+        assert!(h.tool.active_line_id().is_none());
+        assert!(h.tool.arrange_line.as_ref().unwrap().points.is_empty());
+        draw(&mut h.tool, 365.);
+        let book = h.tool.draft_book.as_ref().unwrap();
+        let original = book.line(first).unwrap().clone();
+        let other = book.line(last_saved_line(&h.tool)).unwrap().clone();
+        assert_ne!(first, other.id);
+        // The new-line tool owns ordinary clicks immediately after finishing the
+        // second line. A Shift-click on an actual rendered member must take
+        // the selection path before any first point can be pinned.
+        let member = original.members[1];
+        let position =
+            Vec3::from_array(book.entry(member).unwrap().position) + h.world.region_offset(h.world.main_region.unwrap()).unwrap();
+        let cursor = h.tool.cam.project_px(position).unwrap();
+        scene.load_test_arrange_instances(&h.world, &h.tool);
+        h.tool.object_placer.sources.select(&h.world.inventory, h.second);
+        let shift = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        h.tool.arrange_down(&h.world, &settings, &scene, cursor, shift);
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, shift);
+        assert_eq!(h.tool.selected_draft_ids(), [member]);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 2);
+        assert_eq!(h.tool.active_line_id(), Some(first));
+        assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(h.first));
+        // This is the actual inventory search and scene eyedropper acceptance route.
+        h.tool.use_sample(&h.world, h.second);
+        h.tool.line_refresh(&h.world, &scene);
+        let changed = h.tool.draft_book.as_ref().unwrap().line(first).unwrap().clone();
+        assert_eq!(changed.anchors, original.anchors);
+        assert_eq!(changed.members, original.members);
+        assert!(changed.slots.iter().all(|s| s.item == h.second));
+        assert!(
+            changed
+                .members
+                .iter()
+                .all(|id| h.tool.draft_book.as_ref().unwrap().entry(*id).unwrap().item == h.second)
+        );
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(other.id), Some(&other));
+        h.tool.object_placer.max_li = Some(1);
+        h.tool.object_placer.allow_unmeasured = false;
+        h.tool.line_refresh(&h.world, &scene);
+        assert!(
+            !h.tool.arrange_line.as_ref().unwrap().valid,
+            "unmeasured asset cannot pass a hard cap"
+        );
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(first), Some(&changed));
+        h.tool.object_placer.max_li = None;
+        h.tool.object_placer.allow_unmeasured = true;
+        h.tool.object_placer.sources.select(&h.world.inventory, h.source);
+        h.tool.object_placer.sources.random = true;
+        h.tool.object_placer.sources.include_subpacks = true;
+        h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+        h.tool.object_placer.sources.apply_filter(vec![h.first, h.second]);
+        h.tool.line_refresh(&h.world, &scene);
+        let packed = h.tool.draft_book.as_ref().unwrap().line(first).unwrap().clone();
+        let recipe = packed.source.unwrap();
+        assert_eq!(recipe.row, h.source);
+        assert!(recipe.random && recipe.include_subpacks && recipe.allow_unmeasured);
+        assert_eq!(packed.anchors, original.anchors);
+        assert_eq!(packed.members, original.members);
+        h.tool.arrange_ready(&h.world);
+        h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+        h.tool.object_placer.sources.random = false;
+        h.tool.object_placer.allow_unmeasured = false;
+        assert!(h.tool.edit_arrange_line_member(&h.world, packed.members[1]));
+        h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+        h.tool.object_placer.sources.apply_filter(vec![h.first, h.second]);
+        assert_eq!(h.tool.object_placer.sources.selected, Some(h.source));
+        assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(packed.slots[1].item));
+        assert!(h.tool.object_placer.sources.random && h.tool.object_placer.allow_unmeasured);
+        h.tool.draft_book.as_mut().unwrap().undo().unwrap();
+        h.tool.line_refresh(&h.world, &scene);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(first), Some(&changed));
+        assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(h.second));
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_line_construction_clicks_preserve_the_partial_chain_and_camera_owns_its_release() {
+        use crate::build::arrange_line::{LineMode, LineSnapKind};
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        let click = |tool: &mut BuildTool, px| {
+            tool.arrange_down(&h.world, &settings, &scene, px, Mods::default());
+            tool.arrange_up(&h.world, &settings, Some(&scene), px, Mods::default());
+        };
+        let (start, guide, end) = ((265., 300.), (355., 300.), (355., 230.));
+        h.tool.begin_arrange_line(&h.world);
+        h.tool.set_line_mode(&h.world, LineMode::Continuous);
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), start, Mods::default(), false);
+        let draft = h.tool.arrange_line.as_ref().unwrap();
+        assert!(draft.points.is_empty() && draft.tentative.is_some(), "one floating point on entry");
+        click(&mut h.tool, start);
+        click(&mut h.tool, guide);
+        assert!(h.tool.active_line_id().is_none(), "the first bend guide alone cannot save a curve");
+        h.tool.arrange_hover(&h.world, &settings, Some(&scene), end, Mods::default(), false);
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, Some(LineSnapKind::RightAngle));
+        h.tool.arrange_line.as_mut().unwrap().snap_right_angle = false;
+        h.tool.arrange_hover(&h.world, &settings, Some(&scene), end, Mods::default(), false);
+        assert!(h.tool.arrange_line.as_ref().unwrap().snapped.is_none());
+        h.tool.arrange_line.as_mut().unwrap().snap_right_angle = true;
+        h.tool.arrange_down(&h.world, &settings, &scene, end, Mods::default());
+        h.tool.suspend_arrange_pointer();
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), end, Mods::default());
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().points.len(), 2);
+        // The click is inside the handle's dead zone. The pinned reach becomes a straight span.
+        click(&mut h.tool, (guide.0 + 3., guide.1 - 1.));
+        let id = h.tool.active_line_id().unwrap();
+        let line = h.tool.draft_book.as_ref().unwrap().line(id).unwrap();
+        let anchor = |i: usize| Vec3::from_array(line.anchors[i]);
+        assert!(anchor(1).abs_diff_eq(anchor(0).midpoint(anchor(2)), 0.001));
+        click(&mut h.tool, end);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap().anchors.len(), 3);
+        click(&mut h.tool, (420., 230.));
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap().anchors.len(), 5);
+        click(&mut h.tool, (445., 210.));
+        h.tool.escape_line(&h.world);
+        let draft = h.tool.arrange_line.as_ref().unwrap();
+        assert!(draft.drawing && draft.points.is_empty());
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap().anchors.len(), 5);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 1);
+        h.tool.set_line_mode(&h.world, LineMode::Straight);
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), guide, Mods::default(), false);
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, Some(LineSnapKind::Node));
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_line_complex_commits_on_fourth_click_and_another_line_can_snap_to_its_curve() {
+        use crate::build::arrange_line::{LineMode, LineSnapKind};
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        let click = |tool: &mut BuildTool, px| {
+            tool.arrange_down(&h.world, &settings, &scene, px, Mods::default());
+            tool.arrange_up(&h.world, &settings, Some(&scene), px, Mods::default());
+        };
+        h.tool.begin_arrange_line(&h.world);
+        h.tool.set_line_mode(&h.world, LineMode::Complex);
+        for p in [(245., 340.), (245., 230.), (355., 230.)] {
+            click(&mut h.tool, p);
+            assert!(h.tool.active_line_id().is_none());
+        }
+        click(&mut h.tool, (355., 340.));
+        let curve = last_saved_line(&h.tool);
+        let anchors = &h.tool.draft_book.as_ref().unwrap().line(curve).unwrap().anchors;
+        let pts: Vec<_> = anchors.iter().copied().map(Vec3::from_array).collect();
+        let middle = (pts[0] + 3. * pts[1] + 3. * pts[2] + pts[3]) / 8.;
+        let (x, y) = h.tool.cam.project_px(middle).unwrap();
+        h.tool.set_line_mode(&h.world, LineMode::Straight);
+        let near = (x, y + 2.);
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), near, Mods::default(), false);
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, Some(LineSnapKind::Path));
+        click(&mut h.tool, near);
+        let (x, y) = h.tool.cam.project_px(pts[3]).unwrap();
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), (x + 1., y + 2.), Mods::default(), false);
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, Some(LineSnapKind::Endpoint));
+        h.tool.arrange_line.as_mut().unwrap().snap_lines = false;
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), (x + 1., y + 2.), Mods::default(), false);
+        assert!(h.tool.arrange_line.as_ref().unwrap().snapped.is_none());
+        h.tool.arrange_line.as_mut().unwrap().snap_lines = true;
+        click(&mut h.tool, (x + 1., y + 2.));
+        let row = h.tool.draft_book.as_ref().unwrap().line(last_saved_line(&h.tool)).unwrap();
+        assert!(Vec3::from_array(row.anchors[0]).distance(middle) < 0.1);
+        assert_eq!(row.anchors[1], pts[3].to_array());
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 2);
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_local_gestures_saved_curves_reopen_after_source_changes_and_edit_only_the_selected_line() {
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        let mods = Mods::default();
+        h.tool.begin_arrange_line(&h.world);
+        h.tool.set_line_mode(&h.world, crate::build::arrange_line::LineMode::Curve);
+        let click = |tool: &mut BuildTool, px| {
+            tool.arrange_down(&h.world, &settings, &scene, px, mods);
+            tool.arrange_up(&h.world, &settings, Some(&scene), px, mods);
+        };
+        for px in [(305., 300.), (388., 300.), (420., 250.)] {
+            click(&mut h.tool, px);
+        }
+        h.tool.line_refresh(&h.world, &scene);
+        let first = last_saved_line(&h.tool);
+        let original = h.tool.draft_book.as_ref().unwrap().line(first).unwrap().clone();
+        assert_eq!(original.mode, crate::build::arrange_line::LineMode::Curve);
+        assert_eq!(original.anchors.len(), 3);
+        h.tool.set_line_mode(&h.world, crate::build::arrange_line::LineMode::Straight);
+        for px in [(270., 355.), (376., 355.)] {
+            click(&mut h.tool, px);
+        }
+        let second = last_saved_line(&h.tool);
+        assert_ne!(first, second);
+        let unchanged = h.tool.draft_book.as_ref().unwrap().line(second).unwrap().clone();
+        h.tool.arrange_ready(&h.world);
+        h.tool.object_placer.sources.clear_source();
+        h.tool.begin_arrange_line(&h.world);
+        assert_eq!(h.tool.active_line_id(), Some(first));
+        h.tool.arrange_down(&h.world, &settings, &scene, (388., 300.), mods);
+        h.tool.arrange_hover(&h.world, &settings, Some(&scene), (385., 250.), mods, false);
+        let mut previews = vec![];
+        h.tool.arrange_preview_instances(&h.world, &mut previews);
+        assert_eq!(
+            previews.len(),
+            unchanged.members.len() + h.tool.arrange_line.as_ref().unwrap().repeat_count,
+            "during a drag only the replacement row and the other line should render"
+        );
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), (385., 250.), mods);
+        let book = h.tool.draft_book.as_ref().unwrap();
+        let updated = book.line(first).unwrap();
+        assert_ne!(updated.anchors[1], original.anchors[1]);
+        assert_eq!(updated.anchors[0], original.anchors[0]);
+        assert_eq!(updated.slots, original.slots);
+        assert_eq!(updated.members[0], original.members[0]);
+        assert_eq!(book.line(second), Some(&unchanged));
+        h.tool.draft_book.as_mut().unwrap().undo().unwrap();
+        h.tool.line_refresh(&h.world, &scene);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(first), Some(&original));
+        assert_eq!(
+            h.tool.arrange_line.as_ref().unwrap().points[1],
+            Vec3::from_array(original.anchors[1])
+        );
+        h.tool.select_saved_line(&h.world, second);
+        assert_eq!(h.tool.active_line_id(), Some(second));
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn arrange_local_gestures_brush_click_is_immediate_distance_based_and_one_undo() {
+        let (mut h, scene, s) = draft_gesture_fixture();
+        let mods = Mods::default();
+        let start = (300., 300.);
+        h.tool.set_brush_enabled(&h.world, true);
+        h.tool.arrange_brush.density = 1;
+        h.tool.arrange_brush.spacing = 1.;
+        h.tool.arrange_hover(&h.world, &s, Some(&scene), start, mods, false);
+        let mut hover = Vec::new();
+        h.tool.append_draft_aims(&h.world, &mut hover);
+        assert_eq!(hover.len(), 1);
+        h.tool.arrange_down(&h.world, &s, &scene, start, mods);
+        let first = &h.tool.draft_book.as_ref().unwrap().entries()[0];
+        assert_eq!(first.position, hover[0].position.to_array());
+        for _ in 0..60 {
+            h.tool.arrange_hover(&h.world, &s, Some(&scene), start, mods, false);
+        }
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+        h.tool.arrange_hover(&h.world, &s, Some(&scene), (406., 300.), mods, false);
+        h.tool.arrange_up(&h.world, &s, Some(&scene), (406., 300.), mods);
+        let book = h.tool.draft_book.as_mut().unwrap();
+        let count = book.entries().len();
+        assert!(count > 2);
+        book.undo().unwrap();
+        assert!(book.entries().is_empty());
+        book.redo().unwrap();
+        assert_eq!(book.entries().len(), count);
+        assert!(h.tool.out.is_empty());
+        assert!(!h.tool.draft_publishing());
     }
 
     #[test]
@@ -3196,35 +3896,6 @@ mod tests {
         let (placed, final_pose) = h.tool.take_committed_placer_pose(&h.world).unwrap();
         assert_eq!(placed, idx);
         assert!(final_pose.abs_diff_eq(visible, 0.001));
-    }
-
-    #[test]
-    fn placer_double_alt_can_use_the_last_confirmed_contact_and_never_locks_a_replacement() {
-        let (mut h, scene, settings) = lock_fixture();
-        let engine = &mut h.tool.object_placer;
-        assert!(engine.toggle_position_lock(&h.world));
-        let saved = engine.position_lock_target(&h.world).unwrap();
-        h.tool.placer_hover(
-            &h.world,
-            &settings,
-            Some(&scene),
-            (300., 300.),
-            Mods {
-                alt: true,
-                ..Default::default()
-            },
-            true,
-        );
-        let engine = &mut h.tool.object_placer;
-        assert!(engine.aim.is_none());
-        engine.toggle_captured_position(&h.world, saved);
-        assert!(engine.position_locked());
-        assert_eq!(engine.locked.unwrap().point, saved.point);
-        engine.toggle_captured_position(&h.world, saved);
-        assert!(!engine.position_locked());
-        engine.sources.choose_member(&h.world.inventory, h.second);
-        engine.toggle_captured_position(&h.world, saved);
-        assert!(!engine.position_locked());
     }
 
     #[test]

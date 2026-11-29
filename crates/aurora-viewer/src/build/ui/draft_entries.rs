@@ -1,0 +1,223 @@
+//! Precision fields for the active local selection and recovery of unconfirmed submissions.
+use super::{BuildTool, Palette, Unit, World, precision, widgets};
+use crate::build::local_draft::{DraftBook, DraftEntry, DraftStatus};
+use aurora_i18n::tr;
+use glam::{EulerRot, Quat};
+use std::ops::RangeInclusive;
+
+#[derive(Clone)]
+struct Editor {
+    original: DraftEntry,
+    position: [f32; 3],
+    angles: [f32; 3],
+    scale_percent: [f32; 3],
+    inspected: bool,
+}
+
+impl Editor {
+    fn new(entry: &DraftEntry) -> Self {
+        let (z, y, x) = Quat::from_array(entry.rotation).to_euler(EulerRot::ZYX);
+        Self {
+            original: entry.clone(),
+            position: entry.position,
+            angles: [x.to_degrees(), y.to_degrees(), z.to_degrees()],
+            scale_percent: entry.scale.map(|s| s * 100.),
+            inspected: false,
+        }
+    }
+
+    fn changed(&self) -> Option<DraftEntry> {
+        let mut out = self.original.clone();
+        let before = Self::new(&self.original);
+        if before.angles != self.angles {
+            let [x, y, z] = self.angles.map(f32::to_radians);
+            out.rotation = Quat::from_euler(EulerRot::ZYX, z, y, x).normalize().to_array();
+        }
+        out.position = self.position;
+        if before.scale_percent != self.scale_percent {
+            out.scale = self.scale_percent.map(|v| v * 0.01);
+            // A sample at the old dimensions says nothing certain about
+            // the land impact of the resized mesh.
+            out.estimated_li = None;
+        }
+        (out != self.original).then_some(out)
+    }
+}
+
+pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, scene: &crate::scene::Scene) {
+    if !tool.draft_context_matches(world) || world.rlva.has("showinv") || world.rlva_drops_picks() {
+        return;
+    }
+    let ids = tool.selected_draft_ids();
+    let Some(book) = tool.draft_book.as_ref() else { return };
+    if !tool.placement_group.roots().is_empty()
+        || ids
+            .iter()
+            .any(|id| book.line_for_member(*id).is_some() || tool.entry_queued_for_publish(*id))
+    {
+        return;
+    }
+    tool.draft_gizmo_controls(ui, p, world, scene);
+    let [id] = ids.as_slice() else { return };
+    let Some(entry) = tool
+        .draft_book
+        .as_ref()
+        .and_then(|b| b.entry(*id))
+        .cloned()
+        .filter(|e| e.status == DraftStatus::Local)
+    else {
+        return;
+    };
+    let key = egui::Id::unique(("arrange-draft-field-edit", world.agent_id, world.main_region, entry.id));
+    widgets::collapsing(ui, p, "arrange-local-precision", tr!("arrange-local-precision"), false, |ui| {
+        let mut editor = ui
+            .data(|d| d.get_temp::<Editor>(key))
+            .filter(|old| old.original == entry)
+            .unwrap_or_else(|| Editor::new(&entry));
+        let scalable = tool.object_placer.draft_scalable(world, entry.item);
+        if let Some(result) = edit_local(ui, p, world, tool.draft_book.as_mut().unwrap(), &mut editor, scalable) {
+            match result {
+                Ok(()) if tool.draft_book.as_ref().and_then(|b| b.entry(*id)).is_some() => tool.finalize_local_edit(world, &[*id]),
+                Err(error) => tool.status = tr!("arrange-draft-edit-error", error = error.to_string()),
+                _ => {}
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(key, editor));
+    });
+}
+
+pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+    let Some(book) = tool.draft_book.as_mut() else { return };
+    let count = book.summary().in_flight;
+    if count == 0 {
+        return;
+    }
+    ui.colored_label(p.amber, tr!("arrange-draft-review", count = count));
+    widgets::collapsing(ui, p, "arrange-unconfirmed", tr!("arrange-draft-find-uncertain"), false, |ui| {
+        let Some(entry) = book.entries().iter().find(|e| e.status == DraftStatus::InFlight).cloned() else {
+            return;
+        };
+        let key = egui::Id::unique(("arrange-uncertain", world.agent_id, world.main_region, entry.id));
+        let mut editor = ui.data(|d| d.get_temp::<Editor>(key)).unwrap_or_else(|| Editor::new(&entry));
+        ui.label(super::model::label(&world.inventory, entry.item));
+        if let Some(Err(error)) = review(ui, p, book, &mut editor) {
+            tool.status = tr!("arrange-draft-edit-error", error = error.to_string());
+        }
+        ui.data_mut(|d| d.insert_temp(key, editor));
+    });
+}
+
+fn coordinates(ui: &mut egui::Ui, pos: [f32; 3]) {
+    ui.label(format!(
+        "{}   {:.2}, {:.2}, {:.2}",
+        tr!("ik-inspector-position"),
+        pos[0],
+        pos[1],
+        pos[2]
+    ));
+}
+
+fn review(ui: &mut egui::Ui, p: &Palette, book: &mut DraftBook, editor: &mut Editor) -> Option<std::io::Result<()>> {
+    coordinates(ui, editor.original.position);
+    ui.weak(tr!("arrange-draft-review-help"));
+    widgets::checkbox(ui, p, &mut editor.inspected, tr!("arrange-draft-inspected"));
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(editor.inspected, egui::Button::new(tr!("arrange-draft-object-found")))
+            .clicked()
+        {
+            return Some(book.discard_uncertain(editor.original.id));
+        }
+        if ui
+            .add_enabled(editor.inspected, egui::Button::new(tr!("arrange-draft-object-missing")))
+            .clicked()
+        {
+            return Some(book.reset_unsubmitted(editor.original.id));
+        }
+        None
+    })
+    .inner
+}
+
+fn edit_local(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    world: &World,
+    book: &mut DraftBook,
+    editor: &mut Editor,
+    can_resize: bool,
+) -> Option<std::io::Result<()>> {
+    let region = world.main_region.and_then(|h| world.regions.get(&h))?;
+    let max_x = (region.heightmap.size_x as f64 - 0.01).max(0.);
+    let max_y = (region.heightmap.size_y as f64 - 0.01).max(0.);
+    vector(
+        ui,
+        tr!("ik-inspector-position"),
+        &mut editor.position,
+        Unit::Metres,
+        [0.0..=max_x, 0.0..=max_y, 0.0..=4096.],
+    );
+    vector(
+        ui,
+        tr!("ik-inspector-rotation"),
+        &mut editor.angles,
+        Unit::Degrees,
+        std::array::from_fn(|_| -360.0..=360.0),
+    );
+    ui.add_enabled_ui(can_resize, |ui| {
+        vector(
+            ui,
+            tr!("arrange-draft-scale-percent"),
+            &mut editor.scale_percent,
+            Unit::Percent,
+            std::array::from_fn(|_| 1.0..=1000.),
+        )
+    });
+    if editor.scale_percent != [100.; 3] && widgets::flat_button(ui, p, tr!("hud-local-scale-reset")).clicked() {
+        editor.scale_percent = [100.; 3];
+    }
+    ui.horizontal_wrapped(|ui| {
+        let changed = editor
+            .changed()
+            .filter(|e| can_resize || e.scale == editor.original.scale || e.scale == [1.; 3]);
+        if widgets::action_button_if(
+            ui,
+            p,
+            "check",
+            tr!("arrange-draft-save-edit"),
+            widgets::ActionKind::Flat,
+            egui::vec2(0., 24.),
+            changed.is_some(),
+        )
+        .clicked()
+            && let Some(edited) = changed
+        {
+            return Some(book.update(edited));
+        }
+        if widgets::action_button(ui, p, "trash", tr!("common-remove"), widgets::ActionKind::Flat, egui::vec2(0., 24.)).clicked() {
+            return Some(book.remove(editor.original.id));
+        }
+        None
+    })
+    .inner
+}
+
+fn vector(ui: &mut egui::Ui, label: &str, values: &mut [f32; 3], unit: Unit, ranges: [RangeInclusive<f64>; 3]) {
+    ui.label(label);
+    let width = ((ui.available_width() - 6. * ui.spacing().item_spacing.x - 38.) / 3.).clamp(32., 90.);
+    ui.horizontal_wrapped(|ui| {
+        for (axis, (name, bounds)) in ["X", "Y", "Z"].into_iter().zip(ranges).enumerate() {
+            ui.label(name);
+            if let Some(value) = precision::field_sized(
+                ui,
+                width,
+                values[axis].into(),
+                unit,
+                bounds,
+                precision::Caption::Name(&format!("{label} {name}")),
+            ) {
+                values[axis] = value as f32;
+            }
+        }
+    });
+}

@@ -1,11 +1,7 @@
 //! Relative pointer editing of the staged copy. The viewer keeps the actual
 //! camera cursor capture and the tool keeps the frozen world-space contact.
 
-mod alt_taps;
-
-use self::alt_taps::AltTaps;
 use super::{App, MouseMode};
-use crate::build::object_placer::LockedPosition;
 use crate::build::{Mods as BuildMods, Tool, object_placer::PlacementAdjustment};
 use crate::keybinds::{Action, Input};
 use winit::event::{ElementState, WindowEvent};
@@ -13,8 +9,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 
 #[derive(Default)]
 pub(super) struct PlacementInput {
-    alt_taps: AltTaps<LockedPosition>,
     mode: Option<PlacementAdjustment>,
+    offset_key: Option<KeyCode>,
+    brush_right_down: bool,
     group_edit: bool,
     /// The scale chord began in the world before the simulator supplied the copy.
     scale_pending: bool,
@@ -32,7 +29,7 @@ fn chord(ctrl: bool, shift: bool) -> Option<PlacementAdjustment> {
         (true, true) => Some(Scale),
         (true, false) => Some(Rotation),
         (false, true) => Some(Offset),
-        _ => None,
+        (false, false) => None,
     }
 }
 
@@ -50,7 +47,11 @@ enum ModifierChange {
 
 impl PlacementInput {
     fn modifier_change(&mut self, ctrl: bool, shift: bool, unavailable: bool) -> ModifierChange {
-        let desired = chord(ctrl, shift);
+        let desired = if self.offset_key.is_some() && !ctrl && !shift {
+            Some(PlacementAdjustment::Offset)
+        } else {
+            chord(ctrl, shift)
+        };
         if self.scale_pending && (unavailable || desired != Some(PlacementAdjustment::Scale)) {
             // An unavailable preview still owns its two-key chord. Releasing
             // just one key cannot begin an unintended offset or rotation.
@@ -115,7 +116,7 @@ impl App {
             && !self.exit_prompt.open
             && self.tp_overlay.is_none()
             && !self.mouselook_capture_enabled()
-            && !self.object_view
+            && !self.placement_object_view()
             && !self.web_has_focus()
             && self.media.focus.is_none()
             && self.options_ui.capture.is_none()
@@ -147,7 +148,10 @@ impl App {
     }
 
     fn start_placement_adjustment(&mut self, mode: PlacementAdjustment) -> bool {
-        if self.build.arrange_sample_busy() || (!self.build.placement_group.enabled && !self.build.arrange_placing()) {
+        if self.build.arrange_selecting()
+            || self.build.arrange_sample_busy()
+            || (!self.build.placement_group.enabled && !(self.build.arrange_placing() || self.build.has_direct_draft()))
+        {
             return false;
         }
         self.placement_input.group_edit = self.build.placement_group.enabled;
@@ -183,6 +187,7 @@ impl App {
         }
         self.finish_placement_adjustment(cancel);
         self.placement_input.group_edit = false;
+        self.placement_input.offset_key = None;
         self.placement_input.wait_for_neutral = self.ctrl || self.shift;
         self.placement_input.scale_pending = false;
         self.release_cursor(lost_focus);
@@ -200,13 +205,17 @@ impl App {
     /// Releasing either part of the scale chord ends the gesture. Never
     /// reinterpret the remaining Shift as height during key-up ordering.
     pub(super) fn placement_modifiers(&mut self, outside: bool) {
-        if self.build.placement_group.enabled && self.placement_input.mode.is_none() && !self.build.group_can_adjust() {
-            return;
-        }
         // The camera owns the complete button gesture, including a delayed
         // pick and the interval after Alt goes up but before the button does.
         let camera = self.placer_camera_owns_pointer();
         let unavailable = outside || camera || self.super_held || self.left_down || self.right_drag;
+        if camera && self.build.open && self.build.tool == Tool::ObjectPlacer {
+            self.build.placement_aim.camera_down(self.cursor_pos);
+            self.build.suspend_arrange_pointer();
+        }
+        if self.build.placement_group.enabled && self.placement_input.mode.is_none() && !self.build.group_can_adjust() {
+            return;
+        }
         let mode = match self.placement_input.modifier_change(self.ctrl, self.shift, unavailable) {
             ModifierChange::Finish { cancel } => {
                 self.end_placement_gesture(cancel && !camera, false);
@@ -226,19 +235,30 @@ impl App {
             ModifierChange::Start(mode) if self.placement_accepts_pointer() => mode,
             _ => return,
         };
+        // Keep the pointer free for Shift-clicking a saved line. A Shift
+        // gesture elsewhere still adjusts the active placement as before.
+        if self.build.arrange_selecting()
+            || (self.shift
+                && self
+                    .build
+                    .arrange_over_line_member(&self.world, &self.settings.build, &self.scene, self.cursor_pos))
+        {
+            return;
+        }
         // The last physical cursor move may be newer than the last rendered
         // frame. Freeze the surface under the cursor at the key-down.
-        let mods = BuildMods {
-            ctrl: self.ctrl,
-            shift: self.shift,
-            alt: false,
-        };
         if self.build.placement_group.enabled {
             self.build
                 .placement_group_hover(&self.world, &self.settings.build, Some(&self.scene), self.cursor_pos, false);
         } else {
-            self.build
-                .arrange_hover(&self.world, &self.settings.build, Some(&self.scene), self.cursor_pos, mods, false);
+            self.build.arrange_hover(
+                &self.world,
+                &self.settings.build,
+                Some(&self.scene),
+                self.cursor_pos,
+                BuildMods::default(),
+                false,
+            );
         }
         if self.start_placement_adjustment(mode) {
             self.build.placement_aim.camera_down(self.cursor_pos);
@@ -253,10 +273,19 @@ impl App {
         }
     }
 
+    /// A local line owns plain viewport clicks even when the camera floater's
+    /// Object View toggle is lit. Alt still owns a complete native camera drag.
+    pub(super) fn placement_object_view(&self) -> bool {
+        self.object_view
+            && !(self.build.open
+                && self.build.tool == Tool::ObjectPlacer
+                && (self.build.arrange_selecting() || self.build.local_mode && self.build.arrange_line.is_some()))
+    }
+
     pub(super) fn placer_camera_owns_pointer(&self) -> bool {
         self.alt
             || self.alt_graph
-            || self.object_view
+            || self.placement_object_view()
             || self.right_drag
             || self.mouse_mode != MouseMode::None
             || self.clicks.waiting_for_camera()
@@ -264,6 +293,10 @@ impl App {
 
     pub(super) fn placement_motion(&mut self, (dx, dy): (f64, f64)) -> bool {
         let Some(mode) = self.placement_input.mode else { return false };
+        if self.placer_camera_owns_pointer() {
+            self.end_placement_gesture(false, false);
+            return false;
+        }
         if dx != 0.0 || dy != 0.0 {
             let ppp = self.egui_ctx.pixels_per_point().max(0.1);
             let (dx, dy) = (dx as f32 / ppp, dy as f32 / ppp);
@@ -277,87 +310,57 @@ impl App {
         true
     }
 
-    fn observe_placement_alt(&mut self, event: &WindowEvent, outside: bool) {
-        use std::time::Instant;
-        use winit::keyboard::{Key, NamedKey};
-
-        if outside
-            || self.build.placement_group.enabled
-            || self.placement_pointer_blocked()
-            || self.context_menu.is_some()
-            || self.build.tool != Tool::ObjectPlacer
-            || !self.build.open
+    /// A brush toggle owns its release even if the pointer crosses the panel
+    /// or a modifier changes in the meantime.
+    pub(super) fn brush_right_button(&mut self, pressed: bool, over_ui: bool) -> bool {
+        if !pressed {
+            return std::mem::take(&mut self.placement_input.brush_right_down);
+        }
+        if self.placement_input.brush_right_down {
+            return true;
+        }
+        if self.build.brush_enabled()
+            && !over_ui
+            && self.hud_drag.is_none()
+            && !self.placement_pointer_blocked()
+            && self.placement_world_active()
+            && self.context_menu.is_none()
+            && !self.placer_camera_owns_pointer()
+            && !self.ctrl
+            && !self.shift
+            && !self.super_held
+            && !self.left_down
+            && !(self.huds_shown() && self.scene.hud_click_pick(&self.world, self.cursor_pos).is_some())
+            && self.build.toggle_brush_eraser()
         {
-            self.placement_input.alt_taps = AltTaps::Idle;
-            return;
+            self.placement_input.brush_right_down = true;
+            self.egui_ctx.request_repaint();
+            return true;
         }
-        match event {
-            WindowEvent::KeyboardInput {
-                event: key,
-                is_synthetic: false,
-                ..
-            } if matches!(key.physical_key, PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight))
-                && key.logical_key == Key::Named(NamedKey::Alt) =>
-            {
-                if key.repeat
-                    || self.ctrl
-                    || self.shift
-                    || self.super_held
-                    || self.alt_graph
-                    || self.placement_input.mode.is_some()
-                    || !self.placement_accepts_pointer()
-                    || !self
-                        .settings
-                        .keybinds
-                        .uses_input(Action::PlacementLockPosition, &Input::double_alt())
-                {
-                    self.placement_input.alt_taps = AltTaps::Idle;
-                    return;
-                }
-                let right = key.physical_key == PhysicalKey::Code(KeyCode::AltRight);
-                let now = Instant::now();
-                let pos = self.cursor_pos;
-                let taps = &mut self.placement_input.alt_taps;
-                taps.moved(pos, self.egui_ctx.pixels_per_point());
-                if key.state == ElementState::Pressed {
-                    taps.press(right, pos, now, || self.build.object_placer.position_lock_target(&self.world));
-                } else if let Some(anchor) = taps.release(right, now) {
-                    self.build.object_placer.toggle_captured_position(&self.world, anchor);
-                    self.egui_ctx.request_repaint();
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } if self.placement_input.alt_taps.active() => {
-                self.placement_input
-                    .alt_taps
-                    .moved((position.x as f32, position.y as f32), self.egui_ctx.pixels_per_point());
-            }
-            WindowEvent::ModifiersChanged(m) if m.state().control_key() || m.state().shift_key() || m.state().super_key() => {
-                self.placement_input.alt_taps = AltTaps::Idle;
-            }
-            WindowEvent::KeyboardInput { .. }
-            | WindowEvent::MouseInput { .. }
-            | WindowEvent::MouseWheel { .. }
-            | WindowEvent::Touch(_)
-            | WindowEvent::PinchGesture { .. }
-            | WindowEvent::PanGesture { .. }
-            | WindowEvent::CursorLeft { .. }
-            | WindowEvent::Focused(false)
-            | WindowEvent::Ime(_) => {
-                self.placement_input.alt_taps = AltTaps::Idle;
-            }
-            _ => {}
-        }
+        false
     }
 
     /// Runs before egui and the world shortcut table. Raw pointer motion
     /// belongs to the adjustment, and a click under the held chord never
     /// enters the delayed GPU world-pick queue.
     pub(super) fn placement_input_event(&mut self, event: &WindowEvent, outside: bool) -> bool {
-        // Never consume either Alt edge: the camera and winit must see a
-        // balanced modifier sequence even when the second release locks.
+        // Some platforms report the physical Alt key before ModifiersChanged.
+        // Give up a precision drag on either notification, before the native
+        // camera can receive its first button or motion event.
+        let alt_press = matches!(event, WindowEvent::KeyboardInput { event: key, .. }
+            if key.state == ElementState::Pressed && matches!(key.physical_key, PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight)));
+        if !outside && self.placement_input.mode.is_some() && (alt_press || self.placer_camera_owns_pointer()) {
+            self.end_placement_gesture(false, false);
+        }
+        // Freeze only the placement ray. Native camera input retains both
+        // button edges, its focus target and its own cursor restitution.
         if !outside && self.build.open && self.build.tool == Tool::ObjectPlacer {
             let camera = self.placer_camera_owns_pointer() || self.placement_input.mode.is_some();
-            if camera {
+            let wheel = matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } | WindowEvent::PanGesture { .. }
+            );
+            if camera || (wheel && !self.ui_takes_pointer()) {
                 self.build.placement_aim.camera_down(self.cursor_pos);
             }
             if let WindowEvent::CursorMoved { position, .. } = event {
@@ -379,7 +382,6 @@ impl App {
             // Deliver its press and release as one normal camera gesture.
             self.end_placement_gesture(false, false);
         }
-        self.observe_placement_alt(event, outside);
         if outside || self.exit_prompt.open {
             return false;
         }
@@ -390,6 +392,15 @@ impl App {
             if ke.state == ElementState::Released {
                 self.placement_input.ate_escape = false;
             }
+            return true;
+        }
+        if let WindowEvent::KeyboardInput { event: key, .. } = event
+            && key.state == ElementState::Released
+            && let PhysicalKey::Code(code) = key.physical_key
+            && self.placement_input.offset_key == Some(code)
+        {
+            self.placement_input.offset_key = None;
+            self.end_placement_gesture(false, false);
             return true;
         }
         match event {
@@ -404,6 +415,9 @@ impl App {
             WindowEvent::KeyboardInput { event: ke, .. } if ke.state == ElementState::Pressed => {
                 let PhysicalKey::Code(code) = ke.physical_key else { return false };
                 if self.placement_input.mode.is_some() {
+                    if self.placement_input.offset_key == Some(code) {
+                        return true;
+                    }
                     if code == KeyCode::Escape {
                         self.placement_input.ate_escape = true;
                         self.end_placement_gesture(true, false);
@@ -416,7 +430,8 @@ impl App {
                     return false;
                 }
                 let mods = self.key_mods(ke);
-                if mods.ctrl
+                if Input::is_modifier(code)
+                    || mods.ctrl
                     || mods.shift
                     || mods.alt
                     || self.super_held
@@ -426,15 +441,24 @@ impl App {
                 {
                     return false;
                 }
-                if self.build.placement_group.enabled {
-                    return false;
-                }
                 let input = Input::key(crate::keybinds::binding_code(code, &ke.logical_key));
                 let Some(action) = self.settings.keybinds.placement_action(&input, mods) else {
                     return false;
                 };
-                if !self.placement_accepts_pointer() {
+                if (self.build.placement_group.enabled && action != Action::PlacementOffset) || !self.placement_accepts_pointer() {
                     return false;
+                }
+                if action == Action::PlacementOffset {
+                    if ke.repeat || !(self.build.arrange_placing() || self.build.has_direct_draft()) && !self.build.group_can_adjust() {
+                        return false;
+                    }
+                    self.placement_input.offset_key = Some(code);
+                    self.placement_modifiers(false);
+                    let started = self.placement_input.mode == Some(PlacementAdjustment::Offset);
+                    if !started {
+                        self.placement_input.offset_key = None;
+                    }
+                    return started;
                 }
                 if !ke.repeat {
                     self.down.remove(&input);
@@ -465,41 +489,12 @@ impl App {
         self.build.placement_aim = Default::default();
     }
 
-    pub(super) fn camera_placement_contact(&self) -> Option<glam::Vec3> {
-        if !self.build.open || self.build.tool != Tool::ObjectPlacer {
-            return None;
-        }
-        if self.build.placement_group.enabled {
-            self.build.placement_group.contact()
-        } else {
-            self.build.staged_placer_root().and(self.build.placement_aim.contact)
-        }
-    }
-
-    pub(super) fn moving_placement_member(&self, index: usize) -> bool {
-        self.build.placement_group.active() && self.build.placement_group.contains(&self.world, index)
-    }
-
     pub(super) fn sync_placement_gesture(&mut self) {
         if !self.build.open || self.build.tool != Tool::ObjectPlacer || !self.in_world() || !self.focused || self.world.teleporting {
             self.build.placement_aim = Default::default();
         } else if self.placer_camera_owns_pointer() {
             self.build.placement_aim.camera_down(self.cursor_pos);
-            self.build.placement_group_blocked_release();
-        }
-        if let Some(id) = self.camera.focus_object_id()
-            && let Some(idx) = self.world.objects.index_of_uuid(&id)
-            && (self.moving_placement_member(idx)
-                || self.build.staged_placer_root().is_some_and(|root| {
-                    self.world
-                        .objects
-                        .get(self.world.objects.linkset_root(idx))
-                        .is_some_and(|obj| obj.full_id == root)
-                }))
-        {
-            // The pick can precede the simulator's identification of a new
-            // root. Keep the current pivot fixed before the next camera tick.
-            self.camera.detach_focus_object();
+            self.build.suspend_arrange_pointer();
         }
         if self.placement_input.scale_pending {
             if self.build.placement_group.enabled || !self.placement_accepts_pointer() || self.placer_camera_owns_pointer() {
@@ -507,7 +502,8 @@ impl App {
             } else if self
                 .build
                 .object_placer
-                .staged_item()
+                .sources
+                .current_item(&self.world)
                 .is_some_and(|item| self.build.object_placer.scale_available(&self.world, item))
             {
                 self.placement_modifiers(false);
@@ -540,7 +536,19 @@ impl App {
                     .join(" / ")
             };
             self.build.ui.placement_cycle_keys = [Action::PlacementPreviousAsset, Action::PlacementNextAsset].map(label);
-            self.build.ui.placement_lock_key = label(Action::PlacementLockPosition);
+            let lock = label(Action::PlacementLockPosition);
+            self.build.ui.placement_lock_key = if lock.is_empty() {
+                aurora_i18n::tr!("placer-lock-position").into()
+            } else {
+                lock
+            };
+            let alternate = label(Action::PlacementOffset);
+            let shift = Input::key(KeyCode::ShiftLeft).label();
+            self.build.ui.placement_offset_key = if alternate.is_empty() {
+                shift
+            } else {
+                format!("{shift} / {alternate}")
+            };
         }
     }
 }
@@ -564,7 +572,10 @@ mod tests {
         assert_eq!(state.modifier_change(false, true, false), Idle);
         assert_eq!(state.modifier_change(false, false, false), Idle);
         assert_eq!(state.modifier_change(false, true, false), Start(Offset));
+        state.offset_key = Some(KeyCode::KeyV);
+        assert_eq!(state.modifier_change(false, false, false), Start(Offset));
         state.mode = Some(Offset);
+        state.offset_key = None;
         // Adding Ctrl after moving with Shift also enters Scale.
         assert_eq!(state.modifier_change(true, true, false), UpgradeToScale);
         state.mode = None;

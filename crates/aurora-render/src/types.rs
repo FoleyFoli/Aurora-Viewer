@@ -1910,6 +1910,8 @@ pub struct FrameParams {
     pub rez_gradient: [[f32; 4]; 3],
     /// Brief coverage highlight, zero once the material can be read unaltered.
     pub selection_pulse: f32,
+    /// Cut blended materials to visible texels for Arrange object contours.
+    pub arrange_contours: bool,
     /// Logical halo width scaled to display pixels.
     pub selection_scale: f32,
     /// Texture slot of the face-select pattern (the grid asset

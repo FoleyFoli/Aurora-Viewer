@@ -437,6 +437,7 @@ pub(super) fn phase2() -> Vec<Case> {
         Step::Refused(
             "duplicating the seat is refused",
             build(false, |w, _, handle, local_ids| BuildCmd::Duplicate {
+                placement_source: None,
                 handle,
                 local_ids,
                 offset: Vec3::X * 0.5,

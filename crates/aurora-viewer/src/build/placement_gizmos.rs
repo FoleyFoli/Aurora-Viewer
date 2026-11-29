@@ -135,7 +135,12 @@ impl TransformGuide {
 /// Draw on the existing background overlay. An egui Area here would take
 /// pointer input from the placer and competing windows.
 fn readout(p: &Painter3d, point: Vec3, caption: &str) {
-    let Some(at) = p.cam.project(point) else { return };
+    if let Some(at) = p.cam.project(point) {
+        screen_readout(p, at, caption);
+    }
+}
+
+pub(super) fn screen_readout(p: &Painter3d, at: egui::Pos2, caption: &str) {
     let clip = p.painter.clip_rect();
     if !clip.contains(at) {
         return;

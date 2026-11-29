@@ -2548,6 +2548,13 @@ impl TextureStreamer {
         self.entries.get(id).map(|e| e.slot).or_else(|| self.local_slots.get(id).copied())
     }
 
+    /// Resolve a resident visual sample by id even if a local media surface
+    /// was unregistered since capture. Never reuse an old numeric slot.
+    pub(super) fn arrange_map_slot(&self, id: &Uuid, channel: usize) -> u32 {
+        reserved_slot(id).or_else(|| self.local_slots.get(id).copied()).or_else(|| self.slot_of(id))
+            .unwrap_or(if channel == 1 { aurora_render::textures::FLAT_NORMAL } else { aurora_render::textures::WHITE })
+    }
+
     pub fn is_loaded(&self, id: &Uuid) -> bool {
         self.entries.get(id).is_some_and(|e| e.decoded.is_some())
     }

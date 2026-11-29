@@ -2671,6 +2671,10 @@ impl App {
         let outcome = self.world.rlva_send_boundary(&mut cmd, actor);
         // (the self-test reads the answer to the command it just sent)
         self.rlva_selftest.runner.boundary(outcome, &cmd);
+        if !matches!(outcome, crate::world::rlva::Boundary::Send)
+            && let NetCommand::Build(duplicate @ aurora_net::build::BuildCmd::Duplicate { placement_source: Some(_), .. }) = &cmd {
+            self.build.dispatch_draft_copy(&self.world, &self.settings.build, duplicate, false);
+        }
         match outcome {
             crate::world::rlva::Boundary::Send => {}
             crate::world::rlva::Boundary::Dropped => return,
@@ -4821,6 +4825,12 @@ impl App {
                 } else {
                     ui::emoji::recent::Recent::load(crate::settings::account_dir(&l.agent_id))
                 };
+                let draft_grid = if self.demo {
+                    "aurora-offline-workshop".to_owned()
+                } else {
+                    self.settings.login_uri()
+                };
+                self.build.bind_draft_account(l.agent_id, draft_grid);
                 self.world.favorites = if self.demo {
                     Default::default()
                 } else {
@@ -5264,10 +5274,11 @@ impl App {
 
     /// Mouse motion: mouselook, camera drags (steering, Alt), right drag orbit.
     fn camera_mouse_delta(&mut self, dx: f32, dy: f32) {
-        self.camera_mouse_delta_with_chord(dx, dy, [self.mouse_alt_ctrl().1, self.shift]);
+        let (alt, ctrl) = self.mouse_alt_ctrl();
+        self.camera_mouse_delta_with_chord(dx, dy, [alt, ctrl, self.shift]);
     }
 
-    fn camera_mouse_delta_with_chord(&mut self, dx: f32, dy: f32, [ctrl, shift]: [bool; 2]) {
+    fn camera_mouse_delta_with_chord(&mut self, dx: f32, dy: f32, [alt, ctrl, shift]: [bool; 3]) {
         if self.studio_transition.busy() {
             return;
         }
@@ -5306,7 +5317,7 @@ impl App {
         }
         if self.clicks.waiting() {
             // behind the click that will say what this motion drags
-            self.clicks.hold(click_pick::Held::Motion(dx, dy, [ctrl, shift]));
+            self.clicks.hold(click_pick::Held::Motion(dx, dy, [alt, ctrl, shift]));
             return;
         }
         if self.hud_drag.is_some() {
@@ -6366,25 +6377,12 @@ impl App {
                     None if on_avatar => own_idx,
                     None => self.scene.interaction_at(&self.world, point, now, self.build.open),
                 };
-                let preview = self.build.staged_placer_root().and_then(|id| self.world.objects.index_of_uuid(&id));
-                let focus = match preview {
-                    Some(root) if picked.depth_only() || idx.is_some_and(|i| self.world.objects.linkset_root(i) == root) => {
-                        let opaque = picked.drawn.opaque.map(|d| (d.point, record(d)));
-                        self.scene
-                            .camera_behind_placement(&self.world, ray, self.settings.draw_distance, root, opaque)
-                    }
-                    // Existing pieces can be inspected while carried. Focus
-                    // on the clicked world point as their placement continues.
-                    _ => Some((point, idx.filter(|i| !self.moving_placement_member(*i)))),
-                };
-                if let Some((point, idx)) = focus {
-                    let object = idx.and_then(|i| crate::camera::pick_focus_object(&self.world, i, now));
-                    self.camera
-                        .alt_focus(point, object, ray, &mut self.world.agent, &self.settings.camera);
-                    self.camera.begin_drag(false);
-                    self.mouse_mode = MouseMode::FocusOrbit;
-                    self.hold_focus_cursor();
-                }
+                let object = idx.and_then(|i| crate::camera::pick_focus_object(&self.world, i, now));
+                self.camera
+                    .alt_focus(point, object, ray, &mut self.world.agent, &self.settings.camera);
+                self.camera.begin_drag(false);
+                self.mouse_mode = MouseMode::FocusOrbit;
+                self.hold_focus_cursor();
             }
         } else if let (Some(p), Some(ray)) = (avatar_hit, ray) {
             // a press on our own plate: its click action waits for a
@@ -9013,7 +9011,7 @@ impl App {
         // LLToolCamera priority (llfloatercamera.cpp / lltoolmgr.cpp, LGPL 2.1).
         if !self.build.open
             || self.alt
-            || self.object_view
+            || self.placement_object_view()
             || (self.hud_drag_requested() && self.huds_shown() && self.scene.hud_move_pick(&self.world, self.cursor_pos).is_some())
         {
             return false;
@@ -9025,8 +9023,7 @@ impl App {
             return false;
         }
         if self.build.tool == crate::build::Tool::ObjectPlacer && self.placer_camera_owns_pointer() {
-            self.build.object_placer.release_capture();
-            self.build.placement_group_blocked_release();
+            self.build.suspend_arrange_pointer();
             return true;
         }
         if self.build.tool == crate::build::Tool::ObjectPlacer {
@@ -9212,7 +9209,7 @@ impl App {
     /// Right button: orbit drag, context menu on a click, and walking forward
     /// while steering with the left button (a double click runs).
     fn on_right_button(&mut self, pressed: bool, over_ui: bool) {
-        if self.hud_drag.is_some() {
+        if self.brush_right_button(pressed, over_ui) || self.hud_drag.is_some() {
             return;
         }
         if self.mouselook_right_button(pressed, over_ui) {
@@ -9227,8 +9224,7 @@ impl App {
         self.right_drag = pressed && (!over_ui || self.mouse_mode == MouseMode::Steer) && self.in_world();
         if self.right_drag && self.build.open && self.build.tool == crate::build::Tool::ObjectPlacer {
             self.build.placement_aim.camera_down(self.cursor_pos);
-            self.build.object_placer.release_capture();
-            self.build.placement_group_blocked_release();
+            self.build.suspend_arrange_pointer();
         }
         if pressed {
             // a walk, not a click on our own plate
@@ -9266,15 +9262,6 @@ impl App {
         // the end of an orbit gives the cursor back, unless the left button
         // still steers our avatar or mouselook has it
         if !pressed && self.right_gesture.orbit && self.mouse_mode == MouseMode::None && !self.camera.mouselook() {
-            if let Some(point) = self.camera_placement_contact()
-                && let Some(pixel) = self.build.cam.project_px(point)
-                && pixel.0 >= 0.0
-                && pixel.0 < self.build.cam.width
-                && pixel.1 >= 0.0
-                && pixel.1 < self.build.cam.height
-            {
-                self.cursor_hold.return_drag_to(pixel);
-            }
             self.set_mouselook_grab(false);
         }
     }
@@ -9375,8 +9362,7 @@ impl App {
         if self.build.tool == crate::build::Tool::ObjectPlacer
             && (release.mods.alt || self.placer_camera_owns_pointer() || self.placement_pointer_blocked() || self.ui_takes_pointer())
         {
-            self.build.object_placer.release_capture();
-            self.build.placement_group_blocked_release();
+            self.build.suspend_arrange_pointer();
             self.flush_build();
             return;
         }
@@ -11528,6 +11514,7 @@ impl App {
         self.poll_outfit_hd();
         // a click whose depth is back already (the render thread finished
         // the last frame while this thread waited for its next one)
+        self.build.select_draft_region(&self.world, self.in_world());
         self.resolve_clicks();
         self.frame_profile.lap(Lap::Between);
         let now = Instant::now();
@@ -12798,6 +12785,10 @@ impl App {
             for &(idx, mask) in &self.library_drag.highlighted {
                 *selected_faces.entry(idx).or_default() |= mask;
             }
+            self.scene.arrange_marks.clear();
+            if !bare && self.build.open && self.build.tool == crate::build::Tool::ObjectPlacer && self.settings.build.placement_highlights {
+                self.build.arrange_world_contours(&self.world, &mut self.scene.arrange_marks);
+            }
             self.scene.set_face_selection(&mut self.world, selected_faces);
             self.scene.set_face_pattern(&mut self.world, &pattern);
             if std::mem::take(&mut self.build.ui.reveal_faces) {
@@ -13073,6 +13064,14 @@ impl App {
             };
             self.scene.creation_preview.update(&mut gfx.renderer, preview);
             self.scene.creation_preview.append(&mut self.scene.lists);
+            self.scene.draw_arrange_preview(
+                &mut gfx.renderer,
+                &self.world,
+                &self.build,
+                &cull,
+                !covered && studio_view.is_none(),
+                !bare && self.settings.build.placement_highlights,
+            );
             self.scene.spinning_cat.append(&mut self.scene.lists);
             // the build tools' holograms: where Place on surface would put
             // the selection, or a move's (scene/build_hologram.rs)
@@ -13678,7 +13677,13 @@ impl App {
                 g[1][3] = if self.scene.rez.enabled { 1.0 } else { 0.0 };
                 g
             },
-            selection_pulse: if !self.library_drag.highlighted.is_empty() {
+            arrange_contours: self.build.open && self.build.tool == crate::build::Tool::ObjectPlacer,
+            selection_pulse: if self.build.open
+                && self.build.tool == crate::build::Tool::ObjectPlacer
+                && self.library_drag.highlighted.is_empty()
+            {
+                0.0
+            } else if !self.library_drag.highlighted.is_empty() {
                 self.scene.selection_pulse(Instant::now(), true)
             } else {
                 self.imports

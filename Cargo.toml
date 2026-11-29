@@ -30,6 +30,11 @@ opt-level = 3
 [profile.dev.package.aurora-j2k]
 opt-level = 3
 
+# The recovery window and splash paint every pixel on the CPU. Keep their
+# rasterizer optimized even when the large viewer crate is built at opt-level 0.
+[profile.dev.package.aurora-software-painter]
+opt-level = 3
+
 # The one exception to the single profile: the viewer crate's own test
 # executable, the heaviest compile of the workspace, is built without
 # optimisation. It only runs the tests, and the CI builds them unoptimised

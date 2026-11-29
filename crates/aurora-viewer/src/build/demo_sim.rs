@@ -701,6 +701,53 @@ impl DemoSim {
                 }
                 events
             }
+            BuildCmd::Duplicate {
+                placement_source: Some(source),
+                handle,
+                local_ids,
+                offset,
+                flags,
+                group_id,
+            } => {
+                let Some(index) = world.objects.index_of_uuid(source) else {
+                    return vec![];
+                };
+                let Some(root) = world.objects.get(index) else { return vec![] };
+                if root.key.region != *handle || local_ids.as_slice() != [root.key.local_id] || !super::copyable_object(world, index) {
+                    return vec![];
+                }
+                let mut copies = Vec::new();
+                let mut ids = HashMap::new();
+                for member in super::linking::members(world, index) {
+                    let original = world.objects.get(member).unwrap();
+                    let mut copy = super::replace::demo_update(original);
+                    copy.full_id = Uuid::new_v4();
+                    copy.local_id = crate::demo::next_rez_local_id();
+                    ids.insert(original.key.local_id, copy.local_id);
+                    copy.update_flags &= !super::FLAGS_CREATE_SELECTED;
+                    if member == index {
+                        copy.position += *offset;
+                        copy.update_flags |= *flags;
+                    } else {
+                        copy.parent_id = ids[&original.parent_id];
+                    }
+                    let mut props = self.props_of(world, original.full_id).clone();
+                    props.object_id = copy.full_id;
+                    props.group_id = *group_id;
+                    self.rezzed_item.insert(copy.full_id, props.item_id);
+                    self.rezzed_from.insert(copy.full_id, props.folder_id);
+                    self.rezzed_groups.insert(copy.full_id, *group_id);
+                    self.props.insert(copy.full_id, props);
+                    if let Some(contents) = self.contents.get(&original.full_id).cloned() {
+                        self.contents.insert(copy.full_id, contents);
+                    }
+                    copies.push(copy);
+                }
+                vec![NetEvent::ObjectUpdates {
+                    handle: *handle,
+                    objects: copies,
+                }]
+            }
             BuildCmd::RezInventory(rez)
                 if !rez.from_task.is_nil() && (self.stored.contains_key(&rez.item.id) || self.stored_group.contains_key(&rez.item.id)) =>
             {

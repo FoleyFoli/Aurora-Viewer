@@ -211,6 +211,7 @@ impl BuildTool {
     }
 
     pub(super) fn reset_placement_group(&mut self) {
+        self.leave_arrange_select();
         self.cancel_arrange_brush();
         self.arrange_line = None;
         self.placement_group_input.reset_gesture();
@@ -240,6 +241,9 @@ impl BuildTool {
     }
 
     pub(super) fn commit_placement_group_at(&mut self, world: &World, now: Instant) -> bool {
+        if self.local_mode || self.missing_draft_scope(world) {
+            return false;
+        }
         if self.object_placer.history.busy() {
             self.status = aurora_i18n::tr!("placer-history-wait").into();
             return false;

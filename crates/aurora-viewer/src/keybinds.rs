@@ -33,6 +33,7 @@ enum SavedInput {
 impl From<SavedInput> for Input {
     fn from(saved: SavedInput) -> Input {
         match saved {
+            SavedInput::Key(key) if key == "DoubleTapAlt" => Input::tap_alt(),
             SavedInput::Key(key) => Input::Key(key),
             SavedInput::Mouse(button) => Input::Mouse(
                 match button.as_str() {
@@ -48,10 +49,9 @@ impl From<SavedInput> for Input {
 }
 
 impl Input {
-    /// Completed by the placement gesture recognizer. A bare Alt key always
-    /// remains available for ordinary camera movement.
-    pub fn double_alt() -> Self {
-        Self::Key("DoubleTapAlt".into())
+    /// Legacy placement binding, retained to migrate saved preferences.
+    pub fn tap_alt() -> Self {
+        Self::Key("TapAlt".into())
     }
 
     pub fn key(code: KeyCode) -> Input {
@@ -144,7 +144,7 @@ fn key_label_on(k: &str, mac: bool) -> String {
         return l;
     }
     let fixed = match k {
-        "DoubleTapAlt" => aurora_i18n::tr!("placer-double-alt"),
+        "TapAlt" => aurora_i18n::tr!("arrange-tap-alt"),
         "ArrowUp" => aurora_i18n::tr!("keybinds-up-arrow"),
         "ArrowDown" => aurora_i18n::tr!("keybinds-down-arrow"),
         "ArrowLeft" => aurora_i18n::tr!("keybinds-left-arrow"),
@@ -499,6 +499,7 @@ pub enum Action {
     PlacementPreviousAsset,
     PlacementNextAsset,
     PlacementLockPosition,
+    PlacementOffset,
     /// Open Aurora's batch importer and its native file picker.
     Import,
     /// Aurora's held shortcut for dragging a visible HUD with the left button.
@@ -633,7 +634,7 @@ pub enum Action {
 pub fn is_placement(action: Action) -> bool {
     matches!(
         action,
-        Action::PlacementPreviousAsset | Action::PlacementNextAsset | Action::PlacementLockPosition
+        Action::PlacementPreviousAsset | Action::PlacementNextAsset | Action::PlacementLockPosition | Action::PlacementOffset
     )
 }
 
@@ -1003,6 +1004,7 @@ pub fn sections() -> &'static Vec<(&'static str, Vec<(Action, &'static str)>)> {
                     (Action::PlacementPreviousAsset, aurora_i18n::tr!("placer-prev-asset")),
                     (Action::PlacementNextAsset, aurora_i18n::tr!("placer-next-asset")),
                     (Action::PlacementLockPosition, aurora_i18n::tr!("placer-lock-position")),
+                    (Action::PlacementOffset, aurora_i18n::tr!("placer-offset-amount")),
                 ],
             ),
             (
@@ -1068,9 +1070,6 @@ pub(crate) fn letter(us_key: KeyCode) -> KeyCode {
 #[serde(default)]
 pub struct KeyBindings {
     pub map: Vec<(Action, [Option<Binding>; 2])>,
-    /// A resident who explicitly reassigns L after upgrading keeps it.
-    #[serde(default)]
-    placement_lock_migrated: bool,
 }
 
 fn k(code: KeyCode) -> Option<Binding> {
@@ -1554,7 +1553,8 @@ impl KeyBindings {
             (Action::HudDrag, [k(K::ControlLeft), None]),
             (Action::PlacementPreviousAsset, [k(K::BracketLeft), None]),
             (Action::PlacementNextAsset, [k(K::BracketRight), None]),
-            (Action::PlacementLockPosition, [Some(Binding::plain(Input::double_alt())), None]),
+            (Action::PlacementLockPosition, [k(K::KeyL), None]),
+            (Action::PlacementOffset, [k(K::KeyV), None]),
             (
                 Action::ShowTransparency,
                 [
@@ -1617,10 +1617,7 @@ impl KeyBindings {
         ];
         let mut map = defaults;
         map.extend(inventory_defaults(cfg!(target_os = "macos")));
-        KeyBindings {
-            map,
-            placement_lock_migrated: true,
-        }
+        KeyBindings { map }
     }
 }
 
@@ -2014,11 +2011,18 @@ impl HoldKey {
 impl KeyBindings {
     /// Fill actions missing from an older settings file with their defaults.
     pub fn sanitized(mut self) -> KeyBindings {
-        if !self.placement_lock_migrated {
-            if self.get(Action::PlacementLockPosition) == [k(layout::current().named_key(KeyCode::KeyL)), None] {
-                self.set(Action::PlacementLockPosition, 0, Some(Binding::plain(Input::double_alt())));
+        // Earlier Arrange builds consumed a tap of Alt. Retire that reserved
+        // pseudo-input and keep all ordinary shortcuts assigned by the user.
+        let lock = Action::PlacementLockPosition;
+        if self.get(lock).iter().flatten().any(|b| b.input == Input::tap_alt()) {
+            let fallback = k(layout::current().named_key(KeyCode::KeyL)).filter(|b| self.rivals(lock, b).is_empty());
+            let bindings = self.get(lock);
+            let mut fallback = fallback.filter(|_| !bindings.iter().flatten().any(|b| b.input != Input::tap_alt()));
+            for (index, binding) in bindings.iter().enumerate() {
+                if binding.as_ref().is_some_and(|b| b.input == Input::tap_alt()) {
+                    self.set(lock, index, fallback.take());
+                }
             }
-            self.placement_lock_migrated = true;
         }
         if self.get(Action::PassWall) == [kalt(KeyCode::KeyG, true, false), None] {
             self.set(Action::PassWall, 0, None);
@@ -3290,11 +3294,8 @@ mod tests {
         );
         kb.set(Action::PlacementPreviousAsset, 0, None);
         assert_eq!(kb.placement_action(&Input::key(KeyCode::F10), Mods::default()), None);
-        let lock = Input::double_alt();
-        assert_eq!(
-            kb.placement_action(&Input::key(layout::current().named_key(KeyCode::KeyL)), Mods::default()),
-            None
-        );
+        let lock = Input::key(layout::current().named_key(KeyCode::KeyL));
+        assert_eq!(kb.placement_action(&Input::tap_alt(), Mods::default()), None);
         assert_eq!(kb.placement_action(&lock, Mods::default()), Some(Action::PlacementLockPosition));
         assert_eq!(kb.triggered(&lock, Mods::default()), None);
         kb.set(Action::PlacementLockPosition, 0, None);
@@ -3302,18 +3303,28 @@ mod tests {
     }
 
     #[test]
-    fn placer_old_lock_default_migrates_once_and_preserves_custom_and_cleared_bindings() {
+    fn placer_saved_double_tap_loads_as_a_single_tap_and_offset_is_scoped() {
+        let legacy = serde_json::json!({"Key":"DoubleTapAlt"});
+        assert_eq!(serde_json::from_value::<Input>(legacy).unwrap(), Input::tap_alt());
+        let keys = KeyBindings::default();
+        let v = Input::key(KeyCode::KeyV);
+        assert_eq!(keys.placement_action(&v, Mods::default()), Some(Action::PlacementOffset));
+        assert_ne!(keys.triggered(&v, Mods::default()), Some(Action::PlacementOffset));
+    }
+
+    #[test]
+    fn placer_old_alt_lock_migrates_to_l_and_preserves_custom_and_cleared_bindings() {
         let lock = Action::PlacementLockPosition;
         let old = k(layout::current().named_key(KeyCode::KeyL));
         for (saved, expected) in [
-            (old.clone(), Some(Binding::plain(Input::double_alt()))),
+            (Some(Binding::plain(Input::tap_alt())), old.clone()),
+            (old.clone(), old.clone()),
             (k(KeyCode::F6), k(KeyCode::F6)),
             (None, None),
         ] {
             let mut kb = KeyBindings::default();
             kb.set(lock, 0, saved);
-            let mut json = serde_json::to_value(kb).unwrap();
-            json.as_object_mut().unwrap().remove("placement_lock_migrated");
+            let json = serde_json::to_value(kb).unwrap();
             let mut loaded = serde_json::from_value::<KeyBindings>(json).unwrap().sanitized();
             assert_eq!(loaded.get(lock), [expected, None]);
             loaded.set(lock, 0, old.clone());
@@ -3323,6 +3334,23 @@ mod tests {
                 [old.clone(), None]
             );
         }
+    }
+
+    #[test]
+    fn placer_alt_lock_migration_keeps_secondary_bindings_and_existing_l_assignments() {
+        let lock = Action::PlacementLockPosition;
+        let mut keys = KeyBindings::default();
+        keys.set(lock, 0, Some(Binding::plain(Input::tap_alt())));
+        keys.set(lock, 1, k(KeyCode::F6));
+        let keys = keys.sanitized();
+        assert_eq!(keys.get(lock), [None, k(KeyCode::F6)]);
+        let mut keys = KeyBindings::default();
+        keys.set(lock, 0, Some(Binding::plain(Input::tap_alt())));
+        let l = k(layout::current().named_key(KeyCode::KeyL));
+        keys.set(Action::PlacementNextAsset, 0, l.clone());
+        let keys = keys.sanitized();
+        assert_eq!(keys.get(lock), [None, None]);
+        assert_eq!(keys.get(Action::PlacementNextAsset)[0], l);
     }
 
     #[test]

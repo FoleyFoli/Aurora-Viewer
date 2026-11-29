@@ -126,6 +126,7 @@ impl Session<'_> {
                 offset,
                 flags,
                 group_id,
+                ..
             } => {
                 let Some(addr) = self.sim_for_handle(handle) else { return };
                 for chunk in local_ids.chunks(MAX_PER_PACKET) {

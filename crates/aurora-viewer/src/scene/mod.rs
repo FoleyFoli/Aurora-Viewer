@@ -6,6 +6,7 @@ pub mod anim;
 mod anim_box;
 pub mod animesh;
 pub mod animesh_report;
+pub mod arrange_preview;
 mod auto_hover;
 pub mod avatar;
 pub mod avatar_snow;
@@ -1036,6 +1037,7 @@ pub struct Scene {
     pub held_at: Option<Instant>,
     /// The avatars and linksets chosen for the photo, every prim and
     /// attachment, outlined while choosing (`snapshot::isolate`).
+    pub(crate) arrange_marks: std::collections::HashSet<usize>,
     pub photo_marks: std::collections::HashSet<usize>,
     /// The avatar whose part the poser shows (its object index): its body
     /// and what it wears go to `part_faces`, the part kept on its skinned
@@ -1253,6 +1255,7 @@ pub struct Scene {
     pub lists: DrawLists,
     pub creation_preview: creation_preview::CreationPreview,
     pub build_hologram: build_hologram::BuildHologram,
+    arrange_preview: arrange_preview::Preview,
     pub physics_shapes: physics_shapes::PhysicsShapes,
     pub stats: SceneStats,
     /// AURORA_STILL_CHECK: what changes while the picture should stand still.
@@ -1936,6 +1939,7 @@ impl Scene {
             planet_radius: None,
             hidden_types_applied: Default::default(),
             held_at: None,
+            arrange_marks: Default::default(),
             photo_marks: Default::default(),
             poser_part: None,
             fit_clip: None,
@@ -2037,6 +2041,7 @@ impl Scene {
             lists: DrawLists::default(),
             creation_preview: creation_preview::CreationPreview::default(),
             build_hologram: build_hologram::BuildHologram::default(),
+            arrange_preview: arrange_preview::Preview::default(),
             physics_shapes: physics_shapes::PhysicsShapes::default(),
             stats: SceneStats::default(),
             still: still_check::StillCheck::from_env(),
@@ -2696,6 +2701,7 @@ impl Scene {
         self.portals.clear(renderer);
         self.creation_preview.clear(renderer);
         self.build_hologram.clear(renderer);
+        self.clear_arrange_preview(renderer);
         self.physics_shapes.clear(renderer);
         self.land_overlays.clear(renderer);
         self.particles.clear(&mut self.textures);
@@ -5714,6 +5720,7 @@ impl Scene {
                         || debug
                         || selection.contains_key(&i)
                         || self.has_picks(i)
+                        || self.arrange_marks.contains(&i)
                         || self.photo_marks.contains(&i)
                         || self.give_marks.1.contains(&i)
                         || self.beacon_highlights.contains(&i)
@@ -5734,6 +5741,7 @@ impl Scene {
                         || debug
                         || selection.contains_key(&i)
                         || self.has_picks(i)
+                        || self.arrange_marks.contains(&i)
                         || self.photo_marks.contains(&i)
                         || self.give_marks.1.contains(&i)
                         || self.beacon_highlights.contains(&i)
@@ -5768,6 +5776,7 @@ impl Scene {
         let selection_wire = &self.selection_wire;
         let selection_faces = &self.selection_faces;
         let pattern_faces = &self.pattern_faces;
+        let arrange_marks = &self.arrange_marks;
         let photo_marks = &self.photo_marks;
         let poser_part = self.poser_part;
         let fit_clip = self.fit_clip.as_ref();
@@ -6004,7 +6013,8 @@ impl Scene {
                         Some(false) => l.select_child.push(cmd),
                         None => {}
                     }
-                    if face_pattern::has_face(selection_faces, idx, f.te_index)
+                    if (arrange_marks.contains(&idx) && pass != Pass::Hidden && !f.fully_transparent() && !f.water_exclusion())
+                        || face_pattern::has_face(selection_faces, idx, f.te_index)
                         || ((photo_marks.contains(&idx) || give_marks.contains(&idx)) && pass != Pass::Hidden)
                     {
                         l.select_faces.push(cmd);

@@ -22,6 +22,7 @@ mod cycle;
 pub mod deep_perms;
 pub mod demo;
 pub mod demo_sim;
+mod draft_gizmo;
 pub mod draw;
 mod edge_pan;
 pub mod edits;
@@ -40,7 +41,9 @@ pub(crate) mod placement_example;
 use material_preview::MaterialTabKey;
 mod arrange_brush;
 pub(crate) mod arrange_line;
+pub(crate) mod arrange_line_geometry;
 mod arrange_sampler;
+pub(crate) mod local_draft;
 pub mod materials;
 mod new_defaults;
 pub(crate) mod object_placer;
@@ -1183,8 +1186,15 @@ pub struct BuildTool {
     pub place: place::Place,
     pub(crate) object_placer: object_placer::ObjectPlacer,
     pub(crate) placement_aim: placement_aim::PlacementAim,
+    arrange_select: object_placer::selection::Selection,
     pub(crate) arrange_line: Option<arrange_line::Draft>,
     arrange_brush: arrange_brush::Brush,
+    pub(crate) local_mode: bool,
+    pub(crate) show_local_markers: bool,
+    pub(crate) draft_book: Option<local_draft::DraftBook>,
+    draft_gizmo: draft_gizmo::DraftGizmo,
+    draft_session: object_placer::publish::DraftSession,
+    preparation: object_placer::prepare::Preparation,
     arrange_batch: Option<object_placer::batch::Batch>,
     pub(crate) placement_group: placement_group::PlacementGroup,
     placement_group_input: placement_group_input::GroupInput,
@@ -1301,8 +1311,15 @@ impl Default for BuildTool {
             place: place::Place::default(),
             object_placer: Default::default(),
             placement_aim: Default::default(),
+            arrange_select: Default::default(),
             arrange_line: None,
             arrange_brush: Default::default(),
+            local_mode: false,
+            show_local_markers: false,
+            draft_book: None,
+            draft_gizmo: Default::default(),
+            draft_session: Default::default(),
+            preparation: Default::default(),
             arrange_batch: None,
             placement_group: Default::default(),
             placement_group_input: Default::default(),
@@ -2430,6 +2447,7 @@ impl BuildTool {
         for (handle, ids) in self.group_by_region(world, &roots) {
             world.objects.expect_local_duplicates(handle, &ids, offset, select_copy, None);
             self.send(BuildCmd::Duplicate {
+                placement_source: None,
                 handle,
                 local_ids: ids,
                 offset,
@@ -2734,6 +2752,7 @@ impl BuildTool {
                 .filter_map(|i| world.objects.get(i).map(|o| o.full_id))
                 .chain(props.iter().map(|p| p.object_id))
                 .chain(self.staged_placer_root())
+                .chain(self.draft_sample_root().map(|(_, root)| root))
                 .collect()
         } else {
             HashSet::new()
@@ -2765,6 +2784,8 @@ impl BuildTool {
         {
             self.object_placer.sources.refresh(&mut world.inventory);
         }
+        self.advance_preparation(world, s, scene, now);
+        self.advance_draft_publish(world, s, now);
         self.tick_arrange_batch(world, s, scene, now);
         self.update_replacement(world, now);
         self.advance_bulk_permissions(world, now);
@@ -2828,7 +2849,11 @@ impl BuildTool {
                 }
                 self.drag_rect(world, cursor, mods);
             }
-            Tool::ObjectPlacer => self.arrange_hover(world, s, scene, cursor, mods, over_ui),
+            Tool::ObjectPlacer => {
+                if !self.update_arrange_world_gizmo(world, s, scene, cursor, mods, over_ui || mods.alt) {
+                    self.arrange_hover(world, s, scene, cursor, mods, over_ui);
+                }
+            }
             Tool::Grab => self.grab_hover(world, cursor, mods),
             Tool::Land => {
                 let mut cmds = Vec::new();
@@ -2902,6 +2927,10 @@ impl BuildTool {
         // what a click may select; Create still places on any surface
         let pick = target.filter(|&idx| passes_select_filters(world, s, idx));
         match self.tool {
+            // The app routes real pointer coordinates through arrange_down.
+            // The generic pick callback does not carry a Scene and must not
+            // use the legacy rez path when a local document owns the gesture.
+            Tool::ObjectPlacer if self.draft_inventory_input() => true,
             Tool::ObjectPlacer if self.placement_group.enabled => {
                 self.placement_group_press(world, s, target, hit, cursor, mods);
                 true
@@ -3114,7 +3143,12 @@ impl BuildTool {
     /// `mods` is the mask of the mouse-up event.
     pub fn mouse_up(&mut self, world: &mut World, s: &BuildSettings, scene: Option<&Scene>, cursor: (f32, f32), mods: Mods) {
         if self.tool == Tool::ObjectPlacer {
-            self.arrange_up(world, s, scene, cursor, mods);
+            if self.arrange_world_dragging() {
+                self.update_arrange_world_gizmo(world, s, scene, cursor, mods, mods.alt);
+                self.release_arrange_world_gizmo(world, s, scene);
+            } else {
+                self.arrange_up(world, s, scene, cursor, mods);
+            }
             return;
         }
         // A fast drag can finish before a frame updates the rectangle or
@@ -3385,14 +3419,7 @@ impl BuildTool {
     /// objects About Land's "Show" highlights (LLSelectMgr's highlighted
     /// objects, drawn whether the tools are open or not).
     fn outlined(&self, world: &World, s: &BuildSettings) -> Vec<(usize, bool)> {
-        let mut prims = if self.open && self.tool == Tool::ObjectPlacer && self.placement_group.enabled && s.placement_highlights {
-            self.placement_group
-                .roots()
-                .iter()
-                .filter_map(|id| world.objects.index_of_uuid(id))
-                .flat_map(|root| family(world, root).into_iter().map(move |idx| (idx, idx == root)))
-                .collect()
-        } else if self.face_mode()
+        let mut prims = if self.face_mode()
             || (self.open && self.tool == Tool::ObjectPlacer)
             || !(self.open || self.menu_selection)
             || !s.show_highlight
@@ -3605,7 +3632,17 @@ impl BuildTool {
             Tool::Land => {
                 self.land.draw(&mut p, world, s);
             }
-            Tool::ObjectPlacer => self.placer_draw(&mut p, world, s, mods),
+            Tool::ObjectPlacer => {
+                self.draw_arrange_world_gizmo(&mut p, world, s);
+                self.draw_draft_gizmo(&mut p, world, scene, s);
+                if self.show_local_markers && self.draft_context_matches(world) && cam.hud.is_none() {
+                    for pos in scene.arrange_local_positions(world).filter_map(|root| cam.project(root)) {
+                        p.painter.circle_filled(pos, 3.5, egui::Color32::from_black_alpha(195));
+                        p.painter.circle_stroke(pos, 2.5, egui::Stroke::new(1.5, egui::Color32::WHITE));
+                    }
+                }
+                self.placer_draw(&mut p, world, scene, s, mods);
+            }
             Tool::Create | Tool::Grab | Tool::Focus => {}
         }
         if let Some((a, b, _)) = self.rect
@@ -3623,6 +3660,9 @@ impl BuildTool {
             p.painter.rect_filled(r, 0.0, fill);
             p.painter
                 .rect_stroke(r, 0.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            if self.tool == Tool::ObjectPlacer {
+                self.draw_arrange_box_count(&p, egui::pos2(b.0 * k, b.1 * k));
+            }
         }
     }
 

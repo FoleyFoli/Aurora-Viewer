@@ -25,6 +25,19 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows_resources();
+        // The unoptimized Windows viewer can nest more than 1 MiB of frames
+        // while constructing App and deserializing an existing settings file.
+        // Reserve address space for the GUI thread; keep OS demand commitment.
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            let flag = match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+                Ok("msvc") => Some("/STACK:16777216"),
+                Ok("gnu") => Some("-Wl,--stack,16777216"),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                println!("cargo:rustc-link-arg-bin=aurora-viewer={flag}");
+            }
+        }
         // The hybrid-GPU hints of main.rs (gpu_hints) in the exe's export
         // table, where the NVIDIA and AMD drivers look for them: a Rust
         // executable exports nothing on its own

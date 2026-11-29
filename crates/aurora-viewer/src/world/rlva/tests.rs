@@ -3335,6 +3335,7 @@ fn rlva_delete_take_return_and_duplicate_follow_the_delete_or_return_rule() {
         let key = world.objects.get(i).unwrap().key;
         world.rlva_allows_command(
             &NetCommand::Build(BuildCmd::Duplicate {
+                placement_source: None,
                 handle: key.region,
                 local_ids: vec![key.local_id],
                 offset: glam::Vec3::ZERO,

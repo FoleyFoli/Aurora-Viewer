@@ -11,8 +11,14 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
     let sampling = tool.arrange_sample_busy();
     let state = if sampling {
         tr!("arrange-sampling")
+    } else if tool.arrange_selecting() {
+        tr!("arrange-selecting")
     } else if placing {
-        tr!("arrange-placing")
+        if tool.object_placer.position_locked() {
+            tr!("arrange-position-held")
+        } else {
+            tr!("arrange-following-cursor")
+        }
     } else if editing {
         tr!("arrange-editing")
     } else {
@@ -20,41 +26,18 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
     };
     let permitted = !world.rlva.has("showinv");
     let roots = tool.placement_group.roots();
-    let count = roots.len();
-    let single = (roots.len() == 1).then(|| roots[0]);
+    let count = roots.len() + tool.selected_draft_ids().len();
+    let single = (count == 1 && roots.len() == 1).then(|| roots[0]);
     ui.horizontal(|ui| {
         ui.strong(state);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let size = egui::vec2(25., 23.);
-            if widgets::action_icon(
-                ui,
-                p,
-                "arrow-back-up",
-                tr!("arrange-return-ready"),
-                sampling || editing || placing,
-                size,
-            )
-            .clicked()
-            {
-                if !tool.arrange_sample_cancel() {
-                    tool.arrange_ready(world);
-                }
+            if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
+                tool.arrange_sample_cancel();
+                tool.enter_arrange_select(world);
             }
             if widgets::action_icon(ui, p, "color-picker", tr!("arrange-pick"), permitted && !sampling, size).clicked() {
                 tool.arrange_sample_begin(world);
-            }
-            if widgets::action_icon(
-                ui,
-                p,
-                "x",
-                tr!("arrange-clear-source"),
-                permitted && !sampling && tool.object_placer.sources.selected.is_some(),
-                size,
-            )
-            .clicked()
-            {
-                tool.arrange_ready(world);
-                tool.object_placer.sources.clear_source();
             }
             if widgets::action_icon(ui, p, "search", tr!("arrange-search"), permitted && !sampling, size).clicked() {
                 tool.arrange_inventory_search(world);
@@ -70,6 +53,9 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
         None
     };
     single_line(ui, &tr!("arrange-source-line", name = source_name.unwrap_or("—")), false, 20.);
+    if !tool.arrange_selecting() && !editing && count == 0 {
+        return;
+    }
     ui.horizontal(|ui| {
         let caption = single
             .and_then(|id| tool.props.get(&id))

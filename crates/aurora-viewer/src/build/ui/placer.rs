@@ -21,6 +21,12 @@ use precision::Unit;
 #[path = "arrange_layout.rs"]
 mod arrange_layout;
 
+#[path = "draft_entries.rs"]
+mod draft_entries;
+
+#[path = "make_live.rs"]
+mod make_live;
+
 #[path = "arrange_source.rs"]
 mod arrange_source;
 
@@ -332,21 +338,30 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
 pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, env: &mut Env) {
     tool.poll_arrange_sample(world);
     if tool.object_placer.sources.picker.is_none() {
+        make_live::controls(ui, p, tool, world);
         arrange_layout::layout(ui, p, tool, world);
-        if tool.arrange_line.is_some() {
-            arrange_layout::line_panel(ui, p, tool, world, env.scene);
-            return;
-        }
-        if tool.brush_enabled() || tool.arrange_batch_active() {
-            super::arrange_brush::panel(ui, p, tool, world);
-            return;
-        }
         arrange_source::toolbar(ui, p, tool, world);
         if arrange_source::chooser(ui, p, tool, world) {
             return;
         }
     }
-    if tool.placement_group.enabled {
+    if tool.arrange_selecting() && tool.object_placer.sources.picker.is_none() {
+        ui.weak(tr!("arrange-select-help"));
+        if !tool.status.is_empty() {
+            ui.weak(&tool.status);
+        }
+        if !tool.selected_draft_ids().is_empty() {
+            draft_entries::selection(ui, p, tool, world, env.scene);
+        }
+        if tool.placement_group.enabled && !tool.placement_group.roots().is_empty() {
+            if tool.selected_draft_ids().is_empty() {
+                tool.draft_gizmo_controls(ui, p, world, env.scene);
+            }
+            group::panel(ui, p, tool, world, env.scene);
+        }
+        return;
+    }
+    if !tool.local_mode && !tool.missing_draft_scope(world) && tool.placement_group.enabled && tool.arrange_line.is_none() {
         group::panel(ui, p, tool, world, env.scene);
         return;
     }
@@ -390,7 +405,13 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
     let engine = &tool.object_placer;
     let reading = engine.parcel.display_reading();
     let estimate = engine.sources.current_item(world).and_then(|id| engine.estimate(id));
-    let lines = if tool.arrange_placing() {
+    let lines = if let Some(book) = &tool.draft_book {
+        let total = book.summary();
+        (
+            tr!("arrange-draft-li", known = total.estimated_li, unknown = total.unknown_li),
+            reading.map_or_else(|| "— / —".into(), |(used, cap)| format!("{used} / {cap}")),
+        )
+    } else if tool.arrange_placing() {
         budget_lines(reading, estimate, tool.placer_receipt_budget())
     } else {
         (
@@ -407,10 +428,14 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     let engine = &mut tool.object_placer;
     let inv = &world.inventory;
     let now = Instant::now();
-    let room = engine
-        .parcel
-        .admission(now)
-        .map(|(used, cap)| cap.saturating_sub(used).max(0) as u32);
+    let room = (!tool.local_mode)
+        .then(|| {
+            engine
+                .parcel
+                .admission(now)
+                .map(|(used, cap)| cap.saturating_sub(used).max(0) as u32)
+        })
+        .flatten();
     let gate = (engine.max_li, room, engine.allow_unmeasured);
     if engine.sources.needs_filter(gate, now) {
         let allowed = engine
@@ -433,6 +458,27 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
         engine.sources.apply_filter(allowed);
     }
     let item = engine.sources.current_item(world);
+    if tool.draft_book.is_some()
+        && let Some(id) = item
+        && (tool.local_mode || env.scene.has_arrange_template(id))
+    {
+        if env.scene.has_arrange_template(id) {
+            ui.weak(tr!("arrange-appearance-ready"));
+        } else if tool.passive_preview_item(id) {
+            ui.weak(tr!("arrange-appearance-streaming"));
+        } else if let Some(message) = tool.auto_preview_problem(id) {
+            ui.colored_label(p.amber, message);
+        } else if tool.auto_preparing_item(id) {
+            if tool.prepare_sample().is_some() {
+                ui.weak(tr!("arrange-appearance-geometry"));
+            } else {
+                ui.weak(tr!("arrange-appearance-identity"));
+            }
+        } else {
+            ui.weak(tr!("arrange-auto-hint"));
+        }
+    }
+    let engine = &mut tool.object_placer;
     let s = &mut engine.sources;
     let selected = s.selected;
     let folder = selected.is_some_and(|id| inv.folders.contains_key(&id));
@@ -528,6 +574,15 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     .inner
     .on_hover_text(tr!("placer-allow-tip"));
     widgets::divider(ui, p);
+    if tool.arrange_line.is_some() {
+        arrange_layout::line_panel(ui, p, tool, world, env.scene);
+        return;
+    }
+    if tool.brush_enabled() || tool.arrange_batch_active() {
+        super::arrange_brush::panel(ui, p, tool, world);
+        return;
+    }
+    let engine = &mut tool.object_placer;
     ui.horizontal(|ui| {
         ui.label(tr!("placer-place-on"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -655,15 +710,20 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     // preserve the full message without moving the capacity footer.
     let nav_status = (engine.mode == SurfaceMode::Navmesh).then(|| engine.parcel.nav_status()).flatten();
     let scaling = engine.adjustment_mode() == Some(PlacementAdjustment::Scale);
+    let placement_hint = tr!(
+        "arrange-gesture-hint",
+        offset = tool.ui.placement_offset_key.as_str(),
+        lock = tool.ui.placement_lock_key.as_str()
+    );
     let status = if scaling {
         tr!("placer-scale-active")
     } else if tool.ui.placement_scale_requested && scale != PlacementScale::Ready {
         scale_help
     } else if tool.status.is_empty() {
         if placing {
-            nav_status.unwrap_or(tr!("placer-adjust-hint"))
+            nav_status.unwrap_or(&placement_hint)
         } else {
-            ready_hint
+            nav_status.unwrap_or(ready_hint)
         }
     } else {
         &tool.status

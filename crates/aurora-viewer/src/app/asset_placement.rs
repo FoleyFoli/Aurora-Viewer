@@ -65,7 +65,11 @@ fn other_selected_creation(cmd: &NetCommand) -> bool {
     match cmd {
         NetCommand::Build(BuildCmd::RezInventory(rez)) => rez.selected && !rez.placement_preview,
         NetCommand::Build(BuildCmd::Add(prim)) => prim.add_flags & crate::build::FLAGS_CREATE_SELECTED != 0,
-        NetCommand::Build(BuildCmd::Duplicate { flags, .. }) => flags & crate::build::FLAGS_CREATE_SELECTED != 0,
+        NetCommand::Build(BuildCmd::Duplicate {
+            flags,
+            placement_source: None,
+            ..
+        }) => flags & crate::build::FLAGS_CREATE_SELECTED != 0,
         NetCommand::RestoreInventoryObject(_) => true,
         _ => false,
     }
@@ -101,6 +105,15 @@ impl App {
                 self.placement_io.waiting.extend(Held::new(&self.world, cmd, actor));
                 return None;
             }
+        }
+        if let NetCommand::Build(
+            duplicate @ BuildCmd::Duplicate {
+                placement_source: Some(_), ..
+            },
+        ) = &cmd
+            && !self.build.dispatch_draft_copy(&self.world, &self.settings.build, duplicate, true)
+        {
+            return None;
         }
         if other_selected_creation(&cmd) {
             if !released && self.build.placer_waiting_for_identity() {
@@ -193,6 +206,7 @@ mod tests {
             .map(|(i, o)| (i, o.key))
             .expect("a root object in the plaza");
         let cmd = NetCommand::Build(BuildCmd::Duplicate {
+            placement_source: None,
             handle: key.region,
             local_ids: vec![key.local_id],
             offset: glam::Vec3::ZERO,

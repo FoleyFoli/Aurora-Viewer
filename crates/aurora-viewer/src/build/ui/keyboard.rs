@@ -151,7 +151,19 @@ impl Shortcut {
                         }
                     }
                 } else if tool.tool == Tool::ObjectPlacer {
-                    tool.placement_history_shortcut(world, history, std::time::Instant::now());
+                    if tool.local_mode {
+                        if !tool.draft_publishing()
+                            && tool.draft_context_matches(world)
+                            && let Some(book) = &mut tool.draft_book
+                        {
+                            let result = if history == EditHistory::Redo { book.redo() } else { book.undo() };
+                            if let Err(error) = result {
+                                tool.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string());
+                            }
+                        }
+                    } else if !tool.draft_publishing() {
+                        tool.placement_history_shortcut(world, history, std::time::Instant::now());
+                    }
                 } else {
                     tool.undo(world, history == EditHistory::Redo);
                 }
@@ -168,24 +180,13 @@ impl Shortcut {
             }
             Self::GridOptions => tool.ui.grid_options_open = !tool.ui.grid_options_open,
             // Esc first turns "Place on surface" off
-            Self::Close if tool.tool == Tool::ObjectPlacer && tool.cancel_arrange_line() => {}
-            Self::Close if tool.tool == Tool::ObjectPlacer && tool.arrange_sample_cancel() => {}
-            Self::Close if tool.tool == Tool::ObjectPlacer && (tool.arrange_batch_active() || tool.brush_enabled()) => {
-                tool.stop_arrange_batch(world);
-                tool.arrange_ready(world);
-            }
-
-            Self::Close
-                if tool.tool == Tool::ObjectPlacer
-                    && (tool.arrange_placing() || tool.placement_group.enabled || tool.arrange_has_press()) =>
-            {
-                tool.arrange_ready(world)
-            }
+            Self::Close if tool.tool == Tool::ObjectPlacer => tool.enter_arrange_select(world),
             Self::Close if tool.place.active => tool.toggle_place(world),
             Self::Close => tool.close(world, settings),
             Self::Delete if tool.tool == Tool::ObjectPlacer && tool.arrange_line.is_some() => tool.delete_line_point(),
             Self::Delete if tool.tool == Tool::ObjectPlacer => {
-                if tool.placement_group.enabled
+                if !tool.local_mode
+                    && tool.placement_group.enabled
                     && !tool.placement_group.active()
                     && !tool.arrange_sample_busy()
                     && !tool.brush_enabled()

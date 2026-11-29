@@ -1,0 +1,250 @@
+// Exercise the confirmation and cleanup using native inventory and simulator
+// commands, without a graphics device or any connection to a grid.
+#[test]
+fn arrange_prepare_requires_confirmation_and_releases_only_its_one_sample() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    h.tool.offer_draft_previews(&h.world, &scene);
+    assert_eq!(h.tool.prepare_offer_count(), Some(2));
+    h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+    h.pump(None);
+    assert_eq!(h.sends, 0);
+    h.tool.confirm_draft_previews(&h.world, &scene);
+    assert_eq!(h.tool.prepare_progress(), Some((0, 2)));
+    for _ in 0..25 {
+        h.now += Duration::from_millis(300);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        h.pump(None);
+        if h.tool.prepare_sample().is_some() {
+            break;
+        }
+    }
+    let (_, root, _, _) = h.tool.prepare_sample().expect("verified UUID of first sample");
+    let local = h
+        .world
+        .objects
+        .get(h.world.objects.index_of_uuid(&root).unwrap())
+        .unwrap()
+        .key
+        .local_id;
+    assert_eq!(h.sends, 1);
+    assert_eq!(h.tool.object_placer.sources.selected, Some(h.source));
+    h.tool.cancel_draft_preparation(&h.world);
+    h.pump(None);
+    for _ in 0..10 {
+        h.tick(None);
+    }
+    assert_eq!(h.deletes, [local]);
+    assert_eq!(h.sends, 1);
+    assert!(!h.tool.preparing_previews());
+}
+
+#[test]
+fn arrange_prepare_drops_confirmed_offer_during_travel_without_a_rez() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    h.tool.offer_draft_previews(&h.world, &scene);
+    assert_eq!(h.tool.prepare_offer_count(), Some(2));
+    h.world.teleporting = true;
+    h.tool.confirm_draft_previews(&h.world, &scene);
+    assert!(!h.tool.preparing_previews());
+    h.pump(None);
+    assert_eq!(h.sends, 0);
+}
+
+// Drive automatic preparation in the same order as a viewer tick, including the
+// ordinary receipt that waits for the simulator to acknowledge sample cleanup.
+fn auto_preparation_frame(h: &mut Harness, scene: &Scene) {
+    h.now += Duration::from_millis(250);
+    h.tool.update_placer_receipt(&h.world, h.now);
+    h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(scene), h.now);
+    h.pump(None);
+}
+
+fn wait_for_auto_sample(h: &mut Harness, scene: &Scene, item: Uuid) -> (Uuid, u32) {
+    for _ in 0..48 {
+        auto_preparation_frame(h, scene);
+        if let Some((received, root, ..)) = h.tool.prepare_sample() {
+            assert_eq!(received, item);
+            let obj = h.world.objects.get(h.world.objects.index_of_uuid(&root).unwrap()).unwrap();
+            return (root, obj.key.local_id);
+        }
+    }
+    panic!("No verified automatic sample: {}", h.tool.draft_session.notice);
+}
+
+#[test]
+fn arrange_prepare_auto_warms_only_the_active_member_and_retires_its_verified_sample() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let (root, local) = wait_for_auto_sample(&mut h, &scene, item);
+
+    // Repeated frames while geometry is streaming must leave this one sample
+    // intact, even though it already has an inventory identity.
+    for _ in 0..8 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 1);
+    assert!(h.deletes.is_empty());
+    assert!(h.world.objects.index_of_uuid(&root).is_some());
+
+    // GPU completion is injected at this boundary; all rez, ownership, cost
+    // and cleanup messages go through the simulator fixture.
+    scene.install_test_arrange_template(item);
+    for _ in 0..48 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert!(h.world.objects.index_of_uuid(&root).is_none());
+    assert_eq!(h.deletes, [local]);
+    assert_eq!(h.sends, 1, "a ready member or unused pack sibling was sampled again");
+    assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+
+    let next = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+    assert_ne!(next, item);
+    h.tool.object_placer.sources.choose_member(&h.world.inventory, next);
+    let (_, second_local) = wait_for_auto_sample(&mut h, &scene, next);
+    assert_eq!(h.sends, 2);
+    assert_ne!(second_local, local);
+}
+
+#[test]
+fn arrange_prepare_auto_times_out_and_does_not_loop_on_an_unsupported_appearance() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let (_, local) = wait_for_auto_sample(&mut h, &scene, item);
+    // Never produce a GPU template, as can happen with unsupported content.
+    for _ in 0..480 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert!(!h.tool.preparing_previews());
+    assert_eq!(
+        h.tool.auto_preview_problem(item),
+        Some(aurora_i18n::tr!("arrange-auto-capture-timeout"))
+    );
+    assert_eq!(h.sends, 1, "retrying on every timeout can rez copies indefinitely");
+    assert_eq!(h.deletes, [local]);
+}
+
+#[test]
+fn arrange_prepare_auto_requires_a_local_open_tool_and_parcel_capacity() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    h.tool.open = false;
+    for _ in 0..24 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    h.tool.open = true;
+    h.tool.local_mode = false;
+    for _ in 0..24 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    h.tool.local_mode = true;
+    h.world.teleporting = true;
+    for _ in 0..24 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    h.world.teleporting = false;
+    let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+    parcel.sim_total_prims = parcel.sim_max_prims;
+    for _ in 0..96 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 0);
+    assert!(h.deletes.is_empty());
+}
+
+#[test]
+fn arrange_prepare_auto_warms_a_visible_saved_asset_without_active_selection_in_its_region_only() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    saved_entries(&mut h, 2);
+    h.tool.object_placer.sources = Default::default();
+    assert!(h.tool.object_placer.sources.current_item(&h.world).is_none());
+
+    // The book has two local instances; neither has reached the current render
+    // view, so merely restoring the book must not create world objects.
+    for _ in 0..24 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 0);
+    let region = h.world.main_region.unwrap();
+    h.world.main_region = Some(region.wrapping_add(256));
+    scene.mark_test_arrange_missing(&h.world, h.first);
+    h.world.main_region = Some(region);
+    for _ in 0..24 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 0, "a render from a previous region triggered a sample");
+
+    scene.mark_test_arrange_missing(&h.world, h.first);
+    let item = h.first;
+    let (_, local) = wait_for_auto_sample(&mut h, &scene, item);
+    scene.install_test_arrange_template(item);
+    for _ in 0..48 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 1, "the second saved asset had no visible demand");
+    assert_eq!(h.deletes, [local]);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().local, 2);
+}
+
+#[test]
+fn arrange_prepare_reuses_a_published_root_without_land_or_another_rez() {
+    let (mut h, mut scene, _) = batch_fixture();
+    saved_entries(&mut h, 1);
+    h.tool.publish_region_draft(&h.world);
+    for _ in 0..150 {
+        draft_frame(&mut h);
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    let item = h.first;
+    let root = h.tool.draft_known_root(item).expect("confirmed publication");
+    h.tool.object_placer.sources.select(&h.world.inventory, item);
+    let births = h.sends;
+    h.world.agent.position += Vec3::Z * 1500.;
+    for _ in 0..8 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.tool.arrange_visual_source(&h.world, item).map(|s| s.0), Some(root));
+    assert!(h.tool.passive_preview_item(item));
+    assert!(h.tool.auto_preview_problem(item).is_none());
+    assert!(!h.tool.preparing_previews());
+    scene.install_test_arrange_template(item);
+    for _ in 0..60 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, births);
+    assert!(h.world.objects.index_of_uuid(&root).is_some());
+    assert!(h.deletes.is_empty());
+}
+
+#[test]
+fn arrange_world_markers_identify_only_saved_local_entries() {
+    let (mut h, _, _) = batch_fixture();
+    let ids = saved_entries(&mut h, 3);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    book.begin_publish(ids[1]).unwrap();
+    book.begin_publish(ids[2]).unwrap();
+    book.confirm_publish(ids[2], Uuid::new_v4()).unwrap();
+    let ghost = book.entry(ids[0]).unwrap().clone();
+    let local = ghost.position;
+    h.tool.set_draft_aims(&h.world, vec![ghost]);
+    let mut instances = Vec::new();
+    h.tool.arrange_preview_instances(&h.world, &mut instances);
+    // An uncertain publication can still have a visual fallback. The white
+    // marker is reserved for a committed local-only placement.
+    assert_eq!(instances.len(), 3);
+    let marked: Vec<_> = instances.iter().filter(|p| p.saved_local).collect();
+    let off = h.world.region_offset(h.world.main_region.unwrap()).unwrap();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].position, Vec3::from_array(local) + off);
+}

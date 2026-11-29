@@ -1,0 +1,550 @@
+//! Selection is a pointer mode independent of Direct, Line and Brush. Local IDs
+//! refer to durable journal entries. World IDs refer to permission-checked roots.
+use super::{BuildSettings, BuildTool, Scene, Tool, World};
+use crate::build::{Mods, family, local_draft::DraftStatus, passes_select_filters, placement_group, rect_dragged};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+type Pixel = (f32, f32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Draft(Uuid),
+    World(Uuid),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    start: Pixel,
+    hit: Option<Target>,
+    mods: Mods,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::build) struct Selection {
+    enabled: bool,
+    live_members: Vec<(usize, Uuid)>,
+    finish_world_drag: bool,
+    local: HashSet<Uuid>,
+    // First selected stays the native primary for the grid, pivot and rotation.
+    order: Vec<Uuid>,
+    hover: Option<Target>,
+    sampled: Option<(Pixel, glam::Mat4, Instant)>,
+    press: Option<Press>,
+    group_press: bool,
+}
+
+impl BuildTool {
+    pub(crate) fn arrange_selecting(&self) -> bool {
+        self.arrange_select.enabled
+    }
+
+    pub(crate) fn selected_draft_ids(&self) -> Vec<Uuid> {
+        let Some(book) = &self.draft_book else { return Vec::new() };
+        self.arrange_select
+            .order
+            .iter()
+            .filter_map(|id| book.entry(*id).filter(|e| e.status == DraftStatus::Local).map(|e| e.id))
+            .collect()
+    }
+
+    pub(crate) fn enter_arrange_select(&mut self, world: &World) {
+        self.cancel_world_gizmo();
+        self.cancel_draft_gizmo();
+        self.stop_arrange_batch(world);
+        self.arrange_sample_cancel();
+        self.arrange_ready(world);
+        self.clear_draft_aims();
+        self.arrange_select = Selection {
+            enabled: true,
+            ..Default::default()
+        };
+        self.placement_aim.contact = None;
+    }
+
+    pub(crate) fn leave_arrange_select(&mut self) {
+        self.cancel_world_gizmo();
+        self.cancel_draft_gizmo();
+        self.drop_selection_press();
+        self.arrange_select = Default::default();
+    }
+
+    pub(super) fn has_selection_press(&self) -> bool {
+        self.arrange_select.press.is_some() || self.arrange_select.group_press
+    }
+
+    pub(super) fn drop_selection_press(&mut self) {
+        if self.arrange_select.press.take().is_some() {
+            self.rect = None;
+            self.rect_walked = false;
+        }
+        self.arrange_select.group_press = false;
+        self.arrange_select.hover = None;
+        self.arrange_select.sampled = None;
+    }
+
+    pub(crate) fn arrange_local_highlighted(&self, id: Uuid) -> bool {
+        self.open
+            && self.tool == Tool::ObjectPlacer
+            && (self.arrange_select.local.contains(&id) || self.arrange_select.hover == Some(Target::Draft(id)))
+    }
+
+    pub(crate) fn arrange_world_contours(&self, world: &World, prims: &mut HashSet<usize>) {
+        let hover = match self.arrange_select.hover {
+            Some(Target::World(id)) => Some(id),
+            _ => None,
+        };
+        for id in self.arrange_outline_roots().iter().copied().chain(hover) {
+            if let Some(root) = world.objects.index_of_uuid(&id) {
+                prims.extend(family(world, root));
+            }
+        }
+    }
+
+    /// Returns the nearest drawn draft or eligible live root. Any nearer world
+    /// surface (including terrain or an ineligible root) occludes a draft.
+    fn selection_hit(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) -> Option<(Target, glam::Vec3)> {
+        if world.rlva_drops_picks() {
+            return None;
+        }
+        let ray = self.cam.ray(cursor.0, cursor.1);
+        let hit = self.arrange_scene_contact(world, s, scene, ray);
+        let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
+        let far = hit.map_or(512.0 + ray.0.distance(world.agent.position), |h| {
+            (h.point - ray.0).dot(ray.1) + 0.001
+        });
+        if let Some((id, t)) = scene.pick_arrange_local(world, ray, far) {
+            let point = ray.0 + t * ray.1;
+            if reach.is_none_or(|max| point.distance(world.agent.position) <= max)
+                && self
+                    .draft_book
+                    .as_ref()
+                    .and_then(|b| b.entry(id))
+                    .is_some_and(|e| e.status == DraftStatus::Local)
+            {
+                return Some((Target::Draft(id), point));
+            }
+        }
+        let hit = hit?;
+        if reach.is_some_and(|max| hit.point.distance(world.agent.position) > max) {
+            return None;
+        }
+        let idx = hit.target?;
+        let root = world.objects.linkset_root(idx);
+        if !passes_select_filters(world, s, idx) || !placement_group::editable(world, root, self.placement_group.shared, false) {
+            return None;
+        }
+        Some((Target::World(world.objects.get(root)?.full_id), hit.point))
+    }
+
+    fn is_line_member(&self, id: Uuid) -> bool {
+        self.draft_book
+            .as_ref()
+            .is_some_and(|b| b.line_for_member(id).is_some_and(|line| b.line_editable(line)))
+    }
+
+    pub(crate) fn arrange_over_line_member(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) -> bool {
+        self.draft_book.as_ref().is_some_and(|b| b.lines().next().is_some())
+            && self
+                .selection_hit(world, s, scene, cursor)
+                .is_some_and(|(hit, _)| matches!(hit, Target::Draft(id) if self.is_line_member(id)))
+    }
+
+    fn arrange_world_keys(&self, world: &World, s: &BuildSettings) -> Option<Vec<crate::world::objects::ObjKey>> {
+        if !self.arrange_selecting()
+            || self.placement_group.count() == 0
+            || self.placement_group.active()
+            || self.placement_group_input.carrying()
+            || !self.selected_draft_ids().is_empty()
+            || world.rlva_drops_picks()
+        {
+            return None;
+        }
+        let mode = self.draft_gizmo_mode();
+        let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
+        self.placement_group
+            .roots()
+            .iter()
+            .map(|id| {
+                let idx = world.objects.index_of_uuid(id)?;
+                let o = world.objects.get(idx)?;
+                let position = Scene::object_transform(world, idx, Instant::now(), 0)?.0;
+                (placement_group::editable(world, idx, self.placement_group.shared, mode == crate::build::EditMode::Stretch)
+                    && reach.is_none_or(|max| position.distance(world.agent.position) <= max))
+                .then_some(o.key)
+            })
+            .collect()
+    }
+
+    fn world_gizmo_down(&mut self, world: &World, s: &BuildSettings, cursor: Pixel) -> bool {
+        let Some(keys) = self.arrange_world_keys(world, s) else {
+            return false;
+        };
+        if !self
+            .manip
+            .try_grab(world, s, &self.cam, &keys, false, self.draft_gizmo_mode(), cursor, Instant::now())
+        {
+            return false;
+        }
+        // The manipulator holds slab indices, including children of a scaled
+        // linkset. Do not send a transform if a delayed update reused a slot.
+        self.arrange_select.live_members = keys
+            .iter()
+            .filter_map(|key| world.objects.index_of(key))
+            .flat_map(|i| family(world, i))
+            .filter_map(|i| world.objects.get(i).map(|o| (i, o.full_id)))
+            .collect();
+        self.arrange_select.hover = None;
+        true
+    }
+
+    pub(in crate::build) fn update_arrange_world_gizmo(
+        &mut self,
+        world: &mut World,
+        s: &BuildSettings,
+        scene: Option<&Scene>,
+        cursor: Pixel,
+        mods: Mods,
+        blocked: bool,
+    ) -> bool {
+        let dragging = !self.arrange_select.live_members.is_empty();
+        if !dragging && (blocked || mods.shift || mods.ctrl || self.has_selection_press() || self.object_placer.world_menu_paused) {
+            return false;
+        }
+        let keys = self.arrange_world_keys(world, s);
+        if dragging
+            && (keys.is_none()
+                || !self
+                    .arrange_select
+                    .live_members
+                    .iter()
+                    .all(|(i, id)| world.objects.get(*i).is_some_and(|o| o.full_id == *id)))
+        {
+            self.cancel_world_gizmo();
+            return true;
+        }
+        if dragging && (blocked || mods.alt || self.object_placer.world_menu_paused || self.arrange_select.finish_world_drag) {
+            self.release_arrange_world_gizmo(world, s, scene);
+            return true;
+        }
+        let Some(keys) = keys else { return false };
+        let mut commands = Vec::new();
+        // A modifier pressed after grabbing an axis must not turn this
+        // selection gesture into the Edit tool's Shift-drag duplication.
+        self.manip.update(
+            world,
+            s,
+            &self.cam,
+            &keys,
+            false,
+            self.draft_gizmo_mode(),
+            cursor,
+            blocked,
+            Mods::default(),
+            Instant::now(),
+            &mut commands,
+            scene,
+        );
+        self.send_arrange_manip_updates(world, s, scene, commands);
+        let owns = dragging || self.manip.hover.is_some();
+        if owns {
+            self.arrange_select.hover = None;
+        }
+        owns
+    }
+
+    fn send_arrange_manip_updates(
+        &mut self,
+        world: &mut World,
+        s: &BuildSettings,
+        scene: Option<&Scene>,
+        commands: Vec<aurora_net::build::BuildCmd>,
+    ) {
+        for command in commands {
+            self.send(command);
+        }
+        for idx in self.manip.take_te_dirty() {
+            self.send_te(world, idx);
+            self.send_stretch_materials(world, scene, idx, s.scale_stretch_textures);
+        }
+    }
+
+    pub(in crate::build) fn release_arrange_world_gizmo(&mut self, world: &mut World, s: &BuildSettings, scene: Option<&Scene>) -> bool {
+        if self.arrange_select.live_members.is_empty() {
+            return false;
+        }
+        let mut commands = Vec::new();
+        if self.arrange_world_keys(world, s).is_some()
+            && self
+                .arrange_select
+                .live_members
+                .iter()
+                .all(|(i, id)| world.objects.get(*i).is_some_and(|o| o.full_id == *id))
+        {
+            self.manip.release(world, s, false, &mut commands);
+        }
+        self.cancel_world_gizmo();
+        self.send_arrange_manip_updates(world, s, scene, commands);
+        true
+    }
+
+    pub(in crate::build) fn arrange_world_dragging(&self) -> bool {
+        !self.arrange_select.live_members.is_empty()
+    }
+
+    pub(super) fn interrupt_world_gizmo(&mut self) {
+        self.arrange_select.finish_world_drag = self.arrange_world_dragging();
+    }
+
+    fn cancel_world_gizmo(&mut self) {
+        if self.arrange_world_dragging() {
+            self.manip.cancel();
+        }
+        self.arrange_select.live_members.clear();
+        self.arrange_select.finish_world_drag = false;
+    }
+
+    pub(in crate::build) fn draw_arrange_world_gizmo(&self, p: &mut crate::build::draw::Painter3d, world: &World, s: &BuildSettings) {
+        if let Some(keys) = self.arrange_world_keys(world, s) {
+            self.manip.draw(p, world, s, &keys, false, self.draft_gizmo_mode(), Instant::now());
+            self.manip.draw_world_guides(p, world, s, &keys, false, self.draft_gizmo_mode());
+        }
+    }
+
+    pub(super) fn arrange_selection_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel, mods: Mods) -> bool {
+        let neutral = self.arrange_selecting();
+        let extending = !self.arrange_select.local.is_empty() && (mods.ctrl || mods.shift);
+        if !neutral && !mods.shift && !extending {
+            return false;
+        }
+        if neutral && !mods.shift && !mods.ctrl {
+            if self.world_gizmo_down(world, s, cursor) || self.draft_gizmo_down(world, s, scene, cursor) {
+                return true;
+            }
+            if self.placement_group.active() || self.placement_group_input.carrying() {
+                self.placement_group_press(world, s, None, None, cursor, mods);
+                self.arrange_select.group_press = true;
+                return true;
+            }
+        }
+        let hit = self.selection_hit(world, s, scene, cursor);
+        if !neutral && !extending && !hit.is_some_and(|(hit, _)| matches!(hit, Target::Draft(id) if self.is_line_member(id))) {
+            return false;
+        }
+        if !mods.shift
+            && !mods.ctrl
+            && self.arrange_select.local.is_empty()
+            && let Some((Target::World(id), pt)) = hit
+            && let Some(idx) = world.objects.index_of_uuid(&id)
+            && self.placement_group.contains(world, idx)
+        {
+            self.placement_group_press(world, s, Some(idx), Some(pt), cursor, mods);
+            self.arrange_select.group_press = true;
+            return true;
+        }
+        let hit = hit.map(|h| h.0);
+        self.arrange_select.press = Some(Press { start: cursor, hit, mods });
+        self.arrange_select.hover = hit;
+        true
+    }
+
+    pub(super) fn arrange_selection_hover(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        scene: Option<&Scene>,
+        cursor: Pixel,
+        mods: Mods,
+        blocked: bool,
+    ) -> bool {
+        let neutral = self.arrange_selecting();
+        if !neutral && self.arrange_select.press.is_none() {
+            self.arrange_select.hover = None;
+            return false;
+        }
+        if neutral && !mods.shift && !mods.ctrl && self.draft_gizmo_hover(world, s, scene, cursor, blocked) {
+            self.arrange_select.hover = None;
+            return true;
+        }
+        if self.arrange_select.group_press || self.placement_group.active() || self.placement_group_input.carrying() {
+            self.placement_group_hover(world, s, scene, cursor, blocked);
+            return true;
+        }
+        if blocked {
+            self.drop_selection_press();
+        } else if let Some(press) = self.arrange_select.press {
+            self.rect_walked |= rect_dragged(press.start, cursor, self.cam.ppp);
+            if self.rect_walked {
+                self.rect = Some((press.start, cursor, press.mods.shift || press.mods.ctrl));
+                self.arrange_select.hover = None;
+            }
+        } else if !self
+            .arrange_select
+            .sampled
+            .is_some_and(|(p, pv, at)| cursor == p && self.cam.view_proj == pv && at.elapsed() < Duration::from_millis(80))
+        {
+            self.arrange_select.hover = scene.and_then(|scene| self.selection_hit(world, s, scene, cursor)).map(|h| h.0);
+            self.arrange_select.sampled = Some((cursor, self.cam.view_proj, Instant::now()));
+        }
+        true
+    }
+
+    fn apply_arrange_hits(&mut self, world: &World, hits: impl IntoIterator<Item = Target>, mods: Mods) {
+        if !mods.shift && !mods.ctrl {
+            self.clear_arrange_selection();
+            self.arrange_select.local.clear();
+            self.arrange_select.order.clear();
+        }
+        for hit in hits {
+            match hit {
+                Target::Draft(id) => {
+                    if mods.ctrl {
+                        self.arrange_select.local.remove(&id);
+                    } else if self
+                        .draft_book
+                        .as_ref()
+                        .and_then(|book| book.entry(id))
+                        .is_some_and(|e| e.status == DraftStatus::Local)
+                    {
+                        if self.arrange_select.local.insert(id) {
+                            self.arrange_select.order.push(id);
+                        }
+                    }
+                }
+                Target::World(id) => {
+                    if let Some(idx) = world.objects.index_of_uuid(&id)
+                        && self.placement_group.contains(world, idx) == mods.ctrl
+                    {
+                        self.placement_group.select(world, Some(idx), true);
+                    }
+                }
+            }
+        }
+        if mods.ctrl {
+            self.arrange_select.order.retain(|id| self.arrange_select.local.contains(id));
+        }
+        self.placement_group.enabled = self.placement_group.count() > 0;
+    }
+
+    pub(super) fn arrange_selection_up(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        scene: Option<&Scene>,
+        cursor: Pixel,
+        mods: Mods,
+    ) -> bool {
+        let neutral = self.arrange_selecting();
+        let blocked =
+            mods.alt || self.object_placer.world_menu_paused || self.object_placer.sources.picker.is_some() || world.rlva_drops_picks();
+        if neutral && !self.has_selection_press() {
+            self.draft_gizmo_hover(world, s, scene, cursor, blocked);
+            if self.draft_gizmo_up(world, cursor, blocked) {
+                return true;
+            }
+        }
+        if std::mem::take(&mut self.arrange_select.group_press) {
+            self.placement_group_release(world, s, scene, cursor, mods);
+            return true;
+        }
+        let Some(press) = self.arrange_select.press.take() else {
+            return neutral;
+        };
+        let dragged = std::mem::take(&mut self.rect_walked) || rect_dragged(press.start, cursor, self.cam.ppp);
+        self.rect = None;
+        self.arrange_select.sampled = None;
+        let Some(scene) = scene.filter(|_| !blocked) else { return true };
+        if dragged {
+            let rect = egui::Rect::from_two_pos(press.start.into(), cursor.into());
+            let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
+            let local = scene.box_arrange_local(world, &self.cam, rect, s.select_surrounding, reach);
+            let live = self.arrange_box_hits(world, s, Some(scene), press.start, cursor);
+            self.apply_arrange_hits(
+                world,
+                local.into_iter().map(Target::Draft).chain(live.into_iter().map(Target::World)),
+                press.mods,
+            );
+        } else {
+            let hit = self.selection_hit(world, s, scene, cursor).map(|h| h.0);
+            if hit != press.hit {
+                return true;
+            }
+            self.apply_arrange_hits(world, hit, press.mods);
+            if press.mods.shift
+                && !press.mods.ctrl
+                && let Some(Target::Draft(id)) = hit
+                && self.is_line_member(id)
+                && self.edit_arrange_line_member(world, id)
+            {
+                self.arrange_select.enabled = false;
+                self.arrange_select.hover = None;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{
+        EditMode,
+        geom::Cam,
+        manip::{self, Part},
+    };
+    use crate::ui::context::flags::{OBJECT_MOVE, OBJECT_YOU_OWNER};
+    use glam::Vec3;
+
+    #[test]
+    fn arrange_selection_live_axis_uses_native_move_and_modifiers_never_duplicate() {
+        let (mut world, scene, idx, _) = crate::scene::picking::tests::scene_with_two_objects();
+        let mut tool = BuildTool::default();
+        tool.open_build(Tool::ObjectPlacer);
+        tool.enter_arrange_select(&world);
+        let start = world.objects.get(idx).unwrap().position;
+        let eye = start - 8.0 * Vec3::X;
+        world.agent.position = eye;
+        world.objects.get_mut(idx).unwrap().update_flags = OBJECT_YOU_OWNER | OBJECT_MOVE;
+        let key = world.objects.get(idx).unwrap().key;
+        let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(1., 1., 0.1);
+        let view = glam::camera::rh::view::look_at_mat4(eye, start, Vec3::Z);
+        tool.cam = Cam::new(eye, start, proj * view, 1., 800., 800., 1.);
+        let s = BuildSettings {
+            snap: false,
+            ..Default::default()
+        };
+        assert!(tool.placement_group.select(&world, Some(idx), false));
+        tool.placement_group.enabled = true;
+        let f = manip::frame(&world, &s, &[key], false, Instant::now(), None).unwrap();
+        let (cx, cy) = tool.cam.project_px(f.pivot).unwrap();
+        let axis = (-140..140)
+            .map(|d| (cx + d as f32, cy))
+            .find(|p| tool.manip.pick(&tool.cam, &f, EditMode::Move, *p) == Some(Part::Arrow(1)))
+            .expect("ordinary Y arrow");
+        let shift = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        tool.arrange_down(&world, &s, &scene, axis, shift);
+        assert!(!tool.arrange_world_dragging(), "modified presses select even over handles");
+        tool.arrange_drop_press();
+        tool.arrange_down(&world, &s, &scene, axis, Mods::default());
+        assert!(tool.arrange_world_dragging());
+        let end = (axis.0 + 30., axis.1);
+        tool.mouse_up(&mut world, &s, Some(&scene), end, shift);
+        assert!(!tool.arrange_world_dragging());
+        assert!((world.objects.get(idx).unwrap().position - start).length() > 0.01);
+        assert!(
+            tool.out
+                .iter()
+                .any(|c| matches!(c, aurora_net::NetCommand::Build(aurora_net::build::BuildCmd::Transform { .. })))
+        );
+        assert!(
+            !tool
+                .out
+                .iter()
+                .any(|c| matches!(c, aurora_net::NetCommand::Build(aurora_net::build::BuildCmd::Duplicate { .. })))
+        );
+    }
+}

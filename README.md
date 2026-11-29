@@ -4,6 +4,10 @@
 
 # Aurora Viewer
 
+**Arrange 21 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md)
+
+Arrange 21 builds on Arrange 20. Draw successive lines, Shift-click a local line member to edit its shape or replace its assets, and make a selection or an entire local draft live. It is based on Aurora commit `455492caf`. For the optimized Arrange build, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
+
 **A modern Second Life viewer, written in Rust.**<br>
 A Vulkan renderer, a clean interface, and the Second Life you already know.
 

@@ -1,28 +1,82 @@
-//! A local path draft. Only Apply sends world transforms, through the existing
-//! checked group transaction. An existing selection sets the number of targets.
+//! Local paths are saved with their member placements after each pinned edit.
+//! Live placement and existing world selections keep their explicit Apply gesture.
+pub(crate) use super::arrange_line_geometry::LineMode;
+use super::arrange_line_geometry::{
+    LEGACY_SUBDIVISIONS as SUBDIVISIONS, MAX_CONTROLS as MAX_POINTS, Path, legacy_polyline as polyline, path_hit, polyline_for,
+};
 use super::{
     BuildSettings, BuildTool,
     draw::Painter3d,
     family,
-    placer_surface::{GroupSurfaces, SurfaceMode},
+    local_draft::{DraftEntry, DraftStatus, LineSlot, LineSource, SavedLine},
+    object_placer_source,
+    placer_surface::{GroupSurfaces, SurfaceHit, SurfaceMode},
 };
 use crate::{scene::Scene, world::World};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use std::collections::HashSet;
+use uuid::Uuid;
+
+mod interaction;
+pub(crate) use interaction::LineSnapKind;
 
 type Pixel = (f32, f32);
-const MAX_POINTS: usize = 32;
 pub(crate) const MAX_ROOTS: usize = 128;
-const SUBDIVISIONS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceControls {
+    revision: u64,
+    random: bool,
+    nested: bool,
+    max_li: Option<u32>,
+    allow_unmeasured: bool,
+}
+
+impl SourceControls {
+    fn read(p: &super::object_placer::ObjectPlacer) -> Self {
+        Self {
+            revision: p.sources.manual_revision,
+            random: p.sources.random,
+            nested: p.sources.include_subpacks,
+            max_li: p.max_li,
+            allow_unmeasured: p.allow_unmeasured,
+        }
+    }
+}
 
 pub(crate) struct Draft {
+    pub(crate) mode: LineMode,
+    pub(crate) yaw_deg: f32,
+    pub(crate) lateral: f32,
+    pub(crate) height: f32,
+    tangents: Vec<Vec3>,
     pub(crate) smooth: bool,
     pub(crate) follow_path: bool,
     pub(crate) existing: bool,
     pub(crate) spacing: f32,
     pub(crate) limit_hit: bool,
     pub(crate) repeat_count: usize,
+    saved: Option<SavedLine>,
+    cached_paths: Vec<(Uuid, Vec<Vec3>, Vec<Vec3>)>,
+    paths_revision: Option<u64>,
+    last_snap: Option<(interaction::SnapQuery, Option<(Vec3, LineSnapKind)>)>,
+    restore_drag: bool,
+    pub(crate) frozen: bool,
+    pub(crate) surface: Option<SurfaceMode>,
+    revision: u64,
+    source_controls: SourceControls,
+    replace_slots: bool,
+    finish_after_save: bool,
+    save_on_refresh: bool,
+    preview_members: HashSet<Uuid>,
+    hits: Vec<SurfaceHit>,
     insertion: Option<usize>,
+    pub(crate) tentative: Option<Vec3>,
+    pub(crate) drawing: bool,
+    pub(crate) snap_lines: bool,
+    pub(crate) snap_right_angle: bool,
+    pub(crate) snapped: Option<LineSnapKind>,
+    seed: u64,
     pub(crate) points: Vec<Vec3>,
     pub(crate) selected: Option<usize>,
     pub(crate) valid: bool,
@@ -30,29 +84,11 @@ pub(crate) struct Draft {
     poly: Vec<Vec3>,
     stops: Vec<Vec3>,
     dirty: bool,
+    inputs: Option<super::object_placer::LayoutInputs>,
     pressed: Option<(Pixel, Option<usize>, Option<Vec3>)>,
     surfaces: GroupSurfaces,
     excluded: HashSet<usize>,
     region: Option<u64>,
-}
-
-fn polyline(points: &[Vec3], smooth: bool) -> Vec<Vec3> {
-    if !smooth || points.len() < 3 {
-        return points.to_vec();
-    }
-    let mut out = Vec::with_capacity(1 + (points.len() - 1) * SUBDIVISIONS);
-    out.push(points[0]);
-    for i in 0..points.len() - 1 {
-        let a = points[i.saturating_sub(1)];
-        let b = points[i];
-        let c = points[i + 1];
-        let d = points[(i + 2).min(points.len() - 1)];
-        for j in 1..=SUBDIVISIONS {
-            let t = j as f32 / SUBDIVISIONS as f32;
-            out.push((2. * b + (-a + c) * t + (2. * a - 5. * b + 4. * c - d) * t * t + (-a + 3. * b - 3. * c + d) * t * t * t) * 0.5);
-        }
-    }
-    out
 }
 
 fn distribute(poly: &[Vec3], count: usize) -> (f32, Vec<Vec3>) {
@@ -84,11 +120,89 @@ fn distribute(poly: &[Vec3], count: usize) -> (f32, Vec<Vec3>) {
     (length, stops)
 }
 
+fn repeat_stops(path: &Path, count: usize, spacing: f32, mode: LineMode) -> (Vec<Vec3>, Vec<Vec3>) {
+    if mode != LineMode::Legacy {
+        return path.stops(count, spacing);
+    }
+    // Reopening a Build 19 path must preserve its fitted endpoints and headings.
+    let stops = if count == 1 {
+        path.points.first().copied().into_iter().collect()
+    } else {
+        distribute(&path.points, count).1
+    };
+    let tangents = (0..stops.len())
+        .map(|i| (stops[(i + 1).min(stops.len() - 1)] - stops[i.saturating_sub(1)]).normalize_or(Vec3::X))
+        .collect();
+    (stops, tangents)
+}
+
+fn lateral_position(at: Vec3, tangent: Vec3, lateral: f32) -> Vec3 {
+    let dir = tangent.truncate().normalize_or(glam::Vec2::X);
+    at + Vec3::new(-dir.y, dir.x, 0.) * lateral
+}
+
+fn slot_heading(tangent: Vec3, along: bool, yaw_deg: f32) -> f32 {
+    yaw_deg.to_radians() + if along { tangent.y.atan2(tangent.x) } else { 0. }
+}
+
+fn slot_frame(normal: Vec3, heading: f32, slope: bool) -> Quat {
+    let tilt = if slope {
+        Quat::from_rotation_arc(Vec3::Z, normal.normalize_or(Vec3::Z))
+    } else {
+        Quat::IDENTITY
+    };
+    tilt * Quat::from_rotation_z(heading)
+}
+
+fn rebuild_slots(world: &World, hits: &[SurfaceHit], headings: &[f32], line: &SavedLine) -> Vec<DraftEntry> {
+    if world.teleporting || world.rlva.has("showinv") || !world.rlva_can_rez(None) || world.rlva_drops_picks() {
+        return vec![];
+    }
+    let Some(handle) = world.main_region else { return vec![] };
+    let Some(off) = world.region_offset(handle) else { return vec![] };
+    hits.iter()
+        .enumerate()
+        .filter_map(|(i, hit)| {
+            let slot = &line.slots[i % line.slots.len()];
+            let frame = slot_frame(hit.normal, headings[i], line.follow_slope);
+            let root = hit.point + frame * Vec3::from_array(slot.offset);
+            if object_placer_source::object(&world.inventory, slot.item) != Some(slot.item)
+                || [hit.point, root]
+                    .iter()
+                    .any(|p| !world.rlva_can_place_at(*p) || BuildTool::region_at(world, *p).is_none_or(|(r, _)| r != handle))
+            {
+                return None;
+            }
+            Some(DraftEntry {
+                id: Uuid::nil(),
+                item: slot.item,
+                position: (root - off).to_array(),
+                rotation: (frame * Quat::from_array(slot.rotation)).normalize().to_array(),
+                scale: slot.scale,
+                estimated_li: slot.estimated_li,
+                status: DraftStatus::Local,
+            })
+        })
+        .collect()
+}
+
 impl BuildTool {
     pub(crate) fn begin_arrange_line(&mut self, world: &World) {
+        self.begin_line(world, true);
+    }
+
+    pub(crate) fn begin_new_line(&mut self, world: &World) {
+        self.begin_line(world, false);
+    }
+
+    fn begin_line(&mut self, world: &World, resume: bool) {
         let roots = self.placement_group.roots();
-        let existing = (2..=MAX_ROOTS).contains(&roots.len());
-        if (!existing && self.object_placer.sources.current_item(world).is_none())
+        let existing = resume && !self.local_mode && (2..=MAX_ROOTS).contains(&roots.len());
+        let inventory = self.object_placer.sources.current_item(world).is_some();
+        let saved = (!existing && resume && (!self.local_mode || !inventory))
+            .then(|| self.draft_book.as_ref()?.lines().min_by_key(|line| line.number).map(|line| line.id))
+            .flatten();
+        if (!existing && saved.is_none() && !inventory && !(self.local_mode && !resume && self.arrange_line.is_some()))
             || self.arrange_sample_busy()
             || self.placement_group.active()
             || self.arrange_placing()
@@ -100,41 +214,244 @@ impl BuildTool {
             .filter_map(|id| world.objects.index_of_uuid(id))
             .flat_map(|i| family(world, i))
             .collect();
+        let prior = self.arrange_line.as_ref();
+        let mode = if self.local_mode {
+            prior
+                .map(|line| line.mode)
+                .filter(|mode| *mode != LineMode::Legacy)
+                .unwrap_or(LineMode::Straight)
+        } else {
+            LineMode::Legacy
+        };
+        let (spacing, follow_path, yaw_deg, lateral, height, snap_lines, snap_right_angle) =
+            prior.map_or((2., self.local_mode, 0., 0., 0., true, true), |line| {
+                (
+                    line.spacing,
+                    line.follow_path,
+                    line.yaw_deg,
+                    line.lateral,
+                    line.height,
+                    line.snap_lines,
+                    line.snap_right_angle,
+                )
+            });
+        let surface = prior.and_then(|d| d.surface);
+        self.clear_draft_aims();
         self.arrange_line = Some(Draft {
+            mode,
+            yaw_deg,
+            lateral,
+            height,
+            tangents: vec![],
+            drawing: true,
+            snap_lines,
+            snap_right_angle,
+            snapped: None,
             region: world.main_region,
+            saved: None,
+            cached_paths: vec![],
+            paths_revision: None,
+            last_snap: None,
+            restore_drag: false,
+            frozen: false,
+            surface,
+            revision: 0,
+            source_controls: SourceControls::read(&self.object_placer),
+            replace_slots: false,
+            finish_after_save: false,
+            save_on_refresh: false,
+            preview_members: HashSet::new(),
+            hits: vec![],
             existing,
-            spacing: 2.,
+            spacing,
             limit_hit: false,
             repeat_count: 0,
             insertion: None,
+            tentative: None,
+            seed: uuid::Uuid::new_v4().as_u128() as u64,
             excluded,
             surfaces: GroupSurfaces::default(),
             smooth: false,
-            follow_path: false,
+            follow_path,
             selected: None,
             valid: false,
             length: 0.,
             dirty: true,
+            inputs: None,
             points: Vec::new(),
             poly: Vec::new(),
             stops: Vec::new(),
             pressed: None,
         });
         self.status.clear();
+        if let Some(id) = saved {
+            self.select_saved_line(world, id);
+        }
+    }
+
+    pub(crate) fn active_line_id(&self) -> Option<Uuid> {
+        Some(self.arrange_line.as_ref()?.saved.as_ref()?.id)
+    }
+
+    pub(crate) fn edit_arrange_line_member(&mut self, world: &World, member: Uuid) -> bool {
+        if !self.local_mode || !self.draft_context_matches(world) || world.rlva.has("showinv") || world.rlva_drops_picks() {
+            return false;
+        }
+        let Some(book) = &self.draft_book else { return false };
+        let Some(line) = book.line_for_member(member) else { return false };
+        if !book.line_editable(line) || line.members.iter().any(|id| self.entry_queued_for_publish(*id)) {
+            return false;
+        }
+        let id = line.id;
+        let item = book.entry(member).map(|e| e.item);
+        if self.arrange_line.is_none() {
+            self.arrange_ready(world);
+            self.begin_arrange_line(world);
+        }
+        self.load_saved_line(world, id, item);
+        self.active_line_id() == Some(id)
+    }
+
+    pub(crate) fn select_saved_line(&mut self, world: &World, id: Uuid) {
+        self.load_saved_line(world, id, None);
+    }
+
+    fn load_saved_line(&mut self, world: &World, id: Uuid, picked: Option<Uuid>) {
+        let Some(book) = &self.draft_book else { return };
+        let Some(line) = book.line(id) else { return };
+        let Some(off) = world.main_region.and_then(|r| world.region_offset(r)) else {
+            return;
+        };
+        let queued = self.draft_publishing() && line.members.iter().any(|id| self.entry_queued_for_publish(*id));
+        let Some(d) = &mut self.arrange_line else { return };
+        if self.local_mode {
+            let p = &mut self.object_placer;
+            // Build 19 and 20 saved their realized members, not the original
+            // pack/rule choices. Keep the slots and use the clicked item for
+            // the editor until the resident explicitly changes a rule.
+            let source = line.source;
+            let item = picked.or_else(|| source.map(|s| s.item)).unwrap_or(line.slots[0].item);
+            p.sources.random = source.is_some_and(|s| s.random);
+            p.sources.include_subpacks = source.is_some_and(|s| s.include_subpacks);
+            p.max_li = source.and_then(|s| s.max_li);
+            p.allow_unmeasured = source.is_none_or(|s| s.allow_unmeasured);
+            p.follow_slope = line.follow_slope;
+            p.sources.restore_line_offer(&world.inventory, source.map_or(item, |s| s.row), item);
+            d.seed = source.map_or(line.id.as_u128() as u64, |s| s.seed);
+        }
+        d.source_controls = SourceControls::read(&self.object_placer);
+        d.replace_slots = false;
+        d.finish_after_save = false;
+        d.inputs = None;
+        self.placement_group.cancel();
+        d.drawing = false;
+        d.snapped = None;
+        d.insertion = None;
+        d.points = line.anchors.iter().map(|v| off + Vec3::from_array(*v)).collect();
+        d.mode = line.mode;
+        d.yaw_deg = line.yaw_deg;
+        d.lateral = line.lateral;
+        d.height = line.height;
+        d.smooth = line.smooth;
+        d.spacing = line.spacing;
+        d.follow_path = line.follow_path;
+        d.surface = Some(if line.terrain { SurfaceMode::Terrain } else { SurfaceMode::Scene });
+        let path = Path::new(d.mode, &d.points, d.smooth);
+        d.length = path.length();
+        d.repeat_count = line.members.len();
+        (d.stops, d.tangents) = repeat_stops(&path, d.repeat_count, d.spacing, d.mode);
+        d.poly = path.points;
+        // Recover each saved contact from its recorded pose without raycasting
+        // the scene again just to display or select an existing line.
+        d.hits = line
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let e = book.entry(*id)?;
+                let slot = &line.slots[i % line.slots.len()];
+                let frame = Quat::from_array(e.rotation) * Quat::from_array(slot.rotation).inverse();
+                Some(SurfaceHit {
+                    point: off + Vec3::from_array(e.position) - frame * Vec3::from_array(slot.offset),
+                    normal: frame * Vec3::Z,
+                    target: None,
+                })
+            })
+            .collect();
+        d.existing = false;
+        d.frozen = queued || !book.line_editable(line);
+        d.valid = !d.frozen;
+        d.revision = book.revision();
+        d.saved = Some(line.clone());
+        d.dirty = false;
+        d.limit_hit = false;
+        d.save_on_refresh = false;
+        d.restore_drag = false;
+        d.selected = None;
+        d.pressed = None;
+        d.tentative = None;
+        d.preview_members.clear();
+        self.clear_draft_aims();
+    }
+
+    pub(in crate::build) fn line_replaces_preview(&self, id: Uuid) -> bool {
+        self.arrange_line.as_ref().is_some_and(|d| d.preview_members.contains(&id))
+    }
+
+    pub(crate) fn delete_saved_line(&mut self, world: &World) {
+        let Some(id) = self.active_line_id() else { return };
+        if let Some(book) = &mut self.draft_book {
+            match book.delete_line(id) {
+                Ok(()) => {
+                    self.cancel_arrange_line();
+                    self.begin_arrange_line(world);
+                }
+                Err(error) => self.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string()),
+            }
+        }
+    }
+
+    /// Save completed panel edits and keyboard point deletion on the next
+    /// rebuild. Dragging an anchor writes once, on pointer release.
+    pub(crate) fn line_setting_changed(&mut self) {
+        self.mark_line_dirty();
+        if let Some(d) = self.arrange_line.as_mut() {
+            d.save_on_refresh = d.saved.is_some() && !d.frozen;
+        }
     }
 
     pub(crate) fn cancel_arrange_line(&mut self) -> bool {
         if self.arrange_line.take().is_none() {
             return false;
         }
+        self.clear_draft_aims();
         self.cancel_group_gesture();
         true
     }
 
     pub(crate) fn set_line_source(&mut self, existing: bool) {
         self.placement_group.cancel();
+        self.clear_draft_aims();
         if let Some(d) = self.arrange_line.as_mut() {
-            d.existing = existing;
+            d.existing = existing && !self.local_mode;
+            if d.existing && d.mode != LineMode::Legacy {
+                // A group is distributed through interpolation anchors; the
+                // construction handles of a saved Bezier have another meaning.
+                d.mode = LineMode::Legacy;
+                d.smooth = false;
+                d.drawing = true;
+                d.points.clear();
+                d.pressed = None;
+                d.selected = None;
+                d.insertion = None;
+                d.snapped = None;
+            }
+            d.saved = None;
+            d.preview_members.clear();
+            d.surface = None;
+            d.save_on_refresh = false;
+            d.frozen = false;
+            d.tentative = None;
         }
         self.mark_line_dirty();
     }
@@ -144,6 +461,26 @@ impl BuildTool {
             d.spacing = spacing.clamp(0.25, 256.);
         }
         self.mark_line_dirty();
+    }
+
+    pub(crate) fn finish_line_spacing(&mut self, world: &World) {
+        if self.arrange_line.as_ref().is_some_and(|d| {
+            d.saved.as_ref().is_some_and(|line| {
+                line.spacing != d.spacing || line.yaw_deg != d.yaw_deg || line.lateral != d.lateral || line.height != d.height
+            })
+        }) {
+            self.save_current_line(world);
+        }
+    }
+
+    pub(crate) fn active_line_publishing(&self) -> bool {
+        self.draft_publishing()
+            && (!self.local_mode
+                || self
+                    .arrange_line
+                    .as_ref()
+                    .and_then(|d| d.saved.as_ref())
+                    .is_some_and(|line| line.members.iter().any(|id| self.entry_queued_for_publish(*id))))
     }
 
     pub(crate) fn mark_line_dirty(&mut self) {
@@ -157,15 +494,25 @@ impl BuildTool {
         if let Some(d) = self.arrange_line.as_mut() {
             d.smooth = smooth;
         }
-        self.mark_line_dirty();
+        self.line_setting_changed();
     }
 
     pub(crate) fn delete_line_point(&mut self) {
         let Some(d) = self.arrange_line.as_mut() else { return };
+        if !d.can_delete_point() {
+            return;
+        }
         if let Some(i) = d.selected.take().filter(|i| *i < d.points.len()) {
-            d.points.remove(i);
+            if d.mode == LineMode::Continuous && !d.drawing {
+                // An interior junction owns the complete segment arriving at it.
+                d.points.drain(i - 1..=i);
+            } else {
+                d.points.remove(i);
+            }
+            d.tentative = None;
+            d.snapped = None;
             d.pressed = None;
-            self.mark_line_dirty();
+            self.line_setting_changed();
         }
     }
 
@@ -174,12 +521,14 @@ impl BuildTool {
             return None;
         }
         let ray = self.placement_aim_ray(cursor);
+        let sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
         let d = self.arrange_line.as_mut()?;
+        d.surfaces.sample_root = sample_root;
         let far = s.select_limit().map_or(512., |dist| dist + ray.0.distance(world.agent.position));
         let mode = if d.existing {
             self.placement_group_input.surface.unwrap_or(SurfaceMode::Scene)
         } else {
-            self.object_placer.mode
+            d.surface.unwrap_or(self.object_placer.mode)
         };
         let hit = d.surfaces.aim(world, scene, ray, far, mode, &d.excluded)?;
         let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
@@ -188,7 +537,33 @@ impl BuildTool {
             .then_some(hit.point)
     }
 
-    pub(super) fn line_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+    fn legacy_line_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+        self.line_refresh(world, scene);
+        if let Some(d) = &self.arrange_line
+            && let Some(active) = &d.saved
+            && path_hit(&self.cam, &d.poly, cursor, 10. * self.cam.ppp).is_none()
+            && let Some((id, _)) = d
+                .cached_paths
+                .iter()
+                .filter(|(id, _, _)| *id != active.id)
+                .filter_map(|(id, poly, _)| Some((*id, path_hit(&self.cam, poly, cursor, 5. * self.cam.ppp)?.1)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            self.select_saved_line(world, id);
+            return;
+        }
+        if self.active_line_publishing() {
+            return;
+        }
+        if self.arrange_line.as_ref().is_some_and(|d| d.frozen) {
+            return;
+        }
+        if let Some(d) = &mut self.arrange_line
+            && d.tentative.take().is_some()
+        {
+            d.dirty = true;
+            self.line_refresh(world, scene);
+        }
         let hit = self.line_hit(world, s, scene, cursor);
         let Some(d) = self.arrange_line.as_mut() else { return };
         let radius = (10. * self.cam.ppp).max(8.);
@@ -207,21 +582,7 @@ impl BuildTool {
         // actual displayed spline samples, so a curved segment is hit where it is drawn.
         d.insertion = None;
         if nearby.is_none() {
-            let click = glam::Vec2::new(cursor.0, cursor.1);
-            let nearest = d
-                .poly
-                .windows(2)
-                .enumerate()
-                .filter_map(|(i, line)| {
-                    let (ax, ay) = self.cam.project_px(line[0])?;
-                    let (bx, by) = self.cam.project_px(line[1])?;
-                    let a = glam::Vec2::new(ax, ay);
-                    let v = glam::Vec2::new(bx, by) - a;
-                    let frac = ((click - a).dot(v) / v.length_squared().max(0.001)).clamp(0., 1.);
-                    let distance = (a + v * frac).distance(click);
-                    (distance <= 5. * self.cam.ppp).then_some((i, distance))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let nearest = path_hit(&self.cam, &d.poly, cursor, 5. * self.cam.ppp);
             d.insertion = nearest.map(|(i, _)| {
                 if d.smooth && d.points.len() >= 3 {
                     i / SUBDIVISIONS + 1
@@ -234,13 +595,33 @@ impl BuildTool {
         d.pressed = Some((cursor, nearby, hit));
     }
 
-    pub(super) fn line_blocked(&mut self) {
-        if let Some(d) = self.arrange_line.as_mut() {
-            d.pressed = None;
+    pub(super) fn line_suspend_camera(&mut self) {
+        if let Some(d) = self.arrange_line.as_mut()
+            && let Some((_, Some(i), original)) = d.pressed.take()
+        {
+            if d.saved.is_some() {
+                d.restore_drag = true;
+            } else if d.mode != LineMode::Legacy
+                && let Some(point) = original
+                && let Some(anchor) = d.points.get_mut(i)
+            {
+                *anchor = point;
+                d.dirty = true;
+            }
         }
     }
 
-    pub(super) fn line_hover(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+    pub(super) fn line_blocked(&mut self) {
+        self.line_suspend_camera();
+        if let Some(d) = self.arrange_line.as_mut() {
+            d.snapped = None;
+            if d.tentative.take().is_some() {
+                d.dirty = true;
+            }
+        }
+    }
+
+    fn legacy_line_hover(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
         if self.arrange_line.as_ref().is_some_and(|d| d.region != world.main_region) {
             self.cancel_arrange_line();
             return;
@@ -255,11 +636,43 @@ impl BuildTool {
             d.dirty = true;
             d.valid = false;
         }
+        if self.draft_inventory_input()
+            && self
+                .arrange_line
+                .as_ref()
+                .is_some_and(|d| !d.existing && d.saved.is_none() && !d.points.is_empty() && d.pressed.is_none())
+        {
+            let hover = self.line_hit(world, s, scene, cursor);
+            let d = self.arrange_line.as_mut().unwrap();
+            // A hover over an existing segment or anchor is an edit gesture,
+            // not a new section. Hit-test only the fixed path.
+            let hover = hover
+                .filter(|_| {
+                    let pixel = glam::Vec2::new(cursor.0, cursor.1);
+                    !polyline(&d.points, d.smooth).windows(2).any(|seg| {
+                        let Some((ax, ay)) = self.cam.project_px(seg[0]) else {
+                            return false;
+                        };
+                        let Some((bx, by)) = self.cam.project_px(seg[1]) else {
+                            return false;
+                        };
+                        let a = glam::Vec2::new(ax, ay);
+                        let dir = glam::Vec2::new(bx, by) - a;
+                        (a + dir * ((pixel - a).dot(dir) / dir.length_squared().max(0.001)).clamp(0., 1.)).distance(pixel)
+                            <= 6. * self.cam.ppp
+                    })
+                })
+                .filter(|h| d.points.last().is_some_and(|last| last.distance_squared(*h) > 0.0004));
+            if d.tentative.zip(hover).is_none_or(|(a, b)| !a.abs_diff_eq(b, 0.005)) && (d.tentative.is_some() || hover.is_some()) {
+                d.tentative = hover;
+                d.dirty = true;
+            }
+        }
         self.line_refresh(world, scene);
     }
 
-    pub(super) fn line_up(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
-        self.line_hover(world, s, scene, cursor);
+    fn legacy_line_up(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+        self.legacy_line_hover(world, s, scene, cursor);
         let Some(d) = self.arrange_line.as_mut() else { return };
         let Some((start, selected, Some(at))) = d.pressed.take() else {
             return;
@@ -275,6 +688,7 @@ impl BuildTool {
             d.dirty = true;
         }
         self.line_refresh(world, scene);
+        self.save_current_line(world);
     }
 
     pub(crate) fn line_refresh(&mut self, world: &World, scene: &Scene) {
@@ -282,36 +696,171 @@ impl BuildTool {
             self.cancel_arrange_line();
             return;
         }
+        if let Some(d) = &mut self.arrange_line
+            && !d.existing
+            && let Some(book) = &self.draft_book
+            && d.paths_revision != Some(book.revision())
+            && let Some(off) = world.main_region.and_then(|r| world.region_offset(r))
+        {
+            d.cached_paths = book
+                .lines()
+                .map(|line| {
+                    let anchors: Vec<_> = line.anchors.iter().map(|v| off + Vec3::from_array(*v)).collect();
+                    let nodes: Vec<_> = anchors
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| {
+                            *i == 0
+                                || *i + 1 == anchors.len()
+                                || line.mode == LineMode::Legacy
+                                || (line.mode == LineMode::Continuous && *i % 2 == 0)
+                        })
+                        .map(|(_, p)| *p)
+                        .collect();
+                    (line.id, polyline_for(line.mode, &anchors, line.smooth), nodes)
+                })
+                .collect();
+            d.paths_revision = Some(book.revision());
+        }
+        if let Some(d) = &self.arrange_line
+            && d.restore_drag
+            && let Some(saved) = &d.saved
+        {
+            self.select_saved_line(world, saved.id);
+        }
+        if let Some(d) = &self.arrange_line
+            && let Some(saved) = &d.saved
+            && let Some(book) = &self.draft_book
+            && (d.revision != book.revision() || d.frozen != (!book.line_editable(saved) || self.active_line_publishing()))
+        {
+            let Some(latest) = book.line(saved.id) else {
+                // Undo of creation or completed publication retires this editor.
+                self.cancel_arrange_line();
+                return;
+            };
+            let frozen = !book.line_editable(latest) || self.active_line_publishing();
+            if latest != saved || d.frozen != frozen {
+                self.select_saved_line(world, latest.id);
+            } else if let Some(d) = &mut self.arrange_line {
+                d.revision = book.revision();
+            }
+        }
+        let drafts = self.draft_inventory_input();
+        let sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
         let Some(d) = self.arrange_line.as_mut() else { return };
+        d.surfaces.sample_root = sample_root;
+        if d.frozen {
+            return;
+        }
+        if self.local_mode && !d.existing && d.saved.is_some() && self.object_placer.sources.picker.is_none() {
+            let controls = SourceControls::read(&self.object_placer);
+            if controls != d.source_controls {
+                d.source_controls = controls;
+                d.replace_slots = true;
+                d.dirty = true;
+            }
+        }
+        let growing_random_pack = d
+            .saved
+            .as_ref()
+            .is_some_and(|s| s.source.is_some_and(|r| r.random) && d.repeat_count > s.slots.len());
+        if drafts && !d.existing && (d.saved.is_none() || d.replace_slots || growing_random_pack) {
+            let inputs = self.object_placer.layout_inputs(world, scene);
+            if d.inputs != Some(inputs) {
+                d.inputs = Some(inputs);
+                d.dirty = true;
+            }
+        }
         if !d.dirty {
             return;
         }
         d.dirty = false;
-        d.poly = polyline(&d.points, d.smooth);
+        let path = Path::new(d.mode, &d.preview_points(), d.smooth);
         if d.existing {
-            (d.length, d.stops) = distribute(&d.poly, self.placement_group.count());
-        }
-        if !d.existing {
-            let length = d.poly.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>();
+            (d.length, d.stops) = distribute(&path.points, self.placement_group.count());
+            d.poly = path.points;
+        } else {
+            let length = path.length();
             d.length = length;
             let count = if length.is_finite() && length >= 0.02 {
                 ((length / d.spacing).floor() as usize).saturating_add(1)
             } else {
                 0
             };
-            d.limit_hit = count > super::arrange_brush::LIMIT;
+            d.limit_hit = count > if drafts { MAX_ROOTS } else { super::arrange_brush::LIMIT };
             d.repeat_count = count;
             d.valid = count > 0
                 && !d.limit_hit
-                && self.object_placer.sources.current_item(world).is_some()
-                && self.object_placer.mode != SurfaceMode::Navmesh;
-            d.stops = if d.valid && count == 1 {
-                vec![d.poly[0]]
-            } else if d.valid {
-                distribute(&d.poly, count).1
+                && (d.saved.is_some() || self.object_placer.sources.current_item(world).is_some())
+                && d.surface.unwrap_or(self.object_placer.mode) != SurfaceMode::Navmesh;
+            (d.stops, d.tangents) = if d.valid {
+                repeat_stops(&path, count, d.spacing, d.mode)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
+            d.poly = path.points;
+            if drafts {
+                let seed = d.seed;
+                let along = d.follow_path;
+                let mode = d.surface.unwrap_or(self.object_placer.mode);
+                let mut hits = Vec::with_capacity(d.stops.len());
+                for (&at, &tangent) in d.stops.iter().zip(&d.tangents) {
+                    // Sample the floor under the offset row so a hedge on a bank
+                    // follows the ground on its own side of the guide.
+                    let foot = lateral_position(at, tangent, d.lateral);
+                    let Some(mut hit) = d.surfaces.below(world, scene, foot, mode, &d.excluded) else {
+                        break;
+                    };
+                    if !world.rlva_can_place_at(hit.point) {
+                        break;
+                    }
+                    hit.point.z += d.height;
+                    hits.push(hit);
+                }
+                let headings: Vec<_> = d.tangents.iter().map(|&t| slot_heading(t, along, d.yaw_deg)).collect();
+                let entries = if hits.len() != d.repeat_count {
+                    Vec::new()
+                } else if let Some(line) = d.saved.as_ref().filter(|_| !d.replace_slots) {
+                    // A new span in a random pack draws only its new slots.
+                    // Existing variants and authored offsets keep their saved poses.
+                    let kept = if line.source.is_some_and(|s| s.random) {
+                        line.slots.len().min(hits.len())
+                    } else {
+                        hits.len()
+                    };
+                    let mut entries = rebuild_slots(world, &hits[..kept], &headings[..kept], line);
+                    if kept < hits.len() {
+                        entries.extend(self.draft_at_hits(world, scene, &hits[kept..], seed, kept, Some(&headings[kept..]), false));
+                    }
+                    entries
+                } else {
+                    self.draft_at_hits(world, scene, &hits, seed, 0, Some(&headings), false)
+                };
+                let d = self.arrange_line.as_mut().unwrap();
+                d.hits = hits;
+                d.valid = d.valid && entries.len() == d.repeat_count;
+                d.preview_members.clear();
+                if d.valid
+                    && let Some(line) = &d.saved
+                {
+                    d.preview_members.extend(line.members.iter().copied());
+                }
+                let save = (std::mem::take(&mut d.save_on_refresh) || d.replace_slots) && d.valid && d.can_save_geometry();
+                if !d.valid
+                    && !d.limit_hit
+                    && (d.replace_slots
+                        || d.repeat_count > 0 && (self.object_placer.max_li.is_some() || !self.object_placer.allow_unmeasured))
+                {
+                    self.status = aurora_i18n::tr!("arrange-line-no-eligible").to_owned();
+                } else if self.status == aurora_i18n::tr!("arrange-line-no-eligible") {
+                    self.status.clear();
+                }
+                let valid = d.valid;
+                self.set_draft_aims(world, if valid { entries } else { vec![] });
+                if save {
+                    self.save_current_line(world);
+                }
+            }
             return;
         }
         d.repeat_count = d.stops.len();
@@ -335,12 +884,155 @@ impl BuildTool {
         }
     }
 
+    fn save_current_line(&mut self, world: &World) -> bool {
+        if world.teleporting
+            || !self.draft_context_matches(world)
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+            || !world.rlva_can_rez(None)
+            || self.active_line_publishing()
+        {
+            return false;
+        }
+        let Some(d) = self.arrange_line.as_ref() else { return false };
+        if !d.valid || d.frozen || d.existing || !d.can_save_geometry() {
+            return false;
+        }
+        let Some(off) = world.main_region.and_then(|r| world.region_offset(r)) else {
+            return false;
+        };
+        let mut entries = self.line_aim_entries().to_vec();
+        if entries.len() != d.repeat_count || entries.len() != d.hits.len() || entries.is_empty() {
+            return false;
+        }
+        let book = self.draft_book.as_mut().unwrap();
+        let old = d.saved.as_ref();
+        let follow_slope = old.map_or(self.object_placer.follow_slope, |line| line.follow_slope);
+        let recipe = if old.is_none() || d.replace_slots {
+            let p = &self.object_placer;
+            p.sources.selected.zip(p.sources.current_item(world)).map(|(row, item)| LineSource {
+                row,
+                item,
+                seed: d.seed,
+                random: p.sources.random,
+                include_subpacks: p.sources.include_subpacks,
+                max_li: p.max_li,
+                allow_unmeasured: p.allow_unmeasured,
+            })
+        } else {
+            old.and_then(|line| line.source)
+        };
+        let mut slots = old.filter(|_| !d.replace_slots).map(|line| line.slots.clone()).unwrap_or_default();
+        // Legacy paths may have intentionally repeated a shorter saved pattern.
+        // Preserve it exactly. Current random packs can acquire new distinct slots.
+        if slots.is_empty() || recipe.is_some_and(|s| s.random) {
+            for (i, e) in entries.iter().enumerate().skip(slots.len()) {
+                let heading = slot_heading(d.tangents[i], d.follow_path, d.yaw_deg);
+                let frame = slot_frame(d.hits[i].normal, heading, follow_slope).inverse();
+                slots.push(LineSlot {
+                    item: e.item,
+                    offset: (frame * (Vec3::from_array(e.position) - (d.hits[i].point - off))).to_array(),
+                    rotation: (frame * Quat::from_array(e.rotation)).normalize().to_array(),
+                    scale: e.scale,
+                    estimated_li: e.estimated_li,
+                });
+            }
+        }
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.id = old.and_then(|line| line.members.get(i)).copied().unwrap_or_else(Uuid::new_v4);
+        }
+        let line = SavedLine {
+            id: old.map_or_else(Uuid::new_v4, |line| line.id),
+            number: old.map_or_else(|| book.next_line_number(), |line| line.number),
+            source: recipe,
+            anchors: d.points.iter().map(|p| (*p - off).to_array()).collect(),
+            mode: d.mode,
+            yaw_deg: d.yaw_deg,
+            lateral: d.lateral,
+            height: d.height,
+            smooth: d.smooth,
+            spacing: d.spacing,
+            follow_path: d.follow_path,
+            follow_slope,
+            terrain: d.surface.unwrap_or(self.object_placer.mode) == SurfaceMode::Terrain,
+            slots,
+            members: entries.iter().map(|e| e.id).collect(),
+        };
+        let changed = old != Some(&line) || entries.iter().any(|e| book.entry(e.id) != Some(e));
+        let finalize_edit = self.local_mode && old.is_some() && !d.drawing && changed;
+        let finish = d.finish_after_save && self.local_mode;
+        match book.save_line(line.clone(), entries) {
+            Ok(()) => {
+                let d = self.arrange_line.as_mut().unwrap();
+                d.saved = Some(line);
+                d.replace_slots = false;
+                d.finish_after_save = false;
+                d.revision = book.revision();
+                d.surface = Some(d.surface.unwrap_or(self.object_placer.mode));
+                d.preview_members.clear();
+                self.clear_draft_aims();
+                self.status.clear();
+                if finish || finalize_edit {
+                    self.finish_saved_line(world, finish);
+                }
+                true
+            }
+            Err(error) => {
+                self.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string());
+                false
+            }
+        }
+    }
+
+    fn finish_saved_line(&mut self, world: &World, new_line: bool) {
+        let members = self.arrange_line.as_ref().and_then(|d| d.saved.as_ref()).map(|s| s.members.clone());
+        if new_line {
+            self.begin_new_line(world);
+        }
+        if let Some(members) = members {
+            self.finalize_line_edit(world, &members);
+        }
+    }
+
     pub(crate) fn apply_arrange_line(&mut self, world: &World, scene: &Scene) {
+        if self
+            .arrange_line
+            .as_ref()
+            .is_some_and(|d| d.mode != LineMode::Legacy && !d.can_save_geometry())
+        {
+            return;
+        }
+        // Pinning anchors journals local poses even in Live mode. Only this
+        // explicit action can enqueue the saved member UUIDs for world rez.
+        if let Some(d) = &mut self.arrange_line
+            && d.tentative.take().is_some()
+        {
+            d.dirty = true;
+        }
         self.line_refresh(world, scene);
         let Some(d) = self.arrange_line.as_ref().filter(|d| d.valid) else {
             return;
         };
-        if !d.existing {
+        if self.draft_inventory_input() && !d.existing {
+            if self.draft_publishing() || d.frozen || world.teleporting || !self.draft_context_matches(world) {
+                return;
+            }
+            let needs_save = d.saved.is_none() || !d.preview_members.is_empty();
+            if needs_save && !self.save_current_line(world) {
+                return;
+            }
+            if !self.local_mode
+                && !self.unresolved_draft_submission()
+                && !self.preparing_previews()
+                && let Some(line) = self.arrange_line.as_ref().and_then(|d| d.saved.as_ref())
+            {
+                let members = line.members.clone();
+                self.draft_session.held = false;
+                self.submit_live_entries(world, &members);
+            }
+        } else if d.existing && self.local_mode {
+            return;
+        } else if !d.existing {
             let contacts = d.stops.clone();
             if self.start_arrange_batch(world, contacts) {
                 self.arrange_line = None;
@@ -352,22 +1044,82 @@ impl BuildTool {
 
     pub(super) fn line_draw(&self, p: &Painter3d) {
         let Some(d) = self.arrange_line.as_ref() else { return };
-        let lift = Vec3::Z * 0.035;
+        // These are screen overlays. Project the same world coordinates used for picking.
+        for (_, poly, _) in d
+            .cached_paths
+            .iter()
+            .filter(|(id, _, _)| d.saved.as_ref().is_none_or(|line| line.id != *id))
+        {
+            for seg in poly.windows(2) {
+                p.line(seg[0], seg[1], p.pal.ink.gamma_multiply(0.55), 1.);
+            }
+        }
+        // The control polygon explains where to drag without making the bend
+        // handles look like places where an asset will be stamped.
+        if matches!(d.mode, LineMode::Curve | LineMode::Complex | LineMode::Continuous) {
+            let controls = d.points.iter().chain(d.tentative.iter());
+            for (a, b) in controls.clone().zip(controls.skip(1)) {
+                p.line(*a, *b, p.pal.violet_light.gamma_multiply(0.65), 1.);
+            }
+        }
         for seg in d.poly.windows(2) {
-            p.line_cased(seg[0] + lift, seg[1] + lift, p.pal.ink, 1.5);
+            p.line_cased(seg[0], seg[1], p.pal.ink, 1.5);
         }
         if d.valid {
-            for point in &d.stops {
-                p.square(*point + lift, 4., p.pal.success, egui::Stroke::NONE);
+            if !d.existing && self.draft_inventory_input() {
+                for hit in &d.hits {
+                    p.square(hit.point, 4., p.pal.success, egui::Stroke::NONE);
+                }
+            } else {
+                for point in &d.stops {
+                    p.square(*point, 4., p.pal.success, egui::Stroke::NONE);
+                }
             }
         }
         for (i, at) in d.points.iter().enumerate() {
-            p.square(
-                *at + lift,
-                if d.selected == Some(i) { 11. } else { 8. },
-                p.pal.violet_light,
-                egui::Stroke::new(1., p.pal.ink),
-            );
+            let handle = match d.mode {
+                LineMode::Curve | LineMode::Continuous => i % 2 == 1,
+                LineMode::Complex => i == 1 || i == 2,
+                _ => false,
+            };
+            let size = if d.selected == Some(i) { 11. } else { 8. };
+            if handle {
+                p.square(*at, size, p.pal.navy, egui::Stroke::new(1.5, p.pal.violet_light));
+            } else if let Some(pos) = p.cam.project(*at) {
+                p.painter
+                    .circle(pos, size * 0.55, p.pal.violet_light, egui::Stroke::new(1., p.pal.ink));
+            }
+        }
+        if d.mode != LineMode::Legacy {
+            let moving = d.tentative.or_else(|| {
+                let (_, Some(i), _) = d.pressed? else { return None };
+                d.points.get(i).copied()
+            });
+            if let Some(at) = moving
+                && let Some(pos) = p.cam.project(at)
+            {
+                let color = if d.snapped.is_some() { p.pal.success } else { p.pal.ink };
+                p.painter.circle_stroke(pos, 7., egui::Stroke::new(3., p.pal.navy));
+                p.painter.circle_stroke(pos, 7., egui::Stroke::new(1.5, color));
+                if let Some(kind) = d.snapped {
+                    let label = match kind {
+                        LineSnapKind::Endpoint => aurora_i18n::tr!("arrange-line-hit-end"),
+                        LineSnapKind::Node => aurora_i18n::tr!("arrange-line-snap-node"),
+                        LineSnapKind::Path => aurora_i18n::tr!("arrange-line-hit-path"),
+                        LineSnapKind::RightAngle => aurora_i18n::tr!("arrange-line-hit-right"),
+                    };
+                    let origin = pos + egui::vec2(11., -10.);
+                    let font = egui::FontId::proportional(12.);
+                    p.painter.text(
+                        origin + egui::vec2(1., 1.),
+                        egui::Align2::LEFT_BOTTOM,
+                        label,
+                        font.clone(),
+                        p.pal.navy,
+                    );
+                    p.painter.text(origin, egui::Align2::LEFT_BOTTOM, label, font, color);
+                }
+            }
         }
     }
 }
@@ -392,6 +1144,36 @@ mod tests {
         }
         let commands = group.commit_result(&world).unwrap();
         assert!(matches!(&commands[..],[BuildCmd::Transform{updates,..}] if updates.len()==3 && updates.iter().all(|v|v.linked)));
+    }
+
+    #[test]
+    fn arrange_line_slot_frame_preserves_authored_rotation_and_tracks_the_new_tangent() {
+        let hit = |point, normal| SurfaceHit {
+            point,
+            normal,
+            target: None,
+        };
+        let flat = [hit(Vec3::ZERO, Vec3::Z), hit(Vec3::X, Vec3::Z)];
+        let slope = (Vec3::Y + Vec3::Z).normalize();
+        let turned = [hit(Vec3::ZERO, slope), hit(Vec3::Y, slope)];
+        let authored = Quat::from_rotation_x(0.53);
+        let old = slot_frame(flat[0].normal, slot_heading(Vec3::X, true, 0.), true);
+        let relative = old.inverse() * authored;
+        let new = slot_frame(turned[0].normal, slot_heading(Vec3::Y, true, 0.), true);
+        assert!((new * relative * Vec3::X).abs_diff_eq((Vec3::Y - Vec3::Z).normalize(), 0.0001));
+        assert!((new * Vec3::Z).abs_diff_eq(slope, 0.0001));
+        assert!(slot_frame(turned[0].normal, slot_heading(Vec3::Y, false, 0.), false).abs_diff_eq(Quat::IDENTITY, 0.0001));
+    }
+
+    #[test]
+    fn arrange_line_offsets_follow_travel_and_yaw_is_relative_to_selected_facing() {
+        let at = Vec3::new(20., 11., 5.);
+        assert_eq!(lateral_position(at, Vec3::X, 1.5), at + 1.5 * Vec3::Y);
+        assert_eq!(lateral_position(at, Vec3::Y, -1.5), at + 1.5 * Vec3::X);
+        let turned = slot_frame(Vec3::Z, slot_heading(Vec3::Y, true, 90.), false);
+        assert!((turned * Vec3::X).abs_diff_eq(Vec3::NEG_X, 0.0001));
+        let fixed = slot_frame(Vec3::Z, slot_heading(Vec3::Y, false, 90.), false);
+        assert!((fixed * Vec3::X).abs_diff_eq(Vec3::Y, 0.0001));
     }
 
     #[test]

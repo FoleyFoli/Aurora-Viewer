@@ -120,7 +120,9 @@ impl BuildTool {
             self.choose_sample(world, Vec::new());
             return;
         }
-        self.arrange_ready(world);
+        if !self.local_mode || self.arrange_line.is_none() {
+            self.arrange_ready(world);
+        }
         self.object_placer.sources.select_sample(&world.inventory, id);
     }
 
@@ -151,6 +153,7 @@ impl BuildTool {
             .recorded_source(world, id, o.key.region)
             .filter(|i| eligible(world, *i))
         {
+            self.remember_eyedropper_visual(world, id);
             self.use_sample(world, item);
             return;
         }
@@ -183,7 +186,9 @@ impl BuildTool {
             // Reuse a direct inventory identity only for the resident's own root.
             // Other owners' creator/name metadata describes candidates, never an entitlement.
             if props.full && props.owner_id == world.agent_id && o.owner_id == world.agent_id && eligible(world, props.item_id) {
-                self.use_sample(world, props.item_id);
+                let item = props.item_id;
+                self.remember_eyedropper_visual(world, root);
+                self.use_sample(world, item);
             } else {
                 let ids = candidates(world, &props.name, props.creator_id);
                 self.choose_sample(world, ids);
@@ -262,6 +267,10 @@ mod tests {
         tool.arrange_sample_begin(&world);
         tool.arrange_sample_click(&world, Some(child));
         assert_eq!(tool.object_placer.sources.current_item(&world), Some(item));
+        assert_eq!(
+            tool.arrange_visual_source(&world, item).map(|s| s.0),
+            Some(world.objects.get(index).unwrap().full_id)
+        );
         assert!(!tool.arrange_placing());
         assert!(!tool.arrange_sample_busy());
         assert!(tool.staged_placer_root().is_none());
@@ -280,6 +289,7 @@ mod tests {
         tool.arrange_sample_begin(&world);
         tool.arrange_sample_click(&world, Some(index));
         assert!(matches!(&tool.object_placer.sources.sample, Sampler::Choose { matches, .. } if matches == &[item]));
+        assert!(tool.arrange_visual_source(&world, item).is_none());
         assert!(tool.arrange_sample_cancel());
         assert!(tool.object_placer.sources.selected.is_none());
         assert!(!tool.arrange_placing());

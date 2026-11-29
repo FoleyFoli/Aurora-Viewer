@@ -8725,7 +8725,7 @@ impl Backend {
         u.sky_star_pass = [0.0; 4];
         u.studio_aurora = s.studio_aurora;
         // (common.wgsl FEATURE_NO_EMISSIVE)
-        u.features[0] = if self.settings.hdr { 0 } else { 1 };
+        u.features[0] = u32::from(!self.settings.hdr) | (u32::from(f.arrange_contours) << 1);
         // Aurora Weather: the shelter map's slot + 1, 0 when it is not drawn
         // (env.wgsl `rain_shelter_on`)
         u.features[1] = self.rain_shelter_map(f).map_or(0, |(k, _)| k as u32 + 1);

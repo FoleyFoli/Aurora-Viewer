@@ -208,6 +208,7 @@ pub(in crate::build) struct History {
     undo: VecDeque<Entry>,
     redo: VecDeque<Entry>,
     removing: Option<Removing>,
+    brush_deletes: Vec<(Instant, Snapshot)>,
     restoring: Option<Restoring>,
     // A cancelled creation can be delivered after the first timeout.
     // Keep its attribution data until another create makes it ambiguous.
@@ -228,6 +229,11 @@ impl ObjectPlacer {
 }
 
 impl History {
+    pub(super) fn transfer_latest_to(&mut self, destination: &mut History, now: Instant) {
+        if let Some(entry) = self.undo.pop_back() {
+            destination.placed(entry.object, now);
+        }
+    }
     pub(in crate::build) fn busy(&self) -> bool {
         self.removing.is_some() || self.restoring.is_some()
     }
@@ -363,12 +369,16 @@ impl BuildTool {
     }
 
     pub(crate) fn placement_history_shortcut(&mut self, world: &World, direction: EditHistory, now: Instant) {
+        if self.local_mode || self.missing_draft_scope(world) {
+            return;
+        }
         if self.arrange_batch_active()
             || !self.open
             || self.tool != Tool::ObjectPlacer
             || self.object_placer.sources.picker.is_some()
             || self.arrange_sample_busy()
             || self.object_placer.history.busy()
+            || !self.object_placer.history.brush_deletes.is_empty()
         {
             return;
         }
@@ -427,6 +437,7 @@ impl BuildTool {
                     authored_rotation: Quat::IDENTITY,
                     authored_size: target.authored_size,
                     fresh_rez: true,
+                    prepared_scale: None,
                     quotes,
                     shown_size: target.authored_size,
                 },
@@ -445,23 +456,17 @@ impl BuildTool {
         }
     }
 
-    pub(in crate::build) fn remember_placement_delete(&mut self, world: &World, index: usize, now: Instant) {
-        if !self.open || self.tool != Tool::ObjectPlacer || self.object_placer.history.busy() {
-            return;
-        }
-        let Some(o) = world.objects.get(index) else { return };
-        let history = &mut self.object_placer.history;
-        let Some(known) = history
+    fn deleted_placement_snapshot(&self, world: &World, index: usize, now: Instant) -> Option<Snapshot> {
+        let o = world.objects.get(index)?;
+        let history = &self.object_placer.history;
+        let known = history
             .undo
             .iter()
             .rev()
             .chain(history.redo.iter().rev())
-            .find(|e| e.object.root == o.full_id && e.object.agent == world.agent_id && e.object.region == o.key.region)
-        else {
-            return;
-        };
+            .find(|e| e.object.root == o.full_id && e.object.agent == world.agent_id && e.object.region == o.key.region)?;
         if !matching_members(&known.object.members, &members(world, index)) || o.parent_id != 0 {
-            return;
+            return None;
         }
         let mut object = known.object.clone();
         object.capture_root(
@@ -471,7 +476,23 @@ impl BuildTool {
             self.costs.objects.get(&o.full_id).and_then(|c| measured(c.linked_set)),
             now,
         );
-        history.removing = Some(Removing {
+        Some(object)
+    }
+
+    pub(in crate::build) fn remember_brush_delete(&mut self, world: &World, index: usize, now: Instant) {
+        if let Some(object) = self.deleted_placement_snapshot(world, index, now) {
+            self.object_placer.history.brush_deletes.push((now + REPLY_TIMEOUT, object));
+        }
+    }
+
+    pub(in crate::build) fn remember_placement_delete(&mut self, world: &World, index: usize, now: Instant) {
+        if !self.open || self.tool != Tool::ObjectPlacer || self.object_placer.history.busy() {
+            return;
+        }
+        let Some(object) = self.deleted_placement_snapshot(world, index, now) else {
+            return;
+        };
+        self.object_placer.history.removing = Some(Removing {
             entry: Entry {
                 when: now,
                 object,
@@ -485,6 +506,28 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn advance_placement_history(&mut self, world: &World, settings: &BuildSettings, now: Instant) {
+        let mut pending = std::mem::take(&mut self.object_placer.history.brush_deletes);
+        for (expires, object) in pending.drain(..) {
+            if now >= expires
+                || world.teleporting
+                || !self.draft_context_matches(world)
+                || world.main_region != Some(object.region)
+                || world.agent_id != object.agent
+            {
+                continue;
+            }
+            if world.objects.index_of_uuid(&object.root).is_some() {
+                self.object_placer.history.brush_deletes.push((expires, object));
+            } else {
+                self.object_placer.history.record(Entry {
+                    when: now,
+                    object,
+                    placed: false,
+                });
+                self.object_placer.clear_preview_redo();
+                self.object_placer.trim_edit_history();
+            }
+        }
         if let Some((mut stage, until)) = self.object_placer.history.late.take()
             && stage
                 .receipt
@@ -659,6 +702,15 @@ impl BuildTool {
         std::mem::swap(&mut self.object_placer, &mut job.stage);
         std::mem::swap(&mut self.object_placer.parcel, &mut job.stage.parcel);
         if let Some(replacement) = finished {
+            if self.draft_context_matches(world)
+                && world.main_region == Some(job.object.region)
+                && let Some(book) = self.draft_book.as_mut()
+            {
+                let children = replacement.1.iter().filter(|m| m.id != replacement.0).map(|m| m.id).collect();
+                if let Err(e) = book.restore_brush_root(job.object.root, replacement.0, children) {
+                    self.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = e.to_string());
+                }
+            }
             if self.object_placer.history.groups.references(job.object.root)
                 && let Some(keys) = replacement_keys(world, &job.object, replacement.0, &replacement.1)
             {

@@ -21,6 +21,10 @@ fn same(a: Pixel, b: Pixel) -> bool {
 }
 
 impl PlacementAim {
+    pub(super) fn waiting_for_motion_after_camera(&self) -> bool {
+        self.camera_pixel.is_some()
+    }
+
     pub(crate) fn camera_down(&mut self, at: Pixel) {
         self.camera_pixel.get_or_insert(at);
     }

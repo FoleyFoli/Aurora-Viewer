@@ -25,12 +25,12 @@ mod layout;
 mod legacy;
 mod notecards;
 pub use notecards::{loaded as layout_notecard_loaded, saved as layout_notecard_saved};
+mod arrange_brush;
 mod mesh;
 mod name_focus;
 mod object;
 pub(crate) mod particles;
 mod placer;
-mod arrange_brush;
 mod placer_tree;
 mod replace;
 mod second_tab;
@@ -249,6 +249,7 @@ pub struct FloaterState {
     placer_tree: placer_tree::State,
     pub(crate) placement_cycle_keys: [String; 2],
     pub(crate) placement_lock_key: String,
+    pub(crate) placement_offset_key: String,
     pub(crate) placement_scale_requested: bool,
     /// Active presentation, mirrored before input routing (not a preference).
     legacy_window: bool,

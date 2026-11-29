@@ -14,7 +14,7 @@ mod os_events;
 pub mod privacy;
 // Bug report form (disabled, see main.rs):
 // mod report;
-pub(crate) mod software;
+pub(crate) use aurora_software_painter as software;
 mod summary;
 mod threads;
 mod watchdog;

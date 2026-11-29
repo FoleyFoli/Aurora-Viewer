@@ -195,7 +195,7 @@ impl BuildTool {
             CapPurpose::ObjectCost(ids) => {
                 let Ok(v) = result else { return };
                 for id in ids {
-                    if !self.object_placer.accepts_cost_reply(id, tag) {
+                    if !self.object_placer.accepts_cost_reply(id, tag) || !self.draft_accepts_cost(id, tag) || !self.prepare_accepts_cost(id, tag) {
                         continue;
                     }
                     let c = &v[id.to_string().as_str()];

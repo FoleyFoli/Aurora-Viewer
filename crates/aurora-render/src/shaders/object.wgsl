@@ -3231,6 +3231,12 @@ fn fs_selection_mask(in: VsOut) -> @location(0) vec4<f32> {
         let alpha = sample_tex(rec.tex.x, in.uv).a * rec.base_color.a;
         if (rec.base_color.a >= 0.004 && alpha < rec.params.w) { discard; }
     }
+    if ((frame.features.x & FEATURE_ARRANGE_CONTOURS) != 0u && (rec.flags.x & FLAG_ALPHA_BLEND) != 0u) {
+        // Foliage commonly uses blended quads. Their transparent surroundings
+        // must not become a rectangle around the leaves.
+        let alpha = sample_tex(rec.tex.x, in.uv).a * rec.base_color.a;
+        if (alpha < 0.004) { discard; }
+    }
     return vec4<f32>(1.0, 0.0, 0.0, 1.0);
 }
 

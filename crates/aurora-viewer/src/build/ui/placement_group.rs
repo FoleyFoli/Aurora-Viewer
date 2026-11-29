@@ -25,7 +25,11 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
             ui.set_max_width(width);
             let can_scale = tool.group_scale_available(world, std::time::Instant::now());
             let count = tool.placement_group.count();
-            ui.weak(if tool.placement_group.active() { tr!("placer-group-selection-hint") } else { tool.arrange_cursor_hint() });
+            ui.weak(if tool.placement_group.active() {
+                tr!("placer-group-selection-hint")
+            } else {
+                tool.arrange_cursor_hint()
+            });
             widgets::divider(ui, p);
             let mut surface = tool.placement_group_input.surface;
             ui.horizontal_wrapped(|ui| {

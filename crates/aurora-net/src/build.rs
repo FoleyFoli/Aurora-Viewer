@@ -146,6 +146,9 @@ pub enum BuildCmd {
     RezInventory(Box<crate::inventory::rez::RezInventory>),
     /// ObjectDuplicate (offset in region meters; flags FLAGS_CREATE_SELECTED...).
     Duplicate {
+        /// Full identity of a publisher's verified source. Viewer-local metadata,
+        /// omitted from the simulator's ordinary ObjectDuplicate message.
+        placement_source: Option<Uuid>,
         handle: RegionHandle,
         local_ids: Vec<u32>,
         offset: Vec3,

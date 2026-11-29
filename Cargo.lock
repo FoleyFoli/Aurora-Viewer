@@ -712,6 +712,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-software-painter"
+version = "0.1.0"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "aurora-updater"
 version = "0.1.0"
 dependencies = [
@@ -758,6 +765,7 @@ dependencies = [
  "aurora-prim",
  "aurora-proxy",
  "aurora-render",
+ "aurora-software-painter",
  "aurora-updater",
  "aurora-version",
  "aurora-voice",

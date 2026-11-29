@@ -98,6 +98,9 @@ fn ground_ray(world: &World, ray: (Vec3, Vec3), far: f32) -> Option<SurfaceHit> 
 /// Every selected prim is excluded before testing its triangles.
 #[derive(Debug, Default)]
 pub(super) struct GroupSurfaces {
+    // Refreshed from the receipt UUID before Arrange picks. The temporary
+    // cache sample must not become a supporting surface of the local draft.
+    pub(super) sample_root: Option<usize>,
     candidates: Vec<usize>,
     masks: crate::scene::picking::PlacementMasks,
 }
@@ -125,7 +128,7 @@ impl GroupSurfaces {
                 nearest,
                 false,
                 &mut self.candidates,
-                |idx| excluded.contains(&idx),
+                |idx| excluded.contains(&idx) || self.sample_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
                 &mut self.masks,
                 |idx, t, normal| {
                     if t < nearest || (t == nearest && front.is_none_or(|old: SurfaceHit| Some(idx) < old.target)) {
@@ -172,7 +175,7 @@ impl GroupSurfaces {
                 512.,
                 false,
                 &mut self.candidates,
-                |idx| excluded.contains(&idx),
+                |idx| excluded.contains(&idx) || self.sample_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
                 &mut self.masks,
                 |idx, t, normal| {
                     if normal.z <= 0.1 {
