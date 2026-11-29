@@ -305,9 +305,7 @@ impl DayEditorUi {
             sky = frame.sky();
         }
         if let Some(fit) = self.orbit_plot() {
-            let [sun, moon] = fit.rotations(pos);
-            sky.sun_rotation = sun;
-            sky.moon_rotation = moon;
+            sky = fit.sky_at(pos);
         }
         Some((sky, water))
     }
@@ -343,7 +341,7 @@ impl DayEditorUi {
 
     pub fn select_track(&mut self, t: usize) {
         if self.track != t.min(TRACKS - 1) {
-            self.planner.invalidate();
+            self.planner.reset_alignment();
             self.planner.proposed = false;
             self.curve_cache = None;
             if t == TRACK_WATER {

@@ -1,9 +1,10 @@
 // Only the broad, cloudless sky participates in the fast diffuse update.
-// The host supplies the same desaturated, zero-ambient frame as its dedicated
-// irradiance capture. Celestial textures/stars stay in the captured residual.
+// The host supplies the same sky table as the dedicated irradiance capture.
+// Both exclude surface ambient. Celestial textures and stars stay in the residual.
 struct DiffuseSkyFrame {
     sky_light: vec4<f32>, sky_sunlight: vec4<f32>, sky_blue_horizon: vec4<f32>, sky_blue_density: vec4<f32>,
     sky_glow: vec4<f32>, sky_misc: vec4<f32>, sky_ambient: vec4<f32>,
+    clear_air: ClearAir,
 };
 @group(0) @binding(0) var<uniform> frame: DiffuseSkyFrame;
 fn enhanced_eep() -> bool { return true; }

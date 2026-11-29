@@ -105,9 +105,49 @@ fn atmos_eval(dir: vec3<f32>, for_clouds: bool) -> Atmos {
     return a;
 }
 
+// The table is solar-relative, linear, and excludes the two direct emitters.
+// CPU integration is shared by all views of the evaluated native sky.
+struct ClearAir {
+    samples: array<array<vec4<f32>,11>,9>,
+    source: vec4<f32>,
+};
+fn clear_air_active() -> bool {
+    return enhanced_eep() && frame.clear_air.source.w > 0.5;
+}
+fn clear_air_row(row:u32, x:u32, fx:f32, ray_phase:f32, dust_phase:f32, ambient:vec3<f32>) -> vec3<f32> {
+    let ray = mix(frame.clear_air.samples[row][x].rgb, frame.clear_air.samples[row][x+1u].rgb, fx);
+    let dust = mix(frame.clear_air.samples[row][x+5u].rgb, frame.clear_air.samples[row][x+6u].rgb, fx);
+    return frame.clear_air.source.rgb*(ray*ray_phase + dust*dust_phase) + frame.clear_air.samples[row][10u].rgb*ambient;
+}
+fn clear_air_radiance(dir:vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let sun = frame.sky_light.xyz;
+    // Below eye level continue the horizon colour behind the actual water or
+    // terrain silhouette. There is no screen-space horizon clipping plane.
+    let e = sqrt(clamp(d.z,0.0,1.0))*8.0;
+    let y = min(u32(e),7u);
+    let planar = length(d.xy)*length(sun.xy);
+    let az = 2.0 + 2.0*clamp(dot(d.xy,sun.xy)/max(planar,1e-8),-1.0,1.0);
+    let x = min(u32(az),3u);
+    let fx = az-f32(x);
+    let cosine = clamp(dot(d,sun),-1.0,1.0);
+    // Rayleigh phase relative to the spherical mean; the artistic forward
+    // aerosol lobe retains EEP's authored glow radius and focus.
+    let ray_phase = 0.75*(1.0+cosine*cosine);
+    let glow = pow(max((1.0-cosine)*max(frame.sky_glow.x,0.0),0.001),frame.sky_glow.z);
+    let dust_phase = 0.40 + 0.75*min(glow,12.0);
+    let a = clamp(frame.sky_ambient.rgb,vec3<f32>(0.0),vec3<f32>(8.0));
+    let ambient = select(pow((a+0.055)/1.055,vec3<f32>(2.4)),a/12.92,a<=vec3<f32>(0.04045));
+    let radiance = mix(clear_air_row(y,x,fx,ray_phase,dust_phase,ambient),
+               clear_air_row(y+1u,x,fx,ray_phase,dust_phase,ambient),e-f32(y));
+    // Same ceiling as the visible legacy disc/cloud compositor (sRGB 5).
+    return min(radiance, vec3<f32>(42.96599571));
+}
+
 /// Common linear HDR conversion for the broad EEP sky. Textured bodies and
 /// atmospheric optics are composited separately in env.wgsl's visible sky.
 fn atmosphere_radiance(dir: vec3<f32>, scale: f32) -> vec3<f32> {
+    if (clear_air_active()) { return clear_air_radiance(dir)*scale; }
     let a = atmos_eval(dir, false);
     let c = clamp(a.color * 2.0, vec3<f32>(0.0), vec3<f32>(5.0));
     let lo = c / 12.92;

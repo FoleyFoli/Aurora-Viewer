@@ -135,6 +135,7 @@ struct Frame {
     snow_stamp_z: array<vec4<f32>, 4>, // the soles' heights of snow_stamps (m), four to a vec4
     snow_far: vec4<f32>,        // x how far the snow lying is drawn (m), whatever falls (while it snows and while it melts); yzw unused
     curvature: vec4<f32>,       // planet curvature (apply_curvature): xy the main camera (region m), z 1 / 2R (0: flat), w void water extent
+    clear_air: ClearAir,
     celestial_axis: array<vec4<f32>, 2>,      // axis, angular radius
     celestial_beam: array<vec4<f32>, 2>,      // linear EEP beam, centre elevation
     celestial_radiance: array<vec4<f32>, 2>,  // w: solar index in [0], shadow slot + 1 in [1]
@@ -1308,7 +1309,7 @@ fn water_scene_lit(col:vec3<f32>,own:vec3<f32>,world_pos:vec3<f32>)->vec3<f32> {
 }
 
 fn apply_air_fog(col:vec3<f32>,world_pos:vec3<f32>)->vec3<f32> {
-    if (frame.sky_ll.x < 0.5) {
+    if (frame.sky_ll.x < 0.5 || clear_air_active()) {
         // a sky with a reflection probe ambiance: hazeF.glsl, as its surfaces
         // are lit by softenLightF's non-classic branch (env.rs)
         return ll_haze(col, ll_atmos(world_pos - frame.camera_pos.xyz));
@@ -2892,8 +2893,46 @@ struct LLAtmos {
     atten: vec3<f32>,
 };
 
+// Exact mean of an exponential between the two heights of a short scene
+// ray, with the midpoint limit for near-horizontal paths. Distances are
+// viewer metres. The EEP Distance Multiplier controls only scene haze.
+fn clear_air_mean_density(h0:f32,h1:f32,scale:f32) -> f32 {
+    let dz = abs(h1-h0)/scale;
+    if (dz < 0.01) { return exp(-0.5*(h0+h1)/scale); }
+    return exp(-min(h0,h1)/scale)*(1.0-exp(-dz))/dz;
+}
+fn clear_air_transmission(rel:vec3<f32>, eye_height:f32) -> vec3<f32> {
+    let path = length(rel)*max(frame.sky_ll.y,0.0);
+    if (path <= 0.0) { return vec3<f32>(1.0); }
+    let h0 = max(eye_height,0.0);
+    let h1 = max(eye_height+rel.z,0.0);
+    // Use the same native vertical column and species as ClearAir::from_eep.
+    // Compress optical distance to Windlight region scale (its default
+    // column is 1605 m, compared with an 8000 m molecular scale height).
+    let column = max(frame.sky_glow.w,0.0);
+    let molecular = clamp(frame.sky_blue_density.rgb*column*frame.sky_ambient.w,vec3<f32>(0.0),vec3<f32>(32.0));
+    let aerosol = clamp(frame.sky_blue_density.w*column*frame.sky_ambient.w*0.12,0.0,32.0);
+    let mol_density = molecular*(clear_air_mean_density(h0,h1,8000.0)/8000.0);
+    let aer_density = aerosol*(clear_air_mean_density(h0,h1,1200.0)/1200.0);
+    return exp(-(mol_density + aer_density)*(path*(8000.0/1605.0)));
+}
+fn clear_air_surface(rel:vec3<f32>) -> LLAtmos {
+    var a:LLAtmos;
+    a.sunlit = frame.sky_obj_light.rgb;
+    let amb = frame.sky_ambient.rgb;
+    let fill = max(amb + max(vec3<f32>(0.0),vec3<f32>(1.0)-amb)*frame.sky_sunlight.w*0.5,vec3<f32>(0.0));
+    a.amblit = select(pow(fill,vec3<f32>(0.9))*0.57,fill*0.7,colored_sky_ambient());
+    a.atten = clear_air_transmission(rel,frame.camera_pos.z-frame.params.y);
+    a.additive = vec3<f32>(0.0);
+    if (any(a.atten < vec3<f32>(1.0))) {
+        a.additive = clear_air_radiance(rel)*frame.sky_cloud_pd2.w*(vec3<f32>(1.0)-a.atten);
+    }
+    return a;
+}
+
 // calcAtmosphericVars: `rel` = point minus camera (world, z up).
 fn ll_atmos(rel_in: vec3<f32>) -> LLAtmos {
+    if (clear_air_active()) { return clear_air_surface(rel_in); }
     let haze_light = select(frame.sun_dir.xyz, frame.sky_light.xyz, enhanced_eep());
     return ll_atmos_core(rel_in, vec3<f32>(0.0, 0.0, 1.0), frame.sky_light.xyz, haze_light);
 }
@@ -2906,6 +2945,7 @@ fn ll_atmos(rel_in: vec3<f32>) -> LLAtmos {
 // world-space ll_atmos put a second sun on the sea (the Legacy Viewer shows
 // none). `rel_world` = point minus camera (world, z up).
 fn ll_atmos_eye(rel_world: vec3<f32>) -> LLAtmos {
+    if (clear_air_active()) { return clear_air_surface(rel_world); }
     let forward = normalize((frame.inv_view_proj_rot * vec4<f32>(0.0, 0.0, 0.5, 1.0)).xyz);
     let up = normalize(frame.cam_up.xyz - forward * dot(frame.cam_up.xyz, forward));
     let right = cross(forward, up);
@@ -2999,6 +3039,7 @@ fn ll_ambient_lighting(n: vec3<f32>) -> f32 {
 
 // hazeF.glsl applied to a lit color.
 fn ll_haze(col: vec3<f32>, a: LLAtmos) -> vec3<f32> {
+    if (clear_air_active()) { return col*a.atten + a.additive; }
     return col * a.atten + srgb_to_linear(a.additive * 2.0) * frame.sky_cloud_pd2.w;
 }
 

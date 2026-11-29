@@ -1,20 +1,39 @@
 //! Local authoring and preview of an ordinary EEP sky track.
 use super::{DayAction, DayEditorUi, Palette, TRACK_WATER, key_actions, timeline, widgets};
-use crate::world::env_day_edit::orbit_planner::{FitError, MINUTES, MoonOrbit, OrbitFit, Timing};
+use crate::world::env_day_edit::orbit_planner::{FitError, LightingChannels, MINUTES, MoonOrbit, OrbitFit, Timing};
 use aurora_i18n::tr;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlanRequest {
+    track: usize,
+    timing: Timing,
+    can_copy: bool,
+    channels: LightingChannels,
+    original_times: Option<[i32; 4]>,
+}
 
 #[derive(Default)]
 pub(super) struct Planner {
     pub(super) open: bool,
     pub(super) proposed: bool,
     timing: Timing,
-    cached: Option<(usize, Timing, bool)>,
+    channels: LightingChannels,
+    original_times: Option<[i32; 4]>,
+    measured_original: Option<Option<[i32; 4]>>,
+    cached: Option<PlanRequest>,
     fit: Option<Result<OrbitFit, FitError>>,
 }
 impl Planner {
     pub(super) fn invalidate(&mut self) {
         self.cached = None;
         self.fit = None;
+        self.measured_original = None;
+    }
+
+    pub(super) fn reset_alignment(&mut self) {
+        self.channels = LightingChannels::default();
+        self.original_times = None;
+        self.invalidate();
     }
 }
 
@@ -45,16 +64,34 @@ impl DayEditorUi {
             return;
         }
         self.rendered();
-        let key = (self.track, self.planner.timing, self.rights.copy);
-        if self.planner.cached == Some(key) {
+        let request = PlanRequest {
+            track: self.track,
+            timing: self.planner.timing,
+            can_copy: self.rights.copy,
+            channels: self.planner.channels,
+            original_times: self.planner.original_times,
+        };
+        if self.planner.cached == Some(request) {
             return;
         }
-        self.planner.fit = self.doc.as_ref().map(|doc| doc.plan_orbit(key.0, key.1, key.2));
-        self.planner.cached = Some(key);
+        self.planner.fit = self.doc.as_ref().map(|doc| {
+            if request.channels.lighting || request.channels.stars {
+                doc.plan_aligned_orbit(
+                    request.track,
+                    request.timing,
+                    request.can_copy,
+                    request.channels,
+                    request.original_times,
+                )
+            } else {
+                doc.plan_orbit(request.track, request.timing, request.can_copy)
+            }
+        });
+        self.planner.cached = Some(request);
         self.curve_cache = None;
     }
     pub(super) fn orbit_plot(&self) -> Option<&OrbitFit> {
-        if !(self.planner.open && self.planner.proposed && self.planner.cached.is_some_and(|k| k.0 == self.track)) {
+        if !(self.planner.open && self.planner.proposed && self.planner.cached.is_some_and(|r| r.track == self.track)) {
             return None;
         }
         self.planner.fit.as_ref()?.as_ref().ok()
@@ -74,7 +111,6 @@ impl DayEditorUi {
         let before = self.planner.timing;
         self.planner.timing.drag_handle(index, (pos * MINUTES as f32).round() as i32);
         if before != self.planner.timing {
-            self.planner.invalidate();
             self.ensure_orbit();
         }
     }
@@ -121,9 +157,67 @@ impl DayEditorUi {
             }
         });
     }
+    fn appearance_controls(&mut self, ui: &mut egui::Ui, channels: &mut LightingChannels, original_times: &mut Option<[i32; 4]>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!("ui-orbit-align"));
+            ui.checkbox(&mut channels.lighting, tr!("ui-orbit-align-light"))
+                .on_hover_text(tr!("ui-orbit-align-light-help"));
+            ui.checkbox(&mut channels.stars, tr!("ui-environment-star-brightness"))
+                .on_hover_text(tr!("ui-orbit-align-stars-help"));
+        });
+        if channels.lighting || channels.stars {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr!("ui-orbit-align-events"));
+                let mut scope = (channels.dawn, channels.dusk);
+                for (events, label) in [
+                    ((true, true), tr!("ui-orbit-align-both")),
+                    ((true, false), tr!("ui-orbit-align-dawn")),
+                    ((false, true), tr!("ui-orbit-align-dusk")),
+                ] {
+                    ui.selectable_value(&mut scope, events, label);
+                }
+                (channels.dawn, channels.dusk) = scope;
+            });
+            ui.collapsing(tr!("ui-orbit-align-original"), |ui| {
+                let measured = *self.planner.measured_original.get_or_insert_with(|| {
+                    self.doc
+                        .as_ref()?
+                        .lighting_events(self.track)
+                        .map(|events| events.map(|time| (time * MINUTES as f32).round() as i32 % MINUTES))
+                });
+                let mut manual = original_times.is_some();
+                if ui.checkbox(&mut manual, tr!("ui-orbit-align-manual")).changed() {
+                    *original_times = manual.then(|| measured.unwrap_or([300, 360, 1080, 1140]));
+                }
+                let times = original_times.or(measured);
+                if let Some(mut times) = times {
+                    egui::Grid::new("day-orbit-original-times")
+                        .num_columns(2)
+                        .spacing([12., 3.])
+                        .show(ui, |ui| {
+                            for (i, minute) in times.iter_mut().enumerate() {
+                                ui.label(event_label(i));
+                                if manual {
+                                    clock_field(ui, minute);
+                                } else {
+                                    ui.monospace(timeline::clock(*minute as f32 / MINUTES as f32));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if manual {
+                        *original_times = Some(times);
+                    }
+                }
+            });
+        }
+    }
+
     pub(super) fn planner_controls(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Vec<DayAction>) {
         let edit = self.rights.modify && self.saving.is_none() && self.doc.as_ref().is_some_and(|d| !d.tracks[self.track].is_empty());
         let mut timing = self.planner.timing;
+        let mut channels = self.planner.channels;
+        let mut original_times = self.planner.original_times;
         ui.add_enabled_ui(edit, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr!("ui-orbit-schedule"));
@@ -178,9 +272,12 @@ impl DayEditorUi {
                     });
                 ui.end_row();
             });
+            self.appearance_controls(ui, &mut channels, &mut original_times);
         });
-        if timing != self.planner.timing {
+        if timing != self.planner.timing || channels != self.planner.channels || original_times != self.planner.original_times {
             self.planner.timing = timing;
+            self.planner.channels = channels;
+            self.planner.original_times = original_times;
             self.planner.proposed = true;
             self.ensure_orbit();
             self.stage_change(out);
@@ -199,6 +296,11 @@ impl DayEditorUi {
                 ));
                 if !fit.valid {
                     ui.colored_label(p.danger, tr!("ui-orbit-fit-poor"));
+                }
+                if let Some(error) = fit.lighting_error {
+                    let text = tr!("ui-orbit-align-error", percent = format!("{:.1}", error * 100.));
+                    ui.colored_label(if error > 0.10 { p.amber } else { p.muted }, text)
+                        .on_hover_text(tr!("ui-orbit-align-error-help"));
                 }
                 ui.collapsing(tr!("ui-orbit-crossings"), |ui| {
                     egui::Grid::new("day-orbit-fit-crossings").show(ui, |ui| {
@@ -220,7 +322,10 @@ impl DayEditorUi {
                     FitError::Empty => tr!("ui-orbit-empty"),
                     FitError::KeyLimit => tr!("ui-orbit-limit"),
                     FitError::Midnight => tr!("ui-orbit-midnight"),
+                    FitError::Restricted if channels.lighting || channels.stars => tr!("ui-orbit-align-restricted"),
                     FitError::Restricted => tr!("ui-orbit-restricted"),
+                    FitError::AmbiguousLighting => tr!("ui-orbit-align-ambiguous"),
+                    FitError::LightingOverlap => tr!("ui-orbit-align-overlap"),
                     FitError::Crowded => tr!("ui-orbit-crowded"),
                     FitError::Timing => tr!("ui-orbit-fit-poor"),
                 };
@@ -229,13 +334,18 @@ impl DayEditorUi {
             None => {}
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(can_apply, egui::Button::new(tr!("ui-orbit-apply"))).clicked()
+            let apply = if channels.lighting || channels.stars {
+                tr!("ui-orbit-apply-aligned")
+            } else {
+                tr!("ui-orbit-apply")
+            };
+            if ui.add_enabled(can_apply, egui::Button::new(apply)).clicked()
                 && let Some(Ok(fit)) = self.planner.fit.take()
             {
                 self.remember_track();
                 self.doc.as_mut().expect("the fitted day is open").tracks[self.track] = fit.keys;
                 self.planner.proposed = false;
-                self.planner.invalidate();
+                self.planner.reset_alignment();
                 self.frame_key = None;
                 self.set_pos(self.pos);
                 self.changed(out);
@@ -245,9 +355,13 @@ impl DayEditorUi {
                 .clicked()
             {
                 self.planner.proposed = false;
+                self.planner.reset_alignment();
                 self.undo_track(out);
             }
         });
+        if !self.planner.proposed || self.orbit_plot().is_some() {
+            ui.collapsing(tr!("ui-orbit-inspect"), |ui| self.transition(ui, p, out));
+        }
         self.horizon_study(ui, p);
     }
 }
@@ -260,6 +374,16 @@ mod tests {
     use crate::world::{env_day_edit::DayDoc, env_edit::Rights};
     use std::collections::HashMap;
 
+    fn click(ui: &mut PickerUi, editor: &mut DayEditorUi, label: &str) {
+        let inv = Inventory::default();
+        let images = HashMap::new();
+        let mut draw = |ctx: &egui::Context, p: &Palette| {
+            editor.show(ctx, p, &inv, &images, EditorAccess::default(), true);
+        };
+        ui.settle(&mut draw);
+        ui.click(label, &mut draw);
+    }
+
     #[test]
     fn orbit_preview_is_local_until_applying_then_undo_restores_the_day() {
         let mut editor = DayEditorUi::default();
@@ -268,32 +392,85 @@ mod tests {
         let source = editor.doc.as_ref().unwrap().to_asset();
         let original_sun = editor.shown().unwrap().0.sun_direction();
         let mut ui = PickerUi::new();
-        let inv = Inventory::default();
-        let images = HashMap::new();
-        let mut click = |label: &str, editor: &mut DayEditorUi| {
-            let mut draw = |ctx: &egui::Context, p: &Palette| {
-                editor.show(ctx, p, &inv, &images, EditorAccess::default(), true);
-            };
-            ui.settle(&mut draw);
-            ui.click(label, &mut draw);
-        };
-        click(tr!("ui-orbit-planner"), &mut editor);
-        click(tr!("ui-orbit-80"), &mut editor);
+        click(&mut ui, &mut editor, tr!("ui-orbit-planner"));
+        click(&mut ui, &mut editor, tr!("ui-orbit-80"));
         assert!(editor.planner.proposed);
         let predicted = editor.shown().unwrap().0.sun_direction();
         assert!(predicted.distance(original_sun) > 0.1);
         assert_eq!(editor.doc.as_ref().unwrap().to_asset(), source);
         assert!(editor.undo.is_empty() && !editor.dirty);
-        click(tr!("ui-orbit-current"), &mut editor);
+        click(&mut ui, &mut editor, tr!("ui-orbit-current"));
         assert_eq!(editor.shown().unwrap().0.sun_direction(), original_sun);
-        click(tr!("ui-orbit-proposed"), &mut editor);
+        click(&mut ui, &mut editor, tr!("ui-orbit-proposed"));
         assert_eq!(editor.shown().unwrap().0.sun_direction(), predicted);
-        click(tr!("ui-orbit-apply"), &mut editor);
+        click(&mut ui, &mut editor, tr!("ui-orbit-apply"));
         assert!(!editor.planner.proposed && editor.dirty);
         assert!(editor.shown().unwrap().0.sun_direction().distance(predicted) < 1e-5);
         assert_ne!(editor.doc.as_ref().unwrap().to_asset(), source);
-        click(tr!("ui-eep-day-undo"), &mut editor);
+        click(&mut ui, &mut editor, tr!("ui-eep-day-undo"));
         assert_eq!(editor.doc.as_ref().unwrap().to_asset(), source);
         assert_eq!(editor.shown().unwrap().0.sun_direction(), original_sun);
+    }
+
+    #[test]
+    fn aligned_lighting_can_be_previewed_then_saved_or_undone() {
+        let mut editor = DayEditorUi::default();
+        editor.start(DayDoc::temperate_equinox(), None, Rights::FREE);
+        // Proposed sunset for a day with 80% daylight, after the reference sunset.
+        editor.set_pos(0.9);
+        let before = editor.doc.as_ref().unwrap().to_asset();
+        let original = editor.shown().unwrap().0;
+        let mut ui = PickerUi::new();
+        click(&mut ui, &mut editor, tr!("ui-orbit-planner"));
+        click(&mut ui, &mut editor, tr!("ui-orbit-80"));
+        assert!(editor.shown().unwrap().0.sunlight.abs_diff_eq(original.sunlight, 1e-5));
+        click(&mut ui, &mut editor, tr!("ui-orbit-align-light"));
+        click(&mut ui, &mut editor, tr!("ui-orbit-align-dusk"));
+        assert!(editor.planner.channels.lighting && !editor.planner.channels.stars);
+        assert!(!editor.planner.channels.dawn && editor.planner.channels.dusk);
+        let light = editor.shown().unwrap().0;
+        assert!(light.sunlight.distance(original.sunlight) > 0.01);
+        assert!((light.star_brightness - original.star_brightness).abs() < 1e-4);
+        click(&mut ui, &mut editor, tr!("ui-environment-star-brightness"));
+        let preview = editor.shown().unwrap().0;
+        assert!((preview.star_brightness - original.star_brightness).abs() > 1.);
+        assert!(editor.undo.is_empty() && !editor.dirty);
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), before);
+        click(&mut ui, &mut editor, tr!("ui-orbit-current"));
+        assert_eq!(editor.shown().unwrap().0, original);
+        click(&mut ui, &mut editor, tr!("ui-orbit-proposed"));
+        assert_eq!(editor.shown().unwrap().0, preview);
+        click(&mut ui, &mut editor, tr!("ui-orbit-apply-aligned"));
+        assert_eq!(editor.undo.len(), 1);
+        let saved = aurora_llsd::to_xml(&editor.doc.as_ref().unwrap().to_llsd());
+        let reopened = DayDoc::from_asset(&saved).unwrap().day().sky_at(0.9, 0);
+        assert!(reopened.sunlight.abs_diff_eq(preview.sunlight, 1e-5));
+        assert!(reopened.sun_direction().abs_diff_eq(preview.sun_direction(), 1e-5));
+        assert!((reopened.star_brightness - preview.star_brightness).abs() < 1e-4);
+        click(&mut ui, &mut editor, tr!("ui-eep-day-undo"));
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), before);
+    }
+
+    #[test]
+    fn fixed_original_sun_can_use_explicit_appearance_anchors() {
+        let mut doc = DayDoc::temperate_equinox();
+        let rotation = doc.tracks[1][0].1["sun_rotation"].clone();
+        for (_, key) in &mut doc.tracks[1] {
+            if let aurora_llsd::Llsd::Map(m) = key {
+                m.insert("sun_rotation".into(), rotation.clone());
+            }
+        }
+        let mut editor = DayEditorUi::default();
+        editor.start(doc, None, Rights::FREE);
+        let source = editor.doc.as_ref().unwrap().to_asset();
+        let mut ui = PickerUi::new();
+        click(&mut ui, &mut editor, tr!("ui-orbit-planner"));
+        click(&mut ui, &mut editor, tr!("ui-orbit-align-light"));
+        assert!(matches!(editor.planner.fit, Some(Err(FitError::AmbiguousLighting))));
+        click(&mut ui, &mut editor, tr!("ui-orbit-align-original"));
+        click(&mut ui, &mut editor, tr!("ui-orbit-align-manual"));
+        assert_eq!(editor.planner.original_times, Some([300, 360, 1080, 1140]));
+        assert!(editor.orbit_plot().is_some_and(|fit| fit.valid));
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), source);
     }
 }

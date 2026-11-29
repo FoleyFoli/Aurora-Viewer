@@ -1,5 +1,6 @@
 //! Bake an ordered solar orbit into native EEP rotations. Nothing in the planner's
 //! timing model is serialized. Every fit is measured using the saved keys' SLERP.
+mod lighting;
 use super::{DayDoc, INCREMENT, MAX_FRAMES, OVERLAP, TRACK_GROUND, TRACKS, loop_distance, sky_tools::interval};
 use crate::world::{
     eep::SkyFrame,
@@ -7,6 +8,8 @@ use crate::world::{
 };
 use aurora_llsd::Llsd;
 use glam::{Quat, Vec3};
+pub use lighting::LightingChannels;
+use lighting::{LightingCurve, events_for};
 
 pub const MINUTES: i32 = 1440;
 const PEAK: f64 = 48.0;
@@ -106,6 +109,8 @@ pub enum FitError {
     Restricted,
     Crowded,
     Timing,
+    AmbiguousLighting,
+    LightingOverlap,
 }
 
 struct Phase {
@@ -224,21 +229,37 @@ fn held(map: &Llsd) -> Llsd {
 pub struct OrbitFit {
     pub keys: Vec<(f32, Llsd)>,
     pub added: Vec<f32>,
-    rotations: Vec<(f32, [Quat; 2])>,
+    frames: Vec<(f32, SkyFrame)>,
+    /// Maximum selected-channel error as a fraction of its authored range.
+    pub lighting_error: Option<f32>,
     pub measured: [Option<f32>; 4],
     pub valid: bool,
 }
 impl OrbitFit {
+    pub fn sky_keys(&self) -> &[(f32, SkyFrame)] {
+        &self.frames
+    }
+    pub fn sky_at(&self, t: f32) -> SkyFrame {
+        let (a, b, w) = interval(&self.frames, t).expect("a fitted orbit has keys");
+        self.frames[a].1.lerp(&self.frames[b].1, w)
+    }
     pub fn rotations(&self, t: f32) -> [Quat; 2] {
-        let (a, b, w) = interval(&self.rotations, t).expect("a fitted orbit has keys");
-        std::array::from_fn(|i| self.rotations[a].1[i].slerp(self.rotations[b].1[i], w))
+        let (a, b, w) = interval(&self.frames, t).expect("a fitted orbit has keys");
+        let (a, b) = (&self.frames[a].1, &self.frames[b].1);
+        [a.sun_rotation.slerp(b.sun_rotation, w), a.moon_rotation.slerp(b.moon_rotation, w)]
     }
     pub fn directions(&self, t: f32) -> [Vec3; 2] {
         self.rotations(t).map(|q| (q * Vec3::X).normalize_or(Vec3::Z))
     }
 }
 
-fn support_times(source: &[(f32, Llsd)], blocked: &[bool], phase: &Phase, events: [f32; 4]) -> Vec<(f32, f64)> {
+fn support_times(
+    source: &[(f32, Llsd)],
+    blocked: &[bool],
+    phase: &Phase,
+    events: [f32; 4],
+    lighting: Option<&LightingCurve>,
+) -> Vec<(f32, f64)> {
     let mut times: Vec<_> = source.iter().map(|(t, _)| (*t, phase.at(*t))).collect();
     let candidates: Vec<_> = (0..200)
         .map(|i| i as f32 * INCREMENT)
@@ -288,6 +309,9 @@ fn support_times(source: &[(f32, Llsd)], blocked: &[bool], phase: &Phase, events
         }
         let Some(t) = best else { break };
         insert(t, &mut times);
+    }
+    if let Some(curve) = lighting {
+        curve.refine(&mut times, source, &candidates, phase, events);
     }
     times
 }
@@ -345,7 +369,32 @@ fn solve(times: &[(f32, f64)], phase: &Phase, events: [f32; 4]) -> Option<Vec<f6
 }
 
 impl DayDoc {
+    pub fn lighting_events(&self, track: usize) -> Option<[f32; 4]> {
+        if !(TRACK_GROUND..TRACKS).contains(&track) {
+            return None;
+        }
+        let source = &self.tracks[track];
+        if source.is_empty() || (source.first()?.0 == 0. && source.last()?.0 == 1.) {
+            return None;
+        }
+        let frames: Vec<_> = source
+            .iter()
+            .map(|(t, k)| Some((*t, SettingsDoc::from_llsd(k.clone())?.sky())))
+            .collect::<Option<_>>()?;
+        events_for(&frames)
+    }
     pub fn plan_orbit(&self, track: usize, t: Timing, allow_copy: bool) -> Result<OrbitFit, FitError> {
+        self.plan_aligned_orbit(track, t, allow_copy, LightingChannels::default(), None)
+    }
+
+    pub fn plan_aligned_orbit(
+        &self,
+        track: usize,
+        t: Timing,
+        allow_copy: bool,
+        channels: LightingChannels,
+        source_events: Option<[i32; 4]>,
+    ) -> Result<OrbitFit, FitError> {
         if !(TRACK_GROUND..TRACKS).contains(&track) || self.tracks[track].is_empty() {
             return Err(FitError::Empty);
         }
@@ -366,6 +415,19 @@ impl DayDoc {
             .iter()
             .map(|k| SettingsDoc::from_llsd(k.1.clone()).map(|d| d.sky()).ok_or(FitError::Empty))
             .collect::<Result<_, _>>()?;
+        let lighting = if (channels.lighting || channels.stars) && (channels.dawn || channels.dusk) {
+            // Retiming copies the existing authored values into other keys.
+            if !allow_copy
+                || !Rights::from_flags(self.flags()).copy
+                || source.iter().any(|(_, k)| !Rights::from_flags(k["flags"].as_u32()).copy)
+            {
+                return Err(FitError::Restricted);
+            }
+            let timed: Vec<_> = source.iter().zip(&frames).map(|((t, _), sky)| (*t, *sky)).collect();
+            Some(LightingCurve::new(&timed, t, channels, source_events)?)
+        } else {
+            None
+        };
         let signature: Vec<_> = source.iter().map(|k| held(&k.1)).collect();
         let blocked: Vec<_> = (0..source.len())
             .map(|i| {
@@ -377,12 +439,13 @@ impl DayDoc {
             .collect();
         let phase = Phase::new(t);
         let events = t.events();
-        let times = support_times(source, &blocked, &phase, events);
+        let times = support_times(source, &blocked, &phase, events, lighting.as_ref());
         let angles = solve(&times, &phase, events).ok_or(FitError::Crowded)?;
         let mut fit = OrbitFit {
             keys: vec![],
             added: vec![],
-            rotations: vec![],
+            frames: vec![],
+            lighting_error: None,
             measured: [None; 4],
             valid: false,
         };
@@ -392,6 +455,19 @@ impl DayDoc {
             let mut frame = SettingsDoc::from_llsd(source[a].1.clone()).ok_or(FitError::Empty)?;
             let before = frames[a];
             let mut after = if original { before } else { before.lerp(&frames[b], w) };
+            if let Some(curve) = &lighting
+                && curve.assign(time, &mut after)
+                && Rights::from_flags(self.flags() | frame.flags()).transfer
+            {
+                // A key can later be saved as a standalone sky. Preserve its
+                // own transfer rights without importing no-transfer source
+                // values into a key with looser rights.
+                let (left, right, mix) = interval(source, curve.original_time(time)).unwrap();
+                let blocked = |i: usize| !Rights::from_flags(source[i].1["flags"].as_u32()).transfer;
+                if (mix < 1. && blocked(left)) || (mix > 0. && blocked(right)) {
+                    return Err(FitError::Restricted);
+                }
+            }
             after.sun_rotation = attitude(angle);
             after.moon_rotation = match t.moon {
                 MoonOrbit::Keep => after.moon_rotation,
@@ -409,10 +485,11 @@ impl DayDoc {
             // Decode the serialized data used by other EEP viewers for the
             // validation and the preview, including native quaternion defaults.
             let saved = SettingsDoc::from_llsd(map.clone()).ok_or(FitError::Empty)?.sky();
-            fit.rotations.push((time, [saved.sun_rotation, saved.moon_rotation]));
+            fit.frames.push((time, saved));
             fit.keys.push((time, map));
         }
-        let (crossings, count) = measure(&fit.rotations, |p| fit.directions(p)[0].z);
+        fit.lighting_error = lighting.map(|curve| curve.playback_error(&fit.frames));
+        let (crossings, count) = measure(&fit.frames);
         fit.measured = crossings;
         fit.valid = count == [1; 4]
             && crossings
@@ -425,26 +502,39 @@ impl DayDoc {
 
 // Include all native keys and extrema. A short span between two existing keys
 // can cross a threshold twice even when its two endpoints are on the same side.
-fn measure(keys: &[(f32, [Quat; 2])], altitude_z: impl Fn(f32) -> f32) -> ([Option<f32>; 4], [usize; 4]) {
-    let mut samples = (0..=720).map(|i| i as f32 / 720.).collect::<Vec<_>>();
-    let phase = |q: Quat| {
-        let p = q * Vec3::X;
-        (p.z / (PEAK as f32).to_radians().sin()).atan2(p.x).to_degrees().rem_euclid(360.)
+fn measure(keys: &[(f32, SkyFrame)]) -> ([Option<f32>; 4], [usize; 4]) {
+    let altitude_z = |p: f32| {
+        let (a, b, w) = interval(keys, p).expect("sky track contains keys");
+        (keys[a].1.sun_rotation.slerp(keys[b].1.sun_rotation, w) * Vec3::X)
+            .normalize_or(Vec3::Z)
+            .z
     };
+    let mut samples = (0..=720).map(|i| i as f32 / 720.).collect::<Vec<_>>();
     for i in 0..keys.len() {
-        let (t0, q0) = keys[i];
-        let (mut t1, q1) = keys[(i + 1) % keys.len()];
+        let (t0, s0) = keys[i];
+        let (mut t1, s1) = keys[(i + 1) % keys.len()];
         if t1 <= t0 {
             t1 += 1.;
         }
-        let a = phase(q0[0]);
-        let span = (phase(q1[0]) - a).rem_euclid(360.);
         samples.push(t0);
-        for extremum in [90., 270.] {
-            let d = (extremum - a).rem_euclid(360.);
-            if (0.0..span).contains(&d) {
-                samples.push((t0 + (t1 - t0) * d / span).rem_euclid(1.));
-            }
+        let mut delta = (s1.sun_rotation * s0.sun_rotation.conjugate()).normalize();
+        if delta.w < 0. {
+            delta = -delta;
+        }
+        let (axis, angle) = delta.to_axis_angle();
+        if angle < 1e-6 {
+            continue;
+        }
+        // Rotate the authored ray about the native shortest-arc axis. Its
+        // vertical component is C + A*cos(theta) + B*sin(theta); include all
+        // extrema so close crossings in an arbitrary imported orbit survive.
+        let ray = s0.sun_direction();
+        let a = ray.z - axis.z * axis.dot(ray);
+        let b = axis.cross(ray).z;
+        let extremum = b.atan2(a).rem_euclid(std::f32::consts::PI);
+        if extremum > 0. && extremum < angle {
+            let fraction = extremum / angle;
+            samples.push((t0 + fraction * (t1 - t0)).rem_euclid(1.));
         }
     }
     samples.sort_unstable_by(f32::total_cmp);
@@ -641,3 +731,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod lighting_tests;

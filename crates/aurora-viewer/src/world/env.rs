@@ -338,9 +338,10 @@ impl Environment {
         let shadow_height_km = 6370.0 * depression_sine * depression_sine / (cosine * (1.0 + cosine));
         let scatter = 0.9 * (-shadow_height_km / 8.0).exp() + 0.1 * (-shadow_height_km / 24.0).exp();
         let low_sun = 1.0 - smooth_interval(0.0, 0.208, sun.z);
-        let air_tint = sky.blue_horizon.clamp(Vec3::ZERO, Vec3::ONE);
+        self.sky.clear_air = aurora_render::clear_air::ClearAir::from_eep(&self.sky, sky.sunlight, eye.z - water);
         let source = normalized_light(sky.sunlight);
-        let fill = source * (air_tint * (0.24 * low_sun * scatter) + Vec3::splat(0.14 * lunar_level * (1.0 - scatter)));
+        let solar_fill = linear_to_srgb(self.sky.clear_air.diffuse_sun() * 0.55) * low_sun;
+        let fill = solar_fill + source * (0.14 * lunar_level * (1.0 - scatter));
         self.sky.light_norm = sun;
         self.sky.sunlight = sky.sunlight * scatter;
         self.sky.sun_moon_glow_factor = scatter;
@@ -450,6 +451,7 @@ impl Environment {
             1.0
         };
         let sky_params = SkyParams {
+            clear_air: Default::default(),
             light_norm,
             // skyV.glsl: "magic 0.7 to match legacy color" for the moon
             sunlight: if sun_up { sky.sunlight } else { sky.sunlight * 0.7 },

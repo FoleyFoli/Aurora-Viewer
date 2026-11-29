@@ -16,6 +16,7 @@ mod blend_exact_tests;
 #[cfg(test)]
 mod blend_tests;
 mod bloom;
+pub mod clear_air;
 mod clouds;
 pub mod clouds_noise;
 mod contact_shadows;

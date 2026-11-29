@@ -233,6 +233,7 @@ struct FrameU {
     snow_far: [f32; 4],
     /// Planet curvature (`Curvature::uniform`): xy the main camera, z 1 / 2R, w void water extent.
     curvature: [f32; 4],
+    clear_air: crate::clear_air::ClearAir,
     celestial_axis: [[f32; 4]; 2],     // direction, angular radius
     celestial_beam: [[f32; 4]; 2],     // linear colour, elevation
     celestial_radiance: [[f32; 4]; 2], // w: solar index in [0], secondary shadow slot + 1 in [1]
@@ -536,15 +537,18 @@ fn irradiance_lightness(c: [f32; 4]) -> [f32; 4] {
 /// Exactly the optical parameters used for open sky in the irradiance pass.
 /// Exclude unrelated fields such as camera matrices, cloud scroll and time.
 fn diffuse_sky_key(f: &FrameU, hdr: bool) -> crate::probe_skylight::SkyKey {
-    crate::probe_skylight::SkyKey([
-        f.sky_light,
-        f.sky_sunlight,
-        irradiance_lightness(f.sky_blue_horizon),
-        irradiance_lightness(f.sky_blue_density),
-        f.sky_glow,
-        [f.sky_misc[0], f.sky_misc[1], f.sky_cloud_pd2[3], f32::from(u8::from(hdr))],
-        [0.0, 0.0, 0.0, f.sky_ambient[3]],
-    ])
+    crate::probe_skylight::SkyKey(
+        [
+            f.sky_light,
+            f.sky_sunlight,
+            irradiance_lightness(f.sky_blue_horizon),
+            irradiance_lightness(f.sky_blue_density),
+            f.sky_glow,
+            [f.sky_misc[0], f.sky_misc[1], f.sky_cloud_pd2[3], f32::from(u8::from(hdr))],
+            [0.0, 0.0, 0.0, f.sky_ambient[3]],
+        ],
+        f.clear_air,
+    )
 }
 
 /// The irradiance pass of LLReflectionMapManager: direct light only, without
@@ -553,7 +557,9 @@ fn diffuse_sky_key(f: &FrameU, hdr: bool) -> crate::probe_skylight::SkyKey {
 /// clouds (LLDrawPoolWLSky::renderDeferred); the sky's blue_horizon and
 /// blue_density at their HSL lightness (RenderDesaturateIrradiance,
 /// draw_color), so that the sky does not tint the world's ambient blue; the
-/// `lights` local lights times `light_scale` (mLightScale).
+/// `lights` local lights times `light_scale` (mLightScale). Enhanced EEP
+/// keeps its baked scattering tints in both views. Surface lighting receives
+/// the authored ambient separately, so the diffuse field excludes it here.
 fn irradiance_pass_uniforms(u: &mut FrameU, light_scale: f32, lights: usize) {
     u.sky_blue_horizon = irradiance_lightness(u.sky_blue_horizon);
     u.sky_blue_density = irradiance_lightness(u.sky_blue_density);
@@ -8159,6 +8165,7 @@ impl Backend {
         u.anim_clock = self.anim_now;
         u.sun_dir = f.sun_dir.normalize_or(Vec3::Z).extend(f.sun_visible).to_array();
         u.sun_color = f.sun_color.extend(1.0).to_array();
+        u.clear_air = f.sky.clear_air;
         u.sky_zenith = f.sky_zenith.extend(1.0).to_array();
         u.sky_horizon = f.sky_horizon.extend(1.0).to_array();
         u.ground_color = f.ground_color.extend(1.0).to_array();

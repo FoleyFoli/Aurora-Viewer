@@ -15,9 +15,9 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Only inputs of sky_color for a diffuse capture. View/projection, cloud
 /// scroll, camera position, and the clock cannot invalidate the whole atlas.
-#[derive(Clone, Copy, PartialEq)]
-#[repr(transparent)]
-pub(crate) struct SkyKey(pub [[f32; 4]; 7]);
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(crate) struct SkyKey(pub [[f32; 4]; 7], pub crate::clear_air::ClearAir);
 
 struct Jobs {
     slots: wgpu::Buffer,
@@ -292,7 +292,7 @@ impl LiveSkylight {
         let evaluate =
             self.applied_key != Some(key) && self.last_update.is_none_or(|t| now.saturating_duration_since(t) >= UPDATE_INTERVAL);
         if (face_zero || evaluate) && self.sampled_key != Some(key) {
-            queue.write_buffer(&self.sky_uniform, 0, bytemuck::bytes_of(&key.0));
+            queue.write_buffer(&self.sky_uniform, 0, bytemuck::bytes_of(&key));
             dispatch(encoder, &self.sample, &self.sample_inputs, [6, 1, 1]);
             self.sampled_key = Some(key);
         }

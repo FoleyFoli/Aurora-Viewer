@@ -418,11 +418,17 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
         let c = studio_sky_color(d);
         return c + sky_stars(d, c, foot) * smoothstep(0.01, 0.08, d.z);
     }
-    let a = atmos_eval(d, false);
-    // skyF.glsl: added to the haze color before its x 2, under the clouds
-    let optics_dot = select(a.light_dot, dot(d, frame.sun_dir.xyz), enhanced_eep());
-    let haze = a.color + sky_rainbow(optics_dot) + sky_halo(optics_dot);
-    var c = clamp(haze * 2.0, vec3<f32>(0.0), vec3<f32>(5.0));
+    // Textured discs and optics still composite in EEP's display-like space.
+    var c:vec3<f32>;
+    if (clear_air_active()) {
+        let optics_dot = dot(d,frame.sun_dir.xyz);
+        c = ll_linear_to_srgb(clear_air_radiance(d)) + 2.0*(sky_rainbow(optics_dot)+sky_halo(optics_dot));
+    } else {
+        let a = atmos_eval(d, false);
+        let optics_dot = select(a.light_dot, dot(d, frame.sun_dir.xyz), enhanced_eep());
+        c = 2.0*(a.color + sky_rainbow(optics_dot) + sky_halo(optics_dot));
+    }
+    c = clamp(c,vec3<f32>(0.0),vec3<f32>(5.0));
     // Sun then moon over the haze, under the clouds, like
     // LLDrawPoolWLSky::renderHeavenlyBodies (lldrawpoolwlsky.cpp): plain alpha
     // blending (BT_ALPHA) of the texel as stored, in the same space as the

@@ -1485,6 +1485,7 @@ pub struct CelestialLight {
 /// Life's sky shaders use). Colors are in the shaders' sRGB-like space.
 #[derive(Debug, Clone, Copy)]
 pub struct SkyParams {
+    pub clear_air: crate::clear_air::ClearAir,
     /// Direction towards the dominant light (sun, or moon at night), z-up,
     /// with z clamped to >= -0.1.
     pub light_norm: Vec3,
@@ -1564,6 +1565,7 @@ impl Default for SkyParams {
     fn default() -> Self {
         let sun = Vec3::new(0.0, 0.7, 0.7).normalize();
         SkyParams {
+            clear_air: Default::default(),
             light_norm: sun,
             sunlight: Vec3::new(0.7342, 0.7815, 0.8999),
             object_sunlight: Vec3::new(0.7342, 0.7815, 0.8999),

@@ -430,8 +430,10 @@ impl DayEditorUi {
         }
         let pos = self.pos;
         let layer = self.doc.as_ref().unwrap().effective_sky(self.track);
-        let Some(day) = self.rendered() else { return };
-        let keys = &day.sky_tracks[layer - 1];
+        self.rendered();
+        let Some(day) = self.rendered.as_ref() else { return };
+        let fit = self.orbit_plot();
+        let keys = fit.map_or(day.sky_tracks[layer - 1].as_slice(), |f| f.sky_keys());
         let Some((a, b, t)) = interval(keys, pos) else { return };
         let (from, to) = (keys[a], keys[b]);
         let mid = if a == b {
@@ -439,8 +441,8 @@ impl DayEditorUi {
         } else {
             (from.0 + if to.0 > from.0 { to.0 - from.0 } else { 1. - from.0 + to.0 } * 0.5).rem_euclid(1.)
         };
-        let now = day.sky_at(pos, layer - 1);
-        if self.selected.is_some() && self.playing.is_none() {
+        let now = fit.map_or_else(|| day.sky_at(pos, layer - 1), |f| f.sky_at(pos));
+        if !self.planner.open && self.selected.is_some() && self.playing.is_none() {
             ui.horizontal(|ui| {
                 ui.weak(tr!("ui-eep-day-editing", time = clock(pos)));
                 if a != b && ui.small_button(tr!("ui-eep-day-midpoint")).clicked() {
