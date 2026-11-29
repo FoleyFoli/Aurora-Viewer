@@ -234,6 +234,7 @@ mod tests {
         use aurora_llsd::llsd_map;
         let mut w = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
         let login = |max: &str| aurora_net::LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: uuid::Uuid::nil(),
             session_id: uuid::Uuid::nil(),
             secure_session_id: uuid::Uuid::nil(),

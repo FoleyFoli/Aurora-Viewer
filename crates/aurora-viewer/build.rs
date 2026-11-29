@@ -8,6 +8,18 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Historical geometry carries its own unit tests in the full checkout.
+    // The standalone viewer kit ships the implementation and its current tests.
+    let spikes = Path::new("../../spikes");
+    let geometry = spikes.join("003-reusable-ocean/geometry.rs");
+    println!("cargo:rustc-check-cfg=cfg(has_reusable_ocean_spike)");
+    if geometry.is_file() {
+        println!("cargo:rerun-if-changed={}", geometry.display());
+        println!("cargo:rustc-cfg=has_reusable_ocean_spike");
+    } else {
+        // Detect restoration without watching a missing file on every build.
+        println!("cargo:rerun-if-changed={}", spikes.display());
+    }
     // OUT_DIR = <target>/<profile dir>/build/<crate>-<hash>/out
     let out = std::env::var("OUT_DIR").unwrap_or_default();
     let parts: Vec<String> = Path::new(&out)

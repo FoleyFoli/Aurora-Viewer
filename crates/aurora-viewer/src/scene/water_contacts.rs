@@ -86,7 +86,8 @@ struct Motion {
     matrix: Mat4,
     time: f32,
     wake_at: f32,
-    wake_position: Option<Vec3>,
+    wake_displacement: Vec2,
+    wake_contact: bool,
     strike_at: f32,
     splash_at: f32,
     bubble_at: f32,
@@ -125,6 +126,7 @@ impl Bodies {
             ground,
             carrier_z,
         } = sample;
+        let key = (id, part as u8);
         if !matrix.is_finite()
             || !level.is_finite()
             || !surface.is_finite()
@@ -132,9 +134,9 @@ impl Bodies {
             || !carrier_z.is_finite()
             || !time.is_finite()
         {
+            self.history.remove(&key);
             return;
         }
-        let key = (id, part as u8);
         let contact = section(matrix, surface);
         let foot = part < 2;
         let bottom = matrix.w_axis.z - (Mat3::from_mat4(matrix).transpose() * Vec3::Z).length();
@@ -142,7 +144,8 @@ impl Bodies {
             matrix,
             time,
             wake_at: time,
-            wake_position: contact.map(|c| c.position),
+            wake_displacement: Vec2::ZERO,
+            wake_contact: contact.is_some(),
             strike_at: time - 0.4,
             splash_at: time - 0.4,
             bubble_at: time - 1.25,
@@ -192,32 +195,40 @@ impl Bodies {
             state.foot_armed |= foot && velocity.z > 0.18 && top > surface + 0.025;
             let scale = (c.area / 0.08).sqrt().clamp(0.12, 1.4) * (-c.depth * 8.0).exp();
             let interval = [0.18, 0.15, 0.12, 0.10][settings.quality.min(3) as usize];
-            let elapsed = time - state.wake_at;
-            if settings.interactions && horizontal > 0.16 && elapsed >= interval {
-                let path = state
-                    .wake_position
-                    .map(|p| c.position.truncate() - p.truncate())
-                    .unwrap_or(Vec2::ZERO);
-                let length = path.length();
-                if (0.008..2.0).contains(&length) && elapsed < 0.3 {
-                    // Pressure follows the interval's motion, not a brief
-                    // animation peak. Area weighting prevents many small
-                    // volumes from displacing a whole torso's worth of water.
-                    let flow = path / elapsed;
-                    let v2 = flow.length_squared();
-                    let pressure = 0.08 * v2 / (1.0 + 0.35 * v2) * (c.area / 0.08).clamp(0.03, 1.4) * (-c.depth * 8.0).exp();
-                    events.push(WaterEvent {
-                        position: c.position.with_z(level - c.depth).extend(time).to_array(),
-                        motion: flow.extend(0.0).extend(pressure).to_array(),
-                        params: [c.radius, 4.0, level, length],
-                    });
+            // Integrate body material, never successive section centers: an
+            // animated waterline slides along tilted volumes without pushing
+            // water horizontally. Keep the endpoint on the actual world contact;
+            // the shader reconstructs backwards along flow by params.w (length).
+            if !settings.interactions || horizontal <= 0.16 || !state.wake_contact || contact.is_none() {
+                state.wake_at = time;
+                state.wake_displacement = Vec2::ZERO;
+            } else {
+                state.wake_displacement += velocity.truncate() * dt;
+                let elapsed = time - state.wake_at;
+                let length = state.wake_displacement.length();
+                // Bound retained history even when cadence or a sample is lost.
+                if elapsed >= 0.3 || !length.is_finite() || length >= 2.0 {
+                    state.wake_at = time;
+                    state.wake_displacement = Vec2::ZERO;
+                } else if elapsed >= interval {
+                    if length >= 0.008 {
+                        // Pressure and shader-normalized segment length share
+                        // the same accumulated material displacement. Area/depth
+                        // still follow the current physical cross-section.
+                        let flow = state.wake_displacement / elapsed;
+                        let v2 = flow.length_squared();
+                        let pressure = 0.08 * v2 / (1.0 + 0.35 * v2) * (c.area / 0.08).clamp(0.03, 1.4) * (-c.depth * 8.0).exp();
+                        events.push(WaterEvent {
+                            position: c.position.with_z(level - c.depth).extend(time).to_array(),
+                            motion: flow.extend(0.0).extend(pressure).to_array(),
+                            params: [c.radius, 4.0, level, length],
+                        });
+                    }
+                    state.wake_at = time;
+                    state.wake_displacement = Vec2::ZERO;
                 }
-                state.wake_at = time;
-                state.wake_position = Some(c.position);
-            } else if horizontal <= 0.16 {
-                state.wake_at = time;
-                state.wake_position = Some(c.position);
             }
+            state.wake_contact = contact.is_some();
             let previous_extent = (Mat3::from_mat4(previous.matrix).transpose() * Vec3::Z).length();
             let entered = previous.matrix.w_axis.z - previous_extent > surface - 0.015
                 && matrix.w_axis.z - (Mat3::from_mat4(matrix).transpose() * Vec3::Z).length() <= surface;
@@ -279,7 +290,8 @@ impl Bodies {
             }
         } else {
             state.wake_at = time;
-            state.wake_position = None;
+            state.wake_displacement = Vec2::ZERO;
+            state.wake_contact = false;
         }
         if foot && matrix.w_axis.z + (Mat3::from_mat4(matrix).transpose() * Vec3::Z).length() < surface - 0.02 {
             state.foot_armed = false;
@@ -429,6 +441,187 @@ mod tests {
             settings,
             out,
         );
+    }
+
+    fn tilted_sample(_time: f32, x: f32, surface: f32) -> Sample {
+        Sample {
+            id: Uuid::nil(),
+            part: 2,
+            matrix: Mat4::from_scale_rotation_translation(Vec3::new(0.06, 0.07, 0.3), Quat::from_rotation_y(0.7), Vec3::new(x, 0.0, 0.0)),
+            level: 0.0,
+            surface,
+            ground: -2.0,
+            carrier_z: 0.0,
+        }
+    }
+
+    #[test]
+    fn material_wake_flow_and_normalized_energy_ignore_animated_waterline_sliding() {
+        for fps in [30, 60, 144] {
+            for quality in 0..=3 {
+                let settings = WaterEffects {
+                    quality,
+                    splashes: false,
+                    bubbles: false,
+                    ..Default::default()
+                };
+                let mut runs = Vec::new();
+                for animated in [false, true] {
+                    let (mut bodies, mut events) = (Bodies::default(), Vec::new());
+                    for frame in 0..=fps * 4 {
+                        let t = frame as f32 / fps as f32;
+                        let surface = if animated { 0.1 * (t * 7.0).sin() } else { 0.0 };
+                        bodies.sample(tilted_sample(t, t * 0.7, surface), t, settings, &mut events);
+                    }
+                    let wakes: Vec<_> = events.into_iter().filter(|e| e.params[1] == 4.0).collect();
+                    assert!(wakes.len() > 15);
+                    let mut normalized_energy = 0.0;
+                    let mut length = 0.0;
+                    for e in &wakes {
+                        let t = e.position[3];
+                        let surface = if animated { 0.1 * (t * 7.0).sin() } else { 0.0 };
+                        let c = section(tilted_sample(t, t * 0.7, surface).matrix, surface).expect("tilted contact");
+                        assert!(
+                            (e.position[0] - c.position.x).abs() < 1e-5,
+                            "world endpoint follows the intersection"
+                        );
+                        assert!((e.motion[0] - 0.7).abs() < 0.0001 && e.motion[1].abs() < 0.0001);
+                        // Wave height legitimately changes area/depth, not flow.
+                        let area_depth = (c.area / 0.08).clamp(0.03, 1.4) * (-c.depth * 8.0).exp();
+                        normalized_energy += e.motion[3] / area_depth * e.params[3];
+                        length += e.params[3];
+                    }
+                    runs.push((length, normalized_energy));
+                }
+                assert!((runs[0].0 - runs[1].0).abs() < 0.0001);
+                assert!((runs[0].1 - runs[1].1).abs() < 0.0001);
+            }
+        }
+    }
+
+    #[test]
+    fn material_wakes_have_comparable_integrated_length_and_energy_at_30_60_144_hz() {
+        for quality in 0..=3 {
+            let mut totals = Vec::new();
+            for fps in [30, 60, 144] {
+                let (mut bodies, mut events) = (Bodies::default(), Vec::new());
+                for frame in 0..=fps * 6 {
+                    let t = frame as f32 / fps as f32;
+                    bodies.sample(
+                        tilted_sample(t, t * 0.7, 0.0),
+                        t,
+                        WaterEffects {
+                            quality,
+                            ..Default::default()
+                        },
+                        &mut events,
+                    );
+                }
+                let wakes: Vec<_> = events.iter().filter(|e| e.params[1] == 4.0).collect();
+                totals.push((
+                    wakes.iter().map(|e| e.params[3]).sum::<f32>(),
+                    wakes.iter().map(|e| e.params[3] * e.motion[3]).sum::<f32>(),
+                ));
+            }
+            for (length, energy) in &totals {
+                assert!((length - 4.2).abs() < 0.16, "quality {quality}: {totals:?}");
+                assert!((energy / totals[0].1 - 1.0).abs() < 0.04, "quality {quality}: {totals:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn material_wake_gradual_stop_start_clears_idle_displacement_without_burst() {
+        let (mut bodies, mut events) = (Bodies::default(), Vec::new());
+        let mut x = 0.0;
+        for frame in 0..=360 {
+            let t = frame as f32 / 60.0;
+            let speed = if t < 1.0 {
+                0.7
+            } else if t < 2.0 {
+                0.7 * (2.0 - t)
+            } else if t < 4.0 {
+                0.0
+            } else {
+                (0.7 * (t - 4.0)).min(0.7)
+            };
+            if frame > 0 {
+                x += speed / 60.0;
+            }
+            bodies.sample(tilted_sample(t, x, 0.1 * (t * 7.0).sin()), t, WaterEffects::default(), &mut events);
+            if speed <= 0.16 && frame > 0 {
+                assert_eq!(bodies.history[&(Uuid::nil(), 2)].wake_displacement, Vec2::ZERO);
+            }
+        }
+        let wakes: Vec<_> = events.iter().filter(|e| e.params[1] == 4.0).collect();
+        assert!(wakes.iter().all(|e| e.position[3] < 2.0 || e.position[3] > 4.2));
+        assert!(
+            wakes
+                .iter()
+                .filter(|e| e.position[3] > 4.0)
+                .all(|e| e.motion[0] <= 0.701 && e.params[3] < 0.16)
+        );
+        assert!(wakes.iter().any(|e| e.position[3] > 5.0));
+    }
+
+    #[test]
+    fn material_wake_resets_contact_gaps_disabled_invalid_teleport_and_sample_gaps() {
+        for reset in 0..6 {
+            let (mut bodies, mut events) = (Bodies::default(), Vec::new());
+            let settings = WaterEffects {
+                quality: 0,
+                splashes: false,
+                bubbles: false,
+                ..Default::default()
+            };
+            bodies.sample(tilted_sample(0.0, 0.0, 0.0), 0.0, settings, &mut events);
+            bodies.sample(tilted_sample(0.05, 0.035, 0.0), 0.05, settings, &mut events);
+            assert!(bodies.history[&(Uuid::nil(), 2)].wake_displacement.x > 0.03);
+            let mut input = tilted_sample(0.1, 0.07, 0.0);
+            let mut config = settings;
+            let time = match reset {
+                0 => {
+                    input.surface = 2.0;
+                    0.1
+                }
+                1 => {
+                    config.interactions = false;
+                    0.1
+                }
+                2 => {
+                    input.surface = f32::NAN;
+                    0.1
+                }
+                3 => {
+                    input.matrix.w_axis.x = 10.0;
+                    0.1
+                }
+                4 => 0.4,
+                _ => {
+                    input.matrix.w_axis.x = 1.04;
+                    0.07
+                } // Invalid material speed, below teleport distance.
+            };
+            bodies.sample(input, time, config, &mut events);
+            assert!(
+                bodies
+                    .history
+                    .get(&(Uuid::nil(), 2))
+                    .is_none_or(|m| m.wake_displacement == Vec2::ZERO)
+            );
+            let x = if reset == 3 {
+                10.0
+            } else if reset == 5 {
+                1.04
+            } else {
+                0.07
+            };
+            for step in 1..=2 {
+                let t = time + step as f32 * 0.05;
+                bodies.sample(tilted_sample(t, x + step as f32 * 0.035, 0.0), t, settings, &mut events);
+            }
+            assert!(events.is_empty(), "reset {reset}: no old burst before a fresh cadence interval");
+        }
     }
 
     #[test]
@@ -901,3 +1094,7 @@ mod tests {
         assert_eq!(system_mask("skirt"), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "water_body_replay.rs"]
+mod dock_replay;

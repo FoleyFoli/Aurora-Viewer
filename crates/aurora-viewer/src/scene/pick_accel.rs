@@ -141,6 +141,52 @@ impl Accel {
         }
     }
 
+    /// Visit leaves cut by a sea-level plane. `world_z` is the z row of the
+    /// drawn model matrix and `levels` contains ascending water heights. Face
+    /// cutting uses the same final triangle-plane test as the linear path.
+    pub(super) fn visit_waterline(&self, world_z: glam::Vec4, levels: &[f32], indices: &[u16], visit: impl FnMut(&[u16])) {
+        self.visit_water_band(world_z, levels, [0., 0.], indices, visit);
+    }
+
+    /// A material face may have a disconnected platform just above the waterline.
+    /// Include the complete material height interval when auditing a large receiver.
+    pub(super) fn visit_water_band(
+        &self,
+        world_z: glam::Vec4,
+        levels: &[f32],
+        height: [f32; 2],
+        indices: &[u16],
+        mut visit: impl FnMut(&[u16]),
+    ) {
+        let direction = world_z.truncate();
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let node = &self.nodes[stack[top] as usize];
+            let low = direction * node.min;
+            let high = direction * node.max;
+            let min_z = low.min(high).element_sum() + world_z.w;
+            let max_z = low.max(high).element_sum() + world_z.w;
+            // Bound rounding in the dot products and the model transform used
+            // to clip triangles, including cancellation on steep rotated faces.
+            let pad = 8.0 * f32::EPSILON * (low.abs().max(high.abs()).element_sum() + world_z.w.abs() + 1.0);
+            let at = levels.partition_point(|z| *z < min_z - height[1] - pad);
+            if levels.get(at).is_none_or(|z| *z > max_z - height[0] + pad) {
+                continue;
+            }
+            if node.count == INNER {
+                stack[top] = node.first;
+                stack[top + 1] = node.first + 1;
+                top += 2;
+            } else {
+                for &triangle in &self.order[node.first as usize..(node.first + node.count) as usize] {
+                    visit(&indices[triangle as usize * 3..triangle as usize * 3 + 3]);
+                }
+            }
+        }
+    }
+
     /// The distance of the nearest triangle the ray `o + t d` (object
     /// space) meets nearer than `best`, or `best`: what testing every
     /// triangle of `indices` in turn gives, with the same back-face policy.
@@ -285,7 +331,28 @@ pub struct PickAccel {
     asked: AtomicBool,
 }
 
+impl Accel {
+    /// At most 32 disjoint subtrees, with bounds in the original vertex frame.
+    /// The coast uses these when a large mesh exceeds its exact triangle budget.
+    pub(super) fn coastal_bounds(&self, mut visit: impl FnMut(Vec3, Vec3)) {
+        fn descend(nodes: &[Node], index: usize, depth: u8, visit: &mut impl FnMut(Vec3, Vec3)) {
+            let n = nodes[index];
+            if n.count == INNER && depth < 5 {
+                descend(nodes, n.first as usize, depth + 1, visit);
+                descend(nodes, n.first as usize + 1, depth + 1, visit);
+            } else if n.count != 0 {
+                visit(n.min, n.max);
+            }
+        }
+        descend(&self.nodes, 0, 0, &mut visit);
+    }
+}
+
 impl PickAccel {
+    pub(super) fn ready(&self) -> Option<&Accel> {
+        self.built.get()
+    }
+
     /// The hierarchy when it is there. Otherwise `ask` is called, once, to
     /// have it built (it calls [`PickAccel::build`] from a job).
     pub fn get_or_ask(&self, ask: impl FnOnce()) -> Option<&Accel> {

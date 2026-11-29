@@ -336,6 +336,9 @@ pub(super) struct Cx<'a> {
     pub described: Vec<(&'static str, String, String)>,
     /// A setting changed (the app saves and applies them).
     pub changed: bool,
+    /// Actual drawn rows and dependency state, for headless regressions.
+    #[cfg(test)]
+    pub rendered: Vec<(&'static str, bool, bool)>,
 }
 
 impl<'a> Cx<'a> {
@@ -408,6 +411,8 @@ impl<'a> Cx<'a> {
             collected: Vec::new(),
             described: Vec::new(),
             changed: false,
+            #[cfg(test)]
+            rendered: Vec::new(),
         }
     }
 
@@ -1054,6 +1059,12 @@ impl<'a> Cx<'a> {
         }
         let cell = self.cell(wide);
         let parent_off = self.greyed || (!next.live && self.parent.as_ref().is_some_and(|p| p.off)) || self.rlva_locked(t);
+        #[cfg(test)]
+        {
+            let mut paths = Vec::new();
+            t.paths(&mut paths);
+            self.rendered.extend(paths.into_iter().map(|path| (path, !parent_off, modified)));
+        }
         let size_key = id.with("control");
         let control = self
             .st

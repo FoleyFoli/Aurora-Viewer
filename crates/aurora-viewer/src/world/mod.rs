@@ -23,6 +23,7 @@ pub mod bridge;
 pub mod calls;
 pub mod chat_log;
 pub mod chat_service;
+pub mod coastal;
 pub mod collisions;
 pub mod complexity_notice;
 pub mod contact_markers;
@@ -130,6 +131,7 @@ pub mod user_info;
 pub mod voice_moderation;
 pub mod wearable_favorites;
 pub mod windlight_presets;
+mod wave_utc;
 pub mod worldmap;
 pub mod worn_listed;
 
@@ -586,6 +588,7 @@ pub struct World {
     /// events (`crate::editor_sync`).
     pub editor_sync_chat: crate::editor_sync::ChatTap,
     pub sun: Option<(SunInfo, Instant)>,
+    pub wave_utc: wave_utc::WaveUtc,
     pub agent: AgentState,
     /// Session-only UI readback of the active avatar follow.
     pub following_avatar: Option<Uuid>,
@@ -1157,6 +1160,7 @@ impl World {
             script_debug: script_debug::Messages::default(),
             editor_sync_chat: Default::default(),
             sun: None,
+            wave_utc: Default::default(),
             agent: AgentState::default(),
             following_avatar: None,
             script_controls: Default::default(),
@@ -3456,6 +3460,7 @@ impl World {
         }
         match ev {
             NetEvent::LoggedIn(l) => {
+                self.wave_utc.login(l.raw["seconds_since_epoch"].as_f64(), l.received_at);
                 self.agent_id = l.agent_id;
                 self.anti_spam.reset();
                 // a new session: no script holds a control yet
@@ -4076,6 +4081,9 @@ impl World {
                 None
             }
             NetEvent::Sun(s) => {
+                if Some(s.region) == self.main_region {
+                    self.wave_utc.simulator(s.usec_since_start, s.received_at);
+                }
                 self.sun = Some((s, Instant::now()));
                 None
             }

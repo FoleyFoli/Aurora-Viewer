@@ -1073,38 +1073,241 @@ fn reflections_and_water(cx: &mut Cx) {
             },
         );
     });
-    // Aurora's own water effects, experimental and off by default
+    water_preferences(cx);
+}
+
+/// The existing bool remains the serialized model selector. Conditional rows
+/// retain their search, modified counts, collection and reset declarations.
+fn water_preferences(cx: &mut Cx) {
+    use aurora_i18n::tr;
+    let offline = cx.st.offline_water;
+    let authoring = offline && cx.st.wave_authoring;
+    let water = cx.s.water_effects.for_session(offline);
+    let off = !water.enabled;
+    let fft = water.experimental_ocean;
     cx.group(tr!("ui-options-aurora-water"), |cx| {
         cx.experimental().toggle(
             tr!("water-effects-enabled"),
             tr!("water-effects-help"),
             &field!(water_effects.enabled),
         );
-        let off = !cx.s.water_effects.enabled;
-        cx.subs(off, |cx| {
+        if authoring {
+            cx.combo(
+                tr!("water-model"),
+                tr!("water-model-help"),
+                &field!(water_effects.experimental_ocean),
+                &[(false, tr!("water-model-traditional")), (true, tr!("water-model-fft"))],
+            );
+            // Coast generation is independent of the master and selected model.
+            cx.experimental().toggle(
+                tr!("water-coast-enabled"),
+                tr!("water-coast-help"),
+                &field!(water_effects.extend_ocean_terrain),
+            );
+        } else {
+            cx.note(tr!("water-environment-waves"));
+        }
+        if water.extend_ocean_terrain {
+            let (state, batches, areas) = cx.st.coastal_status;
+            match state {
+                "nearshore strips published" => cx.note(tr!("water-coast-nearshore")),
+                "published" => cx.note(&tr!("water-coast-ready", batches = batches, areas = areas)),
+                "disabled" | "preparing coast" | "checking authored surfaces" | "uploading coast" => {
+                    cx.note(tr!("water-coast-preparing"));
+                }
+                "" | "awaiting region" | "awaiting a received region edge" => {
+                    cx.note(tr!("water-coast-wait-boundary"));
+                }
+                "no exterior mesh" => cx.note(tr!("water-coast-no-edge")),
+                "authored exclusions cover the entire generated bed" => cx.note(tr!("water-coast-covered")),
+                "awaiting source terrain material" => cx.note(tr!("water-coast-wait-material")),
+                "awaiting GPU mesh capacity" => cx.note(tr!("water-coast-wait-capacity")),
+                reason => cx.note(&tr!("water-coast-held", reason = reason)),
+            }
+            if batches > 0 {
+                let (triangles, top) = cx.st.coastal_view;
+                if let Some(height) = top.filter(|_| triangles > 0) {
+                    let meters = format!("{:.1}", height.abs());
+                    if height < 0.0 {
+                        cx.note(&tr!("water-coast-view-below", triangles = triangles, meters = meters));
+                    } else {
+                        cx.note(&tr!("water-coast-view-above", triangles = triangles, meters = meters));
+                    }
+                } else {
+                    cx.note(tr!("water-coast-outside-view"));
+                }
+            }
+            if let Some((side, sample)) = cx.st.coastal_edge {
+                use crate::scene::EdgeGround;
+                let edge = match side {
+                    0 => tr!("build-manip-west"),
+                    1 => tr!("build-manip-east"),
+                    2 => tr!("build-manip-south"),
+                    _ => tr!("build-manip-north"),
+                };
+                match sample {
+                    EdgeGround::Reserved => cx.note(&tr!("water-coast-edge-reserved", edge = edge)),
+                    EdgeGround::Missing => cx.note(&tr!("water-coast-edge-missing", edge = edge)),
+                    EdgeGround::Height(z) => {
+                        let meters = format!("{:.1}", z.abs());
+                        cx.note(&if z < 0. {
+                            tr!("water-coast-edge-below", edge = edge, meters = meters)
+                        } else {
+                            tr!("water-coast-edge-above", edge = edge, meters = meters)
+                        });
+                    }
+                }
+            }
+        }
+    });
+    cx.group(tr!("water-shared-appearance"), |cx| {
+        if authoring {
+            cx.note(tr!("water-shared-help"));
+        }
+        cx.greyed(off);
+        cx.stepped(
+            tr!("water-effects-quality"),
+            tr!("water-effects-quality-help"),
+            &field!(water_effects.quality),
+            &[
+                tr!("ui-options-low"),
+                tr!("water-effects-medium"),
+                tr!("ui-options-high"),
+                tr!("ui-options-ultra"),
+            ],
+        );
+        cx.toggle(tr!("water-effects-absorption"), "", &field!(water_effects.absorption));
+        cx.toggle(tr!("water-effects-fresnel"), "", &field!(water_effects.fresnel));
+        cx.toggle(tr!("water-effects-wet-ground"), "", &field!(water_effects.wet_ground));
+    });
+    cx.group(tr!("water-wave-controls"), |cx| {
+        cx.greyed(off);
+        if authoring {
+            cx.toggle(tr!("water-effects-waves"), tr!("water-waves-help"), &field!(water_effects.waves));
+        }
+        cx.toggle(
+            tr!("water-effects-interactions"),
+            tr!("water-boat-wakes-help"),
+            &field!(water_effects.interactions),
+        );
+        cx.conditional(fft, |cx| {
+            cx.greyed(off || !fft || !cx.s.water_effects.interactions);
+            cx.toggle(
+                tr!("water-boat-wake-foam"),
+                tr!("water-boat-wake-foam-help"),
+                &field!(water_effects.vessel_foam),
+            );
+            cx.greyed(off || !cx.s.water_effects.interactions || !cx.s.water_effects.vessel_foam);
             cx.stepped(
-                tr!("water-effects-quality"),
-                tr!("water-effects-quality-help"),
-                &field!(water_effects.quality),
+                tr!("water-boat-breaking-detail"),
+                tr!("water-boat-breaking-help"),
+                &field!(water_effects.vessel_breaker_detail),
                 &[
-                    tr!("ui-options-low"),
-                    tr!("water-effects-medium"),
-                    tr!("ui-options-high"),
-                    tr!("ui-options-ultra"),
+                    tr!("water-boat-breaking-surface"),
+                    tr!("water-boat-breaking-sheet"),
+                    tr!("water-boat-breaking-spray"),
                 ],
             );
-            cx.toggle(tr!("water-effects-waves"), "", &field!(water_effects.waves));
-            cx.toggle(tr!("water-effects-absorption"), "", &field!(water_effects.absorption));
-            cx.toggle(tr!("water-effects-fresnel"), "", &field!(water_effects.fresnel));
-            cx.toggle(tr!("water-effects-shore"), "", &field!(water_effects.shore_foam));
-            cx.toggle(tr!("water-effects-wet-ground"), "", &field!(water_effects.wet_ground));
-            cx.toggle(tr!("water-effects-contact"), "", &field!(water_effects.contact_foam));
-            cx.toggle(tr!("water-effects-crests"), "", &field!(water_effects.crest_foam));
-            cx.toggle(tr!("water-effects-interactions"), "", &field!(water_effects.interactions));
-            cx.toggle(tr!("water-effects-caustics"), "", &field!(water_effects.caustics));
-            cx.toggle(tr!("water-effects-splashes"), "", &field!(water_effects.splashes));
-            cx.toggle(tr!("water-effects-bubbles"), "", &field!(water_effects.bubbles));
         });
+        if authoring {
+            cx.greyed(off || (fft && !water.waves));
+            cx.slider(
+                tr!("water-effects-macro-amplitude"),
+                tr!("water-effects-macro-amplitude-help"),
+                &field!(water_effects.macro_amplitude),
+                0.0..=2.0,
+                "",
+            );
+            cx.slider(
+                tr!("water-effects-micro-amplitude"),
+                tr!("water-effects-micro-amplitude-help"),
+                &field!(water_effects.micro_amplitude),
+                0.0..=2.0,
+                "",
+            );
+        }
+    });
+    cx.conditional(fft, |cx| {
+        cx.group(tr!("water-fft-controls"), |cx| {
+            if authoring {
+                cx.note(tr!("water-fft-help"));
+            }
+            cx.greyed(off || !fft || !water.waves);
+            if authoring {
+                cx.experimental().toggle(
+                    tr!("water-shoreward-waves"),
+                    tr!("water-shoreward-waves-help"),
+                    &field!(water_effects.shoreward_waves),
+                );
+                cx.row_with(tr!("surf-zones-title"), tr!("surf-zones-help"), &Nothing, |ui, _, st, _| {
+                    if ui.button(tr!("surf-zones-edit")).clicked() {
+                        st.surf_editor.open = true;
+                    }
+                    false
+                });
+            }
+            if water.shoreward_waves && !off && water.waves {
+                cx.note(if water.macro_amplitude <= 0.0 {
+                    tr!("water-shoreward-zero-height")
+                } else {
+                    match cx.st.shoreward_detection {
+                        None => tr!("water-shoreward-loading"),
+                        Some(true) => tr!("water-shoreward-detected"),
+                        Some(false) => tr!("water-shoreward-wait"),
+                    }
+                });
+            }
+            cx.toggle(
+                tr!("water-distant-swell-shading"),
+                tr!("water-distant-swell-shading-help"),
+                &field!(water_effects.distant_swell_shading),
+            );
+            if authoring {
+                cx.slider(
+                    tr!("water-ocean-swell-length"),
+                    tr!("water-ocean-swell-length-help"),
+                    &field!(water_effects.ocean_swell_length),
+                    0.5..=2.0,
+                    "",
+                );
+                cx.slider(
+                    tr!("water-ocean-choppiness"),
+                    tr!("water-ocean-choppiness-help"),
+                    &field!(water_effects.ocean_choppiness),
+                    0.0..=2.0,
+                    "",
+                );
+            }
+        });
+    });
+    cx.group(tr!("water-foam-controls"), |cx| {
+        cx.greyed(off);
+        cx.toggle(
+            tr!("water-effects-shore"),
+            if authoring { tr!("water-shared-help") } else { "" },
+            &field!(water_effects.shore_foam),
+        );
+        cx.toggle(
+            tr!("water-effects-contact"),
+            tr!("water-contact-help"),
+            &field!(water_effects.contact_foam),
+        );
+        // FFT history needs displacement and compression; traditional crests
+        // use a separate shader path without this dependency.
+        cx.greyed(off || (fft && (!water.waves || water.macro_amplitude <= 0.0 || water.ocean_choppiness <= 0.0)));
+        cx.experimental().toggle(
+            tr!("water-effects-crests"),
+            if authoring { tr!("water-crests-help") } else { "" },
+            &field!(water_effects.crest_foam),
+        );
+    });
+    cx.group(tr!("water-local-controls"), |cx| {
+        cx.greyed(off);
+        cx.conditional(!fft, |cx| {
+            cx.toggle(tr!("water-effects-caustics"), tr!("water-traditional-help"), &field!(water_effects.caustics));
+        });
+        cx.toggle(tr!("water-effects-splashes"), "", &field!(water_effects.splashes));
+        cx.toggle(tr!("water-effects-bubbles"), "", &field!(water_effects.bubbles));
     });
 }
 

@@ -121,9 +121,9 @@ pub fn drawn_shadows(settings: &crate::settings::Settings, light: &PhotoLight, o
 /// change made elsewhere while the photo window is open (Preferences, a
 /// resize, a recovered GPU) keeps the photo's. The contact shadows keep
 /// their setting: the renderer draws them only with the shadows.
-pub fn render_settings(settings: &crate::settings::Settings, light: &PhotoLight, open: bool) -> aurora_render::RenderSettings {
+pub fn render_settings(settings: &crate::settings::Settings, light: &PhotoLight, open: bool, offline: bool) -> aurora_render::RenderSettings {
     let (shadow_quality, ssao) = drawn_levels(settings, light, open);
-    let mut out = settings.render_settings();
+    let mut out = settings.render_settings(offline);
     out.shadow_resolution = crate::settings::Settings::shadow_params_of(shadow_quality).0;
     out.ssao = ssao;
     out
@@ -206,10 +206,10 @@ mod tests {
             ambient_occlusion: Some(0),
             ..Default::default()
         };
-        let open = render_settings(&settings, &light, true);
+        let open = render_settings(&settings, &light, true, false);
         assert_eq!((open.shadow_resolution, open.ssao), (0, 0));
         assert_eq!(open.contact_shadows, settings.contact_shadows, "kept: drawn only with the shadows");
-        let closed = render_settings(&settings, &light, false);
-        assert_eq!(closed, settings.render_settings());
+        let closed = render_settings(&settings, &light, false, false);
+        assert_eq!(closed, settings.render_settings(false));
     }
 }

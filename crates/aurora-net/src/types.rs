@@ -349,6 +349,8 @@ pub struct AvatarAppearance {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SunInfo {
+    pub region: RegionHandle,
+    pub received_at: std::time::Instant,
     pub sun_direction: Vec3,
     pub sun_phase: f32,
     pub sec_per_day: u32,

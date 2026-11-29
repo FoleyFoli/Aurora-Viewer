@@ -5,11 +5,20 @@ use wgpu::util::DeviceExt;
 
 #[test]
 fn pbr_terrain_samples_all_layers_maps_and_triplanar_normals_on_gpu() {
+    terrain_material_fixture(false);
+}
+#[test]
+fn water_coast_paintmap_mirrors_actual_material_on_gpu() {
+    terrain_material_fixture(true);
+}
+fn terrain_material_fixture(coast_paint: bool) {
     let _guard = crate::test_gpu::lock();
     let instance = wgpu::Instance::default();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("terrain material GPU: SKIP, no adapter");
         return;
     };
+    eprintln!("terrain material GPU (coast paint={coast_paint}): {:?}", adapter.get_info());
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("terrain GPU device");
     let common = include_str!("shaders/common.wgsl");
     let env = include_str!("shaders/env.wgsl");
@@ -35,7 +44,7 @@ fn pbr_terrain_samples_all_layers_maps_and_triplanar_normals_on_gpu() {
     .replace("tex_pages[texture_page_index(ramp_loc)]", "alpha_ramp")
     .replace("let ramp_loc = tex_loc.values[6u];", "let ramp_loc = 0u;")
     .replace("tex_loc.values[", "tex_loc[");
-    let source = format!(
+    let mut source = format!(
         r#"
 {}
 {}
@@ -109,6 +118,13 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
         &common[common.find("fn srgb_to_linear(").unwrap()..common.find("fn sample_tex(").unwrap()],
         functions
     );
+    let flag = common.lines().find(|l| l.starts_with("const FLAG_RENDER_ONLY_TERRAIN:")).unwrap();
+    source.insert_str(0, &format!("{flag}\n"));
+    let probe_count = if coast_paint { 16 * 3 * 3 } else { 36 };
+    if coast_paint {
+        source.truncate(source.find("@compute @workgroup_size(1)").unwrap());
+        source.push_str(COAST_PAINT_PROBE);
+    }
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("production PBR terrain samples"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -198,6 +214,28 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
             ..base
         });
     }
+    if coast_paint {
+        let parent = DrawRecord {
+            tex: [1, 2, 3, 4],
+            flags: [0, 0, 8, 0],
+            mat_uv: [32.0, 80.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        records[0] = parent;
+        // Reuse an otherwise irrelevant normal-test parent as the coast parent.
+        records[12] = DrawRecord {
+            flags: [crate::flags::RENDER_ONLY_TERRAIN, 0, 8, 0],
+            ..parent
+        };
+        for (i, color) in [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.], [1., 1., 0., 1.]]
+            .into_iter()
+            .enumerate()
+        {
+            records[i + 1].base_color = color;
+            records[i + 1].tex = [0, 1, 0, 0];
+            records[i + 1].params = [0., 0., 1., 0.5];
+        }
+    }
     let record_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(&records),
@@ -215,7 +253,7 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
             height: 4,
             depth_or_array_layers: 18,
         },
-        mip_level_count: 1,
+        mip_level_count: if coast_paint { 3 } else { 1 },
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -247,7 +285,9 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
         let mut layer = Vec::new();
         for y in 0..4 {
             for x in 0..4 {
-                layer.push(if i == 16 {
+                layer.push(if coast_paint && i == 8 {
+                    [20 + x * 40, 5 + y * 20, 10 + x * 5 + y * 3, 255]
+                } else if i == 16 {
                     [x * 64, y * 64, 0, 255]
                 } else if i == 17 {
                     [128 + x * 32, 128 + y * 32, 192, 255]
@@ -283,6 +323,31 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
         },
         texture.size(),
     );
+    if coast_paint {
+        for (level, size, pixel) in [(1, 2, [190u8, 20, 10, 255]), (2, 1, [10u8, 200, 20, 255])] {
+            let mut pixels = vec![[255u8; 4]; size * size * 18];
+            pixels[8 * size * size..9 * size * size].fill(pixel);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: Default::default(),
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&pixels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size as u32 * 4),
+                    rows_per_image: Some(size as u32),
+                },
+                wgpu::Extent3d {
+                    width: size as u32,
+                    height: size as u32,
+                    depth_or_array_layers: 18,
+                },
+            );
+        }
+    }
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -295,18 +360,19 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
     let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
     let ramp_view = alpha_ramp_view(&device, &queue);
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 2304,
+        size: probe_count * 64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: crate::readback::readback_size(2304),
+        size: crate::readback::readback_size(probe_count * 64),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -349,14 +415,18 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(36, 1, 1);
+        pass.dispatch_workgroups(probe_count as u32, 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 2304);
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, probe_count * 64);
     queue.submit([encoder.finish()]);
     readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("terrain readback"));
     device.poll(wgpu::PollType::wait_indefinitely()).expect("terrain GPU completion");
     let mapped = readback.get_mapped_range(..).expect("terrain samples");
     let samples = crate::readback::f32x4s(&mapped);
+    if coast_paint {
+        verify_coast_paint_samples(&samples);
+        return;
+    }
     // Independent bilinear samples of IMG_ALPHA_GRAD_2D. A 1D ramp, an
     // inverted row convention or nearest filtering cannot satisfy these.
     for (i, expected) in [
@@ -458,6 +528,125 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {{
     );
 }
 
+// Three modes per point: unchanged ordinary clamp, generated coast, and an
+// ordinary sample at independently reflected coordinates/analytic gradients.
+const COAST_PAINT_POINTS: [[f32; 2]; 16] = [
+    [0.25, 0.375],
+    [0., 0.375],
+    [1., 0.375],
+    [0.25, 0.],
+    [0.25, 1.],
+    [-0.25, 0.375],
+    [1.25, 0.375],
+    [0.25, -0.375],
+    [0.25, 1.375],
+    [-0.25, -0.375],
+    [1.25, -0.375],
+    [-0.25, 1.375],
+    [1.25, 1.375],
+    [-4.25, 5.375],
+    [0., 0.],
+    [1., 1.],
+];
+const COAST_PAINT_PROBE: &str = r#"
+@compute @workgroup_size(1)
+fn probe(@builtin(global_invocation_id) id: vec3<u32>) {
+    let points = array<vec2<f32>,16>(
+        vec2<f32>(.25,.375),vec2<f32>(0.,.375),vec2<f32>(1.,.375),vec2<f32>(.25,0.),vec2<f32>(.25,1.),
+        vec2<f32>(-.25,.375),vec2<f32>(1.25,.375),vec2<f32>(.25,-.375),vec2<f32>(.25,1.375),
+        vec2<f32>(-.25,-.375),vec2<f32>(1.25,-.375),vec2<f32>(-.25,1.375),vec2<f32>(1.25,1.375),
+        vec2<f32>(-4.25,5.375),vec2<f32>(0.,0.),vec2<f32>(1.,1.));
+    let mode = id.x % 3u;
+    var uv = points[(id.x / 3u) % 16u];
+    let g = array<f32,3>(.001,.5,1.)[id.x / 48u];
+    var direction = vec2<f32>(1.);
+    if (mode == 2u) {
+        // Independent tile/parity formulation, not production period formula.
+        let tile = vec2<i32>(floor(uv));
+        let local = uv - floor(uv);
+        let odd = (tile & vec2<i32>(1)) != vec2<i32>(0);
+        uv = select(local, 1. - local, odd);
+        direction = select(vec2<f32>(1.),vec2<f32>(-1.),odd);
+        // Interior/boundary axes retain the original placement and derivatives.
+        let original = points[(id.x / 3u) % 16u];
+        let inside = vec2<bool>(original.x >= 0. && original.x <= 1., original.y >= 0. && original.y <= 1.);
+        uv = select(uv, original, inside);
+        direction = select(direction,vec2<f32>(1.),inside);
+    }
+    var input: TerrainPbrOut;
+    input.normal=vec3<f32>(0.,0.,1.);
+    input.region_pos=vec3<f32>(uv*vec2<f32>(32.,80.),20.);
+    input.record=select(0u,12u,mode==1u);
+    input.tangent0=vec4<f32>(1.,0.,0.,1.);
+    input.tangent1=input.tangent0;input.tangent2=input.tangent0;input.tangent3=input.tangent0;
+    let dx=vec3<f32>(vec2<f32>(g*32.,g*80.*.2)*direction,0.);
+    let dy=vec3<f32>(vec2<f32>(g*32.*.3,g*80.)*direction,0.);
+    let w=terrain_mix_weights(input,dx,dy,vec2<f32>(0.),vec2<f32>(0.),lin_clamp);
+    let color=terrain_material(input,dx,dy,vec2<f32>(0.),vec2<f32>(0.),false,lin_clamp);
+    let alpha=terrain_material(input,dx,dy,vec2<f32>(0.),vec2<f32>(0.),true,lin_clamp);
+    result[id.x*4u]=w;result[id.x*4u+1u]=color.color;
+    result[id.x*4u+2u]=vec4<f32>(alpha.color.a,alpha.cutoff,color.cutoff,color.normal.z);
+    result[id.x*4u+3u]=vec4<f32>(color.orm,1.);
+}
+"#;
+fn verify_coast_paint_samples(samples: &[[f32; 4]]) {
+    let sample = |mip: usize, point: usize, mode: usize, field: usize| samples[((mip * 16 + point) * 3 + mode) * 4 + field];
+    let mut changed = 0;
+    for mip in 0..3 {
+        for (point, uv) in COAST_PAINT_POINTS.into_iter().enumerate() {
+            for field in 0..4 {
+                let coast = sample(mip, point, 1, field);
+                let reference = sample(mip, point, 2, field);
+                for (a, b) in coast.into_iter().zip(reference) {
+                    assert!(
+                        (a - b).abs() < 0.0001,
+                        "coast reflected GPU reference mip={mip} point={point} field={field}: {coast:?} != {reference:?}"
+                    );
+                }
+                if uv.into_iter().all(|v| (0.0..=1.0).contains(&v)) {
+                    assert_eq!(coast, sample(mip, point, 0, field), "ordinary interior/boundary unchanged");
+                }
+            }
+            let weights = sample(mip, point, 1, 0);
+            assert!(weights.into_iter().all(|v| v >= 0.));
+            assert!((weights.into_iter().sum::<f32>() - 1.).abs() < 0.0001);
+            let color = sample(mip, point, 1, 1);
+            let expected = [
+                weights[0] + weights[3],
+                weights[1] + weights[3],
+                weights[2],
+                weights[1] + weights[3],
+            ];
+            for (a, b) in color.into_iter().zip(expected) {
+                assert!((a - b).abs() < 0.0001, "shared material layer mixing");
+            }
+            let alpha = sample(mip, point, 1, 2);
+            assert!((alpha[0] - color[3]).abs() < 0.0001 && (alpha[1] - 0.5).abs() < 0.0001 && (alpha[2] - 0.5).abs() < 0.0001);
+            if mip == 0 {
+                // Independent clamped bilinear base-level paint texel oracle.
+                // Ordinary unflagged samples must keep the original edge extrusion.
+                let xy = uv.map(|v| (v * 4. - 0.5).clamp(0., 3.));
+                let other = [20. + 40. * xy[0], 5. + 20. * xy[1], 10. + 5. * xy[0] + 3. * xy[1]].map(|v| v / 255.);
+                let want = [1. - other.into_iter().sum::<f32>(), other[0], other[1], other[2]];
+                for (a, b) in sample(0, point, 0, 0).into_iter().zip(want) {
+                    assert!((a - b).abs() < 0.003, "ordinary clamped bilinear baseline");
+                }
+                if weights != sample(0, point, 0, 0) {
+                    changed += 1;
+                }
+            }
+        }
+    }
+    assert!(changed >= 8, "outside samples must not retain clamped edge rows");
+    assert_ne!(
+        sample(0, 0, 1, 0),
+        sample(1, 0, 1, 0),
+        "nonzero gradients must select the distinct mip"
+    );
+    assert_ne!(sample(1, 0, 1, 0), sample(2, 0, 1, 0), "second mip must be exercised");
+    eprintln!("coast paintmap: 144 production material probes; 16 positions x3 mip gradients x3 modes");
+}
+
 /// pbrterrainUtilF.glsl's _t_normal_post_x/y/z followed by mikktspace;
 /// computed independently on the CPU for the GPU's sampled normal texel.
 fn legacy_normal(n: glam::Vec3, angle: f32, scale_u: f32) -> glam::Vec3 {
@@ -495,11 +684,20 @@ fn wgsl_function<'a>(source: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn pbr_terrain_shadow_depth_and_paintmap_holes_agree_on_gpu() {
+    terrain_mask_fixture(false);
+}
+#[test]
+fn water_coast_paintmap_color_depth_shadow_masks_agree_on_gpu() {
+    terrain_mask_fixture(true);
+}
+fn terrain_mask_fixture(coast_paint: bool) {
     let _guard = crate::test_gpu::lock();
     let instance = wgpu::Instance::default();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("terrain masks GPU: SKIP, no adapter");
         return;
     };
+    eprintln!("terrain masks GPU (coast paint={coast_paint}): {:?}", adapter.get_info());
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("terrain masks GPU");
     let common = include_str!("shaders/common.wgsl");
     let env = include_str!("shaders/env.wgsl");
@@ -563,6 +761,27 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
         source.push_str(&text);
         source.push('\n');
     }
+    source.push_str(
+        r#"
+@fragment fn color_coverage(in: TerrainPbrOut) {
+    let dx=dpdx(in.region_pos); let dy=dpdy(in.region_pos);
+    let bx=dpdx(vec2<f32>(in.comp,in.blend_noise)); let by=dpdy(vec2<f32>(in.comp,in.blend_noise));
+    let material=terrain_material(in,dx,dy,bx,by,false,lin_clamp);
+    if (material.color.a < material.cutoff) {discard;}
+}
+"#,
+    );
+    if coast_paint {
+        // Five cases cross positive/negative axes, corners, and repeated periods.
+        // Non-square region and varying xy produce real fragment derivatives.
+        source = source.replace(
+            "o.region_pos = vec3<f32>(uv.x * 8.0, uv.y * 8.0, uv.x * 8.0);",
+            r#"
+        let offsets=array<vec2<f32>,5>(vec2<f32>(-1.,0.),vec2<f32>(1.,0.),vec2<f32>(0.,-1.),vec2<f32>(1.,1.),vec2<f32>(-5.,4.));
+        o.region_pos = vec3<f32>((uv + offsets[sample_index])*vec2<f32>(8.,20.),0.);
+        "#,
+        );
+    }
     // The one-page binding substitution leaves both production fragment
     // entry points and their alpha/gradient/material code unchanged; the
     // frame's mip bias (sample_tex, unused here) is 0 without its uniform.
@@ -587,6 +806,13 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
     ];
     records[3].flags[2] = 3; // green paintmap selects slot 3, independent of comp
     records[4].flags[0] &= !crate::flags::ALPHA_MASK;
+    if coast_paint {
+        for record in &mut records[..5] {
+            record.flags[0] |= crate::flags::RENDER_ONLY_TERRAIN | crate::flags::ALPHA_MASK;
+            record.flags[2] = 3;
+            record.mat_uv = [8., 20., 0., 0.];
+        }
+    }
     // (an ordinary masked caster keeps fs_shadow, which never sees terrain)
     for i in 0..4 {
         records.push(DrawRecord {
@@ -613,7 +839,7 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
             height: 16,
             depth_or_array_layers: 4,
         },
-        mip_level_count: 1,
+        mip_level_count: if coast_paint { 3 } else { 1 },
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -625,7 +851,16 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
         for x in 0..16 {
             pixels[256 + y * 16 + x][3] = if x < 8 { 0 } else { 255 };
             pixels[512 + y * 16 + x][3] = if x < 8 { 255 } else { 0 };
-            pixels[768 + y * 16 + x] = [0, 255, 0, 255];
+            pixels[768 + y * 16 + x] = if coast_paint {
+                [0, (x * 12 + y * 5).min(255) as u8, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            };
+            if coast_paint {
+                // Constant opposite-alpha layers isolate paintmap placement.
+                pixels[256 + y * 16 + x][3] = 0;
+                pixels[512 + y * 16 + x][3] = 255;
+            }
         }
     }
     queue.write_texture(
@@ -643,6 +878,37 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
         },
         texture.size(),
     );
+    if coast_paint {
+        for level in 1..3 {
+            let size = 16usize >> level;
+            let mut pixels = vec![[255u8; 4]; size * size * 4];
+            for y in 0..size {
+                for x in 0..size {
+                    pixels[size * size + y * size + x][3] = 0;
+                    pixels[3 * size * size + y * size + x] = [0, ((x * 12 + y * 5) << level).min(255) as u8, 0, 255];
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: Default::default(),
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&pixels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size as u32 * 4),
+                    rows_per_image: Some(size as u32),
+                },
+                wgpu::Extent3d {
+                    width: size as u32,
+                    height: size as u32,
+                    depth_or_array_layers: 4,
+                },
+            );
+        }
+    }
     let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -655,6 +921,7 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
     let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
     let ramp_view = alpha_ramp_view(&device, &queue);
@@ -779,7 +1046,11 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
         immediate_size: 0,
     });
     let mut depth_maps = Vec::new();
-    for (vs, fs) in [("shadow_vertex", "fs_shadow_terrain"), ("depth_vertex", "fs_terrain_depth")] {
+    let mut passes = vec![("shadow_vertex", "fs_shadow_terrain"), ("depth_vertex", "fs_terrain_depth")];
+    if coast_paint {
+        passes.push(("depth_vertex", "color_coverage"));
+    }
+    for (vs, fs) in passes {
         let pipeline = device.create_render_pipeline_cached(&wgpu::RenderPipelineDescriptor {
             label: Some(fs),
             layout: Some(if fs == "fs_shadow_terrain" {
@@ -883,6 +1154,22 @@ fn shadow_surface(vi: u32, sample_index: u32) -> TerrainShadowOut {
         &depth_maps[1][..64 * 40],
         "sun/projector fs_shadow_terrain must cut exactly the camera depth holes"
     );
+    if coast_paint {
+        assert_eq!(
+            &depth_maps[1][..64 * 40],
+            &depth_maps[2][..64 * 40],
+            "full color material alpha/cutoff must match camera depth"
+        );
+        for case in 0..5 {
+            let kept = depth_maps[0][case * 512..(case + 1) * 512].iter().filter(|v| **v < 0.5).count();
+            assert!(
+                kept > 0 && kept < 512,
+                "coast paintmap case {case} needs both holes and coverage: {kept}"
+            );
+        }
+        eprintln!("coast paintmap: 5 reflected raster cases, 2560 pixels each in color-alpha/depth/shadow");
+        return;
+    }
     for case in 0..5 {
         let kept = depth_maps[0][case * 512..(case + 1) * 512].iter().filter(|v| **v < 0.5).count();
         assert_eq!(kept, if case == 4 { 512 } else { 256 }, "mask case {case}");

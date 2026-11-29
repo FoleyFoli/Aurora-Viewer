@@ -365,6 +365,7 @@ fn shader_source() -> String {
     let object = include_str!("shaders/object.wgsl").replace("\r\n", "\n");
     let mut production = between(&object, "struct BlendOrderInfo {", "const BLEND_OPAQUE: f32 = 8.3;");
     for name in [
+        "alpha_camera_side",
         "water_clip",
         "blend_pixel",
         "blend_slot",
@@ -410,8 +411,10 @@ const PORTAL_SURFACE_SCALE:f32=1.16;
 const HDR_MAX:f32=65504.0;
 struct DrawRecord {{flags:vec4<u32>,tex:vec4<u32>,base_color:vec4<f32>,params:vec4<f32>,emissive:vec4<f32>,rez:vec4<u32>}};
 @group(0) @binding(0) var<storage,read> records:array<DrawRecord>;
-struct Frame {{sky_cloud_pd2:vec4<f32>,params:vec4<f32>,camera_pos:vec4<f32>}};
-const frame=Frame(vec4<f32>(1.0),vec4<f32>(0.0),vec4<f32>(0.0,0.0,1.0,1.0));
+struct Frame {{sky_cloud_pd2:vec4<f32>,params:vec4<f32>,camera_pos:vec4<f32>,water_air:vec4f}};
+const frame=Frame(vec4<f32>(1.0),vec4<f32>(0.0),vec4<f32>(0.0,0.0,1.0,1.0),vec4f(0.0));
+// These exact-order fixtures have no water interface.
+fn alpha_water_hit(xy:vec2i)->vec2f {{return vec2f(0.0,1.0);}}
 override WATER_CLIP:u32=0u;
 var<private> rez_fw:vec3<f32>;
 struct VsOut {{@builtin(position) clip:vec4<f32>,@location(0) @interpolate(flat) record:u32,

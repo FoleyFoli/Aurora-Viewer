@@ -922,6 +922,7 @@ mod tests {
     fn login(w: &mut World, max: &str, preferred: &str) {
         use aurora_llsd::llsd_map;
         w.login = Some(std::sync::Arc::new(aurora_net::LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: ME,
             session_id: Uuid::nil(),
             secure_session_id: Uuid::nil(),

@@ -13,6 +13,8 @@ fn transparent_pbr_sidedness_matches_colour_and_depth_on_gpu() {
         "fs_depth_contact",
         "fs_depth_contact_normal",
         "fs_depth_opaque",
+        "fs_water_blend_receiver",
+        "alpha_camera_side",
         "water_clip",
     ] {
         let start = object.find(&format!("fn {name}(")).expect("production fragment");
@@ -35,18 +37,33 @@ const BLEND_SPLIT:u32=0u;
 const DEPTH_CONTACT_ALPHA:f32=0.5;
 struct DrawRecord {{flags:vec4<u32>,tex:vec4<u32>,base_color:vec4<f32>,params:vec4<f32>}};
 @group(0) @binding(0) var<storage,read> records:array<DrawRecord>;
-struct Frame {{sky_cloud_pd2:vec4<f32>,params:vec4<f32>,camera_pos:vec4<f32>}};
-const frame=Frame(vec4<f32>(1.0),vec4<f32>(0.0),vec4<f32>(0.0,0.0,1.0,1.0));
+struct Frame {{sky_cloud_pd2:vec4<f32>,params:vec4<f32>,camera_pos:vec4<f32>,water_air:vec4<f32>}};
+const frame=Frame(vec4<f32>(1.0),vec4<f32>(0.0),vec4<f32>(0.0,0.0,1.0,1.0),vec4<f32>(0.0,-2.0,2.0,0.0));
 override WATER_CLIP:u32=0u;
 struct VsOut {{@builtin(position) clip:vec4<f32>,@location(0) @interpolate(flat) record:u32,
     @location(1) world_pos:vec3<f32>,@location(2) uv:vec2<f32>}};
 struct Material {{color:vec4<f32>}};
 struct Surface {{alpha:f32,color:vec3<f32>}};
-struct DepthMaskOut {{record:u32,uv:vec2<f32>,world_pos:vec3<f32>,normal:vec3<f32>,motion_cur:vec4<f32>,motion_prev:vec4<f32>}};
+struct DepthMaskOut {{record:u32,uv:vec2<f32>,world_pos:vec3<f32>,normal:vec3<f32>,motion_cur:vec4<f32>,motion_prev:vec4<f32>,clip:vec4<f32>}};
 fn portal_surface(r:DrawRecord,uv:vec2<f32>,aa:f32)->Surface {{return Surface(1.0,vec3<f32>(1.0));}}
 fn apply_fog(c:vec3<f32>,p:vec3<f32>)->vec3<f32> {{return c;}}
 fn portal_clip(r:DrawRecord,p:vec3<f32>) {{}}
-fn sample_tex(t:u32,uv:vec2<f32>)->vec4<f32> {{return vec4<f32>(1.0);}}
+// Within every face: no water, an exclusion, a trough, an exact tie, then a crest.
+fn alpha_water_hit(xy:vec2i)->vec2f {{
+    let x=xy.x % 16;
+    if(x<4){{return vec2f(0.0,1.0);}}
+    if(x<7){{return vec2f(0.75,0.0);}}
+    if(x<10){{return vec2f(0.25,1.0);}}
+    if(x<13){{return vec2f(0.50,1.0);}}
+    return vec2f(0.75,1.0);
+}}
+fn sample_tex(t:u32,uv:vec2<f32>)->vec4<f32> {{
+    if(t==1u) {{
+        let a=array<f32,4>(0.0,0.1,0.5,1.0)[min(u32(uv.y*4.0),3u)];
+        return vec4<f32>(1.0,1.0,1.0,a);
+    }}
+    return vec4<f32>(1.0);
+}}
 fn eval_material(v:VsOut,front:bool)->Material {{return Material(records[v.record].base_color);}}
 fn legacy_may_glare(r:DrawRecord,m:Material,p:vec3<f32>,f:vec2<f32>)->bool {{return false;}}
 fn shade_material(v:VsOut,m:Material)->Material {{return m;}}
@@ -58,18 +75,21 @@ fn normal_composition(r:DrawRecord)->f32 {{return 0.0;}}
     let positions=array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),vec2<f32>(3.0,-1.0),vec2<f32>(-1.0,3.0));
     let index=select(vertex,2u-vertex,records[instance].flags.y!=0u);
     let height=select(-1.0,1.0,records[instance].flags.z!=0u);
-    return VsOut(vec4<f32>(positions[index],0.5,1.0),instance,vec3<f32>(0.0,0.0,height),vec2<f32>(0.5));
+    return VsOut(vec4<f32>(positions[index],0.5,1.0),instance,vec3<f32>(0.0,0.0,height),positions[index]*vec2f(0.5,-0.5)+0.5);
 }}
 @fragment fn colour(v:VsOut,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {{return fs_blend(v,front);}}
 @fragment fn contact(v:VsOut,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {{
     fs_depth_contact(v,front); return vec4<f32>(1.0);
 }}
 @fragment fn normal(v:VsOut,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {{
-    let m=DepthMaskOut(v.record,v.uv,v.world_pos,vec3<f32>(0.0,0.0,1.0),vec4<f32>(0.0),vec4<f32>(0.0));
+    let m=DepthMaskOut(v.record,v.uv,v.world_pos,vec3<f32>(0.0,0.0,1.0),vec4<f32>(0.0),vec4<f32>(0.0),v.clip);
     return fs_depth_contact_normal(m,front);
 }}
 @fragment fn opaque(v:VsOut,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {{
     fs_depth_opaque(v,front); return vec4<f32>(1.0);
+}}
+@fragment fn receiver(v:VsOut,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {{
+    fs_water_blend_receiver(v,front); return vec4<f32>(1.0);
 }}
 "#,
         double_sided = flags::DOUBLE_SIDED,
@@ -86,19 +106,28 @@ fn normal_composition(r:DrawRecord)->f32 {{return 0.0;}}
         label: Some("production blended sidedness"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
+    const ENTRIES: [&str; 5] = ["colour", "contact", "normal", "opaque", "receiver"];
+    const ROWS: usize = ENTRIES.len() * 2 * 3;
+    const HEIGHT: u32 = (16 * ROWS) as u32;
     let mut records = Vec::<[u32; 16]>::new();
     // Every colour/depth cut, above and below the plane, for unclipped,
     // post-water and pre-water pipelines. This also covers the #1788 overlap.
-    for row in 0..24 {
+    for row in 0..ROWS {
         for (double, back) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut rec = [0; 16];
             rec[0] = flags::PBR | flags::ALPHA_BLEND | if double { flags::DOUBLE_SIDED } else { 0 };
             rec[1] = u32::from(back);
-            rec[2] = u32::from((row / 4) % 2 != 0);
+            rec[2] = u32::from((row / ENTRIES.len()) % 2 != 0);
+            rec[4] = u32::from(ENTRIES[row % ENTRIES.len()] == "receiver");
             for value in &mut rec[8..12] {
                 *value = 1.0_f32.to_bits();
             }
-            rec[11] = if row % 4 == 3 { 0.98_f32 } else { 0.6_f32 }.to_bits();
+            rec[11] = match ENTRIES[row % ENTRIES.len()] {
+                "opaque" => 0.98_f32,
+                "receiver" => 1.0_f32,
+                _ => 0.6_f32,
+            }
+            .to_bits();
             records.push(rec);
         }
     }
@@ -111,21 +140,21 @@ fn normal_composition(r:DrawRecord)->f32 {{return 0.0;}}
         &device,
         "sidedness pixels",
         64,
-        384,
+        HEIGHT,
         wgpu::TextureFormat::Rgba8Unorm,
         1,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sidedness readback"),
-        size: crate::readback::readback_size(384 * 256),
+        size: crate::readback::readback_size(u64::from(HEIGHT) * 256),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
-    for row in 0..24 {
-        let entry = ["colour", "contact", "normal", "opaque"][row % 4];
-        let water_clip = (row / 8) as f64;
+    for row in 0..ROWS {
+        let entry = ENTRIES[row % ENTRIES.len()];
+        let water_clip = (row / (2 * ENTRIES.len())) as f64;
         let pipelines = [false, true].map(|double_sided| {
             let pipeline = device.create_render_pipeline_cached(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
@@ -205,13 +234,24 @@ fn normal_composition(r:DrawRecord)->f32 {{return 0.0;}}
     readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("sidedness readback"));
     device.poll(wgpu::PollType::wait_indefinitely()).expect("sidedness completion");
     let pixels = readback.get_mapped_range(..).expect("sidedness pixels");
-    for row in 0..24 {
-        let clip = row / 8;
-        let above = (row / 4) % 2 != 0;
+    for row in 0..ROWS {
+        let clip = row / (2 * ENTRIES.len());
+        let above = (row / ENTRIES.len()) % 2 != 0;
         for column in 0..4 {
-            let offset = (row * 16 + 8) * 256 + (column * 16 + 8) * 4;
-            let visible = column != 1 && (clip == 0 || (clip == 1) == above);
-            assert_eq!(pixels[offset] > 0, visible, "pass {row}, front/back case {column}");
+            // At no hit or exclusion, fall back to the ordinary water plane.
+            // A valid hit uses depth, including a deterministic post-water tie.
+            for (x, near) in [(2, above), (5, above), (8, true), (11, true), (14, false)] {
+                for (opacity_idx, y) in [2, 6, 10, 14].into_iter().enumerate() {
+                    let offset = (row * 16 + y) * 256 + (column * 16 + x) * 4;
+                    let covered = ENTRIES[row % ENTRIES.len()] != "receiver" || opacity_idx == 3;
+                    let visible = column != 1 && covered && (clip == 0 || (clip == 1) == near);
+                    assert_eq!(
+                        pixels[offset] > 0,
+                        visible,
+                        "pass {row}, face {column}, hit {x}, opacity {opacity_idx}"
+                    );
+                }
+            }
         }
     }
 }
@@ -249,6 +289,7 @@ struct DrawRecord {{flags:vec4<u32>,tex:vec4<u32>,base_color:vec4<f32>,params:ve
 struct PickOut {{@builtin(position) clip:vec4<f32>,@location(0) uv:vec2<f32>,
     @location(1) st:vec2<f32>,@location(2) @interpolate(flat) record:u32,@location(3) world_pos:vec3<f32>}};
 fn portal_clip(r:DrawRecord,p:vec3<f32>) {{}}
+fn alpha_water_hit(xy:vec2i)->vec2f {{return vec2f(0.0,1.0);}}
 fn sample_tex(t:u32,uv:vec2<f32>)->vec4<f32> {{return vec4<f32>(1.0,1.0,1.0,f32(t)/255.0);}}
 {fragments}
 @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) r:u32)->PickOut {{

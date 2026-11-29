@@ -24,6 +24,23 @@ use uuid::Uuid;
 
 /// Frame of the region answer.
 const REGION_FRAME: u64 = 40;
+pub(super) const HORIZON_DISK: Uuid = Uuid::from_u128(0x9950_2aa0_0000_0000_0000_0000_0023_0001);
+
+// Local noise tile with an opaque bank, a soft edge and a clear interval.
+pub(super) const CLOUD_EDGE_TILE: Uuid = Uuid::from_u128(0x9950_2aa0_0000_0000_0000_0000_0028_0001);
+const HORIZON_CLOUD_BANK: Uuid = Uuid::from_u128(0x9950_2aa0_0000_0000_0000_0000_0025_0001);
+
+/// Frozen bank comparisons use an absolute EEP texture phase, independent
+/// of how long the default day ran before the offline region answered.
+pub(crate) fn is_frozen_cloud_bank(sky: &crate::world::eep::SkyFrame) -> bool {
+    matches!(sky.cloud_id, HORIZON_CLOUD_BANK | CLOUD_EDGE_TILE) && sky.cloud_scroll_rate == glam::Vec2::ZERO
+}
+
+pub(crate) fn cloud_edge_reference(sky: &crate::world::eep::SkyFrame) -> bool {
+    static BASELINE: OnceLock<bool> = OnceLock::new();
+    sky.cloud_id == CLOUD_EDGE_TILE
+        && *BASELINE.get_or_init(|| std::env::var("AURORA_WATER_CLOUD_EDGE_BASELINE").as_deref() == Ok("1"))
+}
 
 fn scenario() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
@@ -59,6 +76,107 @@ fn sky(sun: Vec3, moisture: f32, ice: f32) -> Llsd {
             "distance_multiplier" => 0.8,
         },
     }
+}
+
+/// Fixed EEP frames for comparing the sky to its reflection over the open
+/// ocean. The two ten-degree skies differ only in the size of the glow.
+pub(super) fn ocean_horizon(mode: &str) -> Option<Llsd> {
+    use crate::world::eep::SkyFrame;
+
+    let cloud_crossing = mode.starts_with("shadow-cloud-sun") || mode.starts_with("shadow-cloud-moon");
+    // Optional repeatable phases of the same passing bank.
+    let (mode, phase) = if cloud_crossing {
+        mode.rsplit_once('-')
+            .filter(|(_, suffix)| matches!(*suffix, "clear" | "thin" | "dense"))
+            .map_or((mode, None), |(name, suffix)| (name, Some(suffix)))
+    } else {
+        (mode, None)
+    };
+    let (sun_height, moon_height) = match mode {
+        "horizon-sun" => (1.0, -28.0),
+        "cloud-edge" => (2.0, -32.0),
+        "horizon-glare" | "horizon-wide" => (10.0, -28.0),
+        "horizon-twilight" => (-2.0, -28.0),
+        "horizon-day" => (35.0, -28.0),
+        "horizon-limb" => (0.0, -28.0),
+        "shadow-sun" | "shadow-cloud-sun" | "boat-sunset" => (5.0, -32.0),
+        "shadow-moon" | "shadow-cloud-moon" => (-32.0, 5.0),
+        "shadow-day" => (35.0, -32.0),
+        "horizon-cloud-sun" => (1.0, -28.0),
+        "horizon-moon" | "horizon-cloud-moon" => (-32.0, 1.0),
+        _ => return None,
+    };
+    // The open-ocean demo camera looks west and slightly north.
+    let rotation = |azimuth: f32, elevation: f32| {
+        let (y, x) = azimuth.to_radians().sin_cos();
+        let (z, r) = elevation.to_radians().sin_cos();
+        Quat::from_rotation_arc(Vec3::X, Vec3::new(r * x, r * y, z))
+    };
+    let moon_scene = matches!(mode, "horizon-moon" | "horizon-cloud-moon");
+    let mut frame = SkyFrame {
+        sun_rotation: rotation(if moon_scene { -16.0 } else { 164.0 }, sun_height),
+        moon_rotation: rotation(if moon_scene { 164.0 } else { -16.0 }, moon_height),
+        // The offline region has no grid asset server. The same neutral disk
+        // for both bodies isolates the effect of the atmosphere and EEP light.
+        sun_id: HORIZON_DISK,
+        moon_id: HORIZON_DISK,
+        cloud_scroll_rate: glam::Vec2::ZERO,
+        ..SkyFrame::default()
+    };
+    if matches!(mode, "shadow-sun" | "shadow-moon" | "shadow-day") || cloud_crossing {
+        // Same incidence on the bank for the matched sun and moon casts.
+        let (sun_az, moon_az) = if matches!(mode, "shadow-moon" | "shadow-cloud-moon") {
+            (55.0, 192.0)
+        } else {
+            (192.0, 55.0)
+        };
+        frame.sun_rotation = rotation(sun_az, sun_height);
+        frame.moon_rotation = rotation(moon_az, moon_height);
+        frame.cloud_scale = 0.0;
+    }
+    if mode == "boat-sunset" {
+        // The rear chase camera looks across the stern toward 111 degrees on the straight.
+        frame.sun_rotation = rotation(111.0, sun_height);
+        frame.cloud_scale = 0.0;
+    }
+    if mode == "horizon-limb" {
+        frame.cloud_scale = 0.0;
+    }
+    if matches!(mode, "horizon-cloud-sun" | "horizon-cloud-moon") || cloud_crossing {
+        frame.cloud_id = HORIZON_CLOUD_BANK;
+        frame.cloud_scale = if cloud_crossing { 0.16 } else { 0.32 };
+        frame.cloud_shadow = 0.25;
+        frame.cloud_pos_density1 = Vec3::new(0.0, 0.0, 1.0);
+        frame.cloud_pos_density2.z = 0.0;
+        // A slow drift carries the same edge across both celestial bodies.
+        frame.cloud_scroll_rate = glam::Vec2::new(0.0, 2.0);
+        if cloud_crossing {
+            frame.cloud_variance = 0.0;
+            if let Some(phase) = phase {
+                frame.cloud_scroll_rate = glam::Vec2::ZERO;
+                frame.cloud_pos_density1.y = match phase {
+                    "clear" => 0.91015625,
+                    "thin" => 0.65234375,
+                    _ => 0.40625,
+                };
+            }
+        }
+    }
+    if mode == "cloud-edge" {
+        frame.cloud_id = CLOUD_EDGE_TILE;
+        frame.cloud_scale = 0.42;
+        frame.cloud_shadow = 0.25;
+        frame.cloud_pos_density1 = Vec3::new(0.0, 0.671875, 1.0);
+        frame.cloud_pos_density2 = Vec3::new(0.0, 0.0, 0.65);
+        frame.cloud_variance = 0.04;
+    }
+    if matches!(mode, "horizon-glare" | "horizon-wide") {
+        // The EEP editor stores size as (2 - size) * 20 and focus as -5 * sharpness.
+        let size = if mode == "horizon-wide" { 1.90 } else { 1.75 };
+        frame.glow.x = (2.0 - size) * 20.0;
+        frame.glow.z = -0.5;
+    }
+    Some(frame.settings_llsd())
 }
 
 /// The scenario's sky, `None` when it is off.
@@ -225,11 +343,49 @@ fn halo() -> (Vec<u8>, u32, u32) {
     (px, N, N)
 }
 
+fn cloud_bank() -> (Vec<u8>, u32, u32) {
+    let side = 64;
+    let mut pixels = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let angle = std::f32::consts::TAU / side as f32;
+            let band = (y as f32 * angle + 0.35 * (x as f32 * angle).sin()).cos();
+            let noise = ((0.5 + 0.48 * band) * 255.0).round() as u8;
+            pixels.extend_from_slice(&[noise, noise, noise, 255]);
+        }
+    }
+    (pixels, side, side)
+}
+
+fn horizon_disk() -> (Vec<u8>, u32, u32) {
+    const N: u32 = 64;
+    let half = N as f32 * 0.5;
+    let mut pixels = Vec::with_capacity((N * N * 4) as usize);
+    for row in 0..N {
+        for col in 0..N {
+            let x = col as f32 + 0.5 - half;
+            let y = row as f32 + 0.5 - half;
+            let coverage = (half - 0.5 - x.hypot(y)).clamp(0.0, 1.0);
+            pixels.extend_from_slice(&[255, 255, 255, (255.0 * coverage).round() as u8]);
+        }
+    }
+    (pixels, N, N)
+}
+
 /// Pixels of the stand-in textures (RGBA8, rows top to bottom), in the
-/// offline demo's scenario only: these are the ids of Second Life's own
-/// textures, which a grid session fetches.
+/// offline demo. Grid sessions fetch their environment's referenced assets.
 pub fn texture(id: &Uuid) -> Option<(Vec<u8>, u32, u32)> {
-    if std::env::var_os("AURORA_DEMO").is_none() || view_direction().is_none() {
+    if std::env::var_os("AURORA_DEMO").is_none() {
+        None
+    } else if *id == CLOUD_EDGE_TILE {
+        let tile = include_bytes!("../assets/demo-cloud-edge.r8");
+        let rgba = tile.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        Some((rgba, 128, 128))
+    } else if *id == HORIZON_CLOUD_BANK {
+        Some(cloud_bank())
+    } else if *id == HORIZON_DISK {
+        Some(horizon_disk())
+    } else if view_direction().is_none() {
         None
     } else if *id == DEFAULT_RAINBOW_ID {
         Some(rainbow())
@@ -289,5 +445,114 @@ mod tests {
         };
         assert_eq!((s.moisture_level, s.ice_level, s.droplet_radius), (1.0, 0.0, 800.0));
         assert!(s.sun_direction().x < -0.9);
+    }
+
+    #[test]
+    fn low_cloud_scenes_share_one_bank_and_put_the_visible_body_at_one_degree() {
+        use crate::world::eep::Settings;
+        for (key, moon) in [("horizon-cloud-sun", false), ("horizon-cloud-moon", true)] {
+            let Some(Settings::Sky(sky)) = Settings::from_llsd(&ocean_horizon(key).unwrap()) else {
+                panic!("a sky");
+            };
+            let direction = if moon { sky.moon_direction() } else { sky.sun_direction() };
+            assert!((direction.z.asin().to_degrees() - 1.0).abs() < 0.001);
+            assert_eq!(sky.cloud_id, HORIZON_CLOUD_BANK);
+            assert!(sky.cloud_scale > 0.0 && sky.cloud_scroll_rate.y > 0.0);
+        }
+        let (pixels, width, height) = cloud_bank();
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        assert!(pixels.chunks_exact(4).any(|px| px[0] < 16));
+        assert!(pixels.chunks_exact(4).any(|px| px[0] > 240));
+    }
+
+    #[test]
+    fn cloud_edge_uses_frozen_phase_at_two_degrees() {
+        use crate::world::eep::Settings;
+        let Some(Settings::Sky(sky)) = Settings::from_llsd(&ocean_horizon("cloud-edge").unwrap()) else {
+            panic!("expected a sky");
+        };
+        assert!(is_frozen_cloud_bank(&sky));
+        assert_eq!(sky.cloud_id, CLOUD_EDGE_TILE);
+        assert!((sky.sun_direction().z.asin().to_degrees() - 2.0).abs() < 0.001);
+        assert_eq!(sky.cloud_pos_density1.y, 0.671875);
+        assert!(sky.cloud_pos_density2.z > 0.0);
+        let tile = include_bytes!("../assets/demo-cloud-edge.r8");
+        assert_eq!(tile.len(), 128 * 128);
+        assert!(tile.iter().max() > tile.iter().min());
+    }
+
+    #[test]
+    fn shadow_bank_uses_matched_sources_at_five_degrees() {
+        use crate::world::eep::Settings;
+        for (name, lunar, elevation) in [
+            ("shadow-sun", false, 5.0_f32),
+            ("shadow-moon", true, 5.0),
+            ("shadow-day", false, 35.0),
+        ] {
+            let Some(Settings::Sky(sky)) = Settings::from_llsd(&ocean_horizon(name).unwrap()) else {
+                panic!("a sky");
+            };
+            let (source, other) = if lunar {
+                (sky.moon_direction(), sky.sun_direction())
+            } else {
+                (sky.sun_direction(), sky.moon_direction())
+            };
+            assert!((source.z.asin().to_degrees() - elevation).abs() < 0.001);
+            assert!((source.y.atan2(source.x).to_degrees().rem_euclid(360.0) - 192.0).abs() < 0.001);
+            assert!(other.z < 0.0);
+            assert_eq!(sky.cloud_scale, 0.0);
+        }
+    }
+
+    #[test]
+    fn bank_cloud_crossing_uses_matching_sources_and_repeatable_weather() {
+        use crate::world::eep::Settings;
+        for body in ["sun", "moon"] {
+            let scenario = format!("shadow-cloud-{body}");
+            let decode = |key: &str| match Settings::from_llsd(&ocean_horizon(key).unwrap()).unwrap() {
+                Settings::Sky(frame) => frame,
+                _ => panic!("a sky"),
+            };
+            let moving = decode(&scenario);
+            assert_eq!(moving.cloud_id, HORIZON_CLOUD_BANK);
+            assert_eq!(moving.cloud_variance, 0.0);
+            assert!(moving.cloud_scroll_rate.y > 0.0);
+            let dir = if body == "sun" {
+                moving.sun_direction()
+            } else {
+                moving.moon_direction()
+            };
+            assert!((dir.z.asin().to_degrees() - 5.0).abs() < 0.001);
+            let phases = ["clear", "thin", "dense"].map(|p| decode(&format!("{scenario}-{p}")));
+            for fixed in &phases {
+                assert_eq!(fixed.cloud_scroll_rate, glam::Vec2::ZERO);
+                assert_eq!(fixed.cloud_id, moving.cloud_id);
+                assert_eq!(fixed.sun_rotation, moving.sun_rotation);
+                assert_eq!(fixed.moon_rotation, moving.moon_rotation);
+                assert_eq!(fixed.cloud_shadow, moving.cloud_shadow);
+            }
+            assert!(
+                phases[0].cloud_pos_density1 != phases[1].cloud_pos_density1
+                    && phases[1].cloud_pos_density1 != phases[2].cloud_pos_density1
+            );
+        }
+    }
+
+    #[test]
+    fn ten_degree_glare_fixtures_differ_only_in_glow_size() {
+        use crate::world::eep::Settings;
+
+        let load = |name| match Settings::from_llsd(&ocean_horizon(name).expect("horizon scenario")) {
+            Some(Settings::Sky(sky)) => sky,
+            _ => panic!("a sky"),
+        };
+        let standard = load("horizon-glare");
+        let mut wide = load("horizon-wide");
+        assert!((standard.sun_direction().z.asin().to_degrees() - 10.0).abs() < 0.001);
+        assert_eq!(standard.glow.z, -0.5);
+        assert_eq!(standard.glow.x, 5.0);
+        assert!((wide.glow.x - 2.0).abs() < 0.00001);
+        wide.glow.x = standard.glow.x;
+        assert_eq!(wide.settings_llsd(), standard.settings_llsd());
     }
 }

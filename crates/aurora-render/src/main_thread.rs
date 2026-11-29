@@ -1626,6 +1626,70 @@ impl Renderer {
         self.render_to_texture(params, &world, texture)
     }
 
+    /// Three opt-in, scene-only diagnostic renders from the same application frame.
+    /// A captured frame waits for the GPU, so each result belongs to its own mode.
+    pub fn capture_boat_wake_views(
+        &mut self,
+        params: &FrameParams,
+        lists: &DrawLists,
+    ) -> Result<Vec<(u32, u32, Vec<u8>)>, &'static str> {
+        let detail = self.settings.water_effects.vessel_breaker_detail;
+        self.capture_boat_modes(params, lists, [(false, false, detail), (true, false, detail), (true, true, detail)])
+    }
+
+    /// Compare contact foam, its rising sheet, and detached spray at the same instant.
+    pub fn capture_boat_contact_views(
+        &mut self,
+        params: &FrameParams,
+        lists: &DrawLists,
+    ) -> Result<Vec<(u32, u32, Vec<u8>)>, &'static str> {
+        if !self.settings.water_effects.vessel_foam {
+            return Err("Enable Boat wake foam, then try again.");
+        }
+        self.capture_boat_modes(params, lists, [(true, true, 0), (true, true, 1), (true, true, 2)])
+    }
+
+    fn capture_boat_modes(
+        &mut self,
+        params: &FrameParams,
+        lists: &DrawLists,
+        modes: [(bool, bool, u8); 3],
+    ) -> Result<Vec<(u32, u32, Vec<u8>)>, &'static str> {
+        if self.capture_request || self.capture_scene || self.captured.is_some() || self.snapshot_request.is_some() {
+            return Err("Another capture is in progress. Try again when it finishes.");
+        }
+        if !self.can_capture || !self.settings_applied() || self.vr_engaged() {
+            return Err("Wait for graphics settings to finish applying in the desktop viewer.");
+        }
+        let original = self.settings.water_effects;
+        if !(original.enabled && original.experimental_ocean && original.waves && original.interactions) {
+            return Err("Enable Enhanced water effects, FFT Ocean, waves and Boat wakes, then try again.");
+        }
+        let mut frozen = params.clone();
+        let instant = Instant::now();
+        frozen.anim_at.get_or_insert(instant);
+        frozen.tex_anim_at.get_or_insert(instant);
+        frozen.exposure_lock = true;
+        let mut images = Vec::with_capacity(3);
+        // Keep CPU emission and the saved profile untouched. Return the renderer
+        // to its original settings even if the driver refuses one of the reads.
+        for (wake, foam, detail) in modes {
+            self.settings.water_effects.vessel_breaker_detail = detail;
+            self.settings.water_effects.interactions = wake;
+            self.settings.water_effects.vessel_foam = foam;
+            self.capture_request = true;
+            self.render_world_texture_capture(frozen.clone(), lists);
+            self.capture_request = false;
+            if let Some(image) = self.captured.take() {
+                images.push(image);
+            } else {
+                break;
+            }
+        }
+        self.settings.water_effects = original;
+        if images.len() == 3 { Ok(images) } else { Err("The GPU did not return all three comparison frames.") }
+    }
+
     fn render_output(
         &mut self,
         params: FrameParams,
@@ -2232,15 +2296,13 @@ fn open_device(
     } else {
         return Err(RenderError::Device("INDIRECT_FIRST_INSTANCE unsupported".into()));
     }
-    // The fragment stage of the world passes reads five storage buffers
-    // (the frame group's 9, 16 and 24, the night sky's stars in stars.rs;
-    // the records; the texture pages), one more than wgpu's downlevel
-    // minimum. Drivers with descriptor indexing give far more: say so here
-    // rather than fail when the pipelines are made.
-    const FRAGMENT_STORAGE_BUFFERS: u32 = 5;
-    if alim.max_storage_buffers_per_shader_stage < FRAGMENT_STORAGE_BUFFERS {
+    // World passes expose four frame storage buffers (probes, water events,
+    // stars and the spectral ocean), draw records and the texture index.
+    // Order-aware transparency adds one more in the fragment stage.
+    const WORLD_STORAGE_BUFFERS: u32 = 7;
+    if alim.max_storage_buffers_per_shader_stage < WORLD_STORAGE_BUFFERS {
         return Err(RenderError::Device(format!(
-            "the GPU driver allows {} storage buffers per shader stage, {FRAGMENT_STORAGE_BUFFERS} are needed",
+            "the GPU driver allows {} storage buffers per shader stage, {WORLD_STORAGE_BUFFERS} are needed",
             alim.max_storage_buffers_per_shader_stage
         )));
     }

@@ -1,16 +1,28 @@
-//! Fine, path-following avatar displacement in the lower water-atlas viewport.
+//! Rasterize local avatar contacts and wider vessel wave trains into separate water-atlas strips.
 
 use crate::pipeline_cache::CachedPipelines;
 
 pub(crate) struct WakeGpu {
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
+    query_pipeline: wgpu::ComputePipeline,
+    query_group: wgpu::BindGroup,
+    query_result: wgpu::Buffer,
+    uniform: wgpu::Buffer,
+    camera_offset: u64,
 }
 
 impl WakeGpu {
-    pub fn new(device: &wgpu::Device, uniform: &wgpu::Buffer, events: &wgpu::Buffer, ground: &wgpu::TextureView) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        uniform: &wgpu::Buffer,
+        events: &wgpu::Buffer,
+        ground: &wgpu::TextureView,
+        atlas: &wgpu::TextureView,
+        camera_offset: u64,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("swept avatar water displacement"),
+            label: Some("swept water displacement"),
             source: wgpu::ShaderSource::Wgsl(crate::water_shader_source(
                 &["water_wake.wgsl"],
                 include_str!("shaders/water_wake.wgsl"),
@@ -22,7 +34,7 @@ impl WakeGpu {
             operation: wgpu::BlendOperation::Add,
         };
         let pipeline = device.create_render_pipeline_cached(&wgpu::RenderPipelineDescriptor {
-            label: Some("avatar water furrow atlas"),
+            label: Some("water wake atlas"),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -70,12 +82,58 @@ impl WakeGpu {
                 },
             ],
         });
-        Self { pipeline, group }
+        let query_pipeline = device.create_compute_pipeline_cached(&wgpu::ComputePipelineDescriptor {
+            label: Some("camera vessel height"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("query_vessel_height"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let query_result = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera vessel height"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let query_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera vessel height"),
+            layout: &query_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(atlas),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: query_result.as_entire_binding(),
+                },
+            ],
+        });
+        Self {
+            pipeline,
+            group,
+            query_pipeline,
+            query_group,
+            query_result,
+            uniform: uniform.clone(),
+            camera_offset,
+        }
     }
 
-    /// The coarse simulation has already read the old top half. Clear the
-    /// atlas, rasterize the fine half, then the caller copies in the new top.
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, atlas: &wgpu::TextureView, size: u32, events: u32) {
+    /// Rasterize contact and vessel strips before the caller restores the coarse strip.
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        atlas: &wgpu::TextureView,
+        size: u32,
+        events: u32,
+        vessels: std::ops::Range<u32>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("avatar water furrows"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -99,5 +157,26 @@ impl WakeGpu {
             pass.set_bind_group(0, &self.group, &[]);
             pass.draw(0..6, 0..events);
         }
+        if !vessels.is_empty() {
+            pass.set_viewport(0.0, (2 * size) as f32, size as f32, size as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 2 * size, size, size);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.draw(0..6, vessels);
+        }
+    }
+
+    pub fn query_camera(&self, encoder: &mut wgpu::CommandEncoder) {
+        // The scene uniform was zeroed by prepare. Keep active frames on
+        // this same command buffer so reflection, depth and color see one tide.
+        let mut query = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("camera vessel height"),
+            timestamp_writes: None,
+        });
+        query.set_pipeline(&self.query_pipeline);
+        query.set_bind_group(0, &self.query_group, &[]);
+        query.dispatch_workgroups(1, 1, 1);
+        drop(query);
+        encoder.copy_buffer_to_buffer(&self.query_result, 0, &self.uniform, self.camera_offset, 4);
     }
 }

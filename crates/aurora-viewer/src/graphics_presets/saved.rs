@@ -139,11 +139,13 @@ mod tests {
         s.draw_distance = 224.0;
         s.dof.enabled = true;
         s.water_effects.enabled = true;
+        s.water_effects.shoreward_waves = true;
         let saved = Saved::capture(&s);
         s.graphics_saved.insert("Photo / nuit 🌙".into(), saved.clone());
         let json = serde_json::to_string(&s).expect("serialize settings");
         let mut loaded: Settings = serde_json::from_str(&json).expect("load settings");
         Preset::Potato.apply(&mut loaded);
+        loaded.water_effects.shoreward_waves = false;
         loaded.fps_cap = false;
         loaded.fps_limit = 144;
         loaded.vsync = false;

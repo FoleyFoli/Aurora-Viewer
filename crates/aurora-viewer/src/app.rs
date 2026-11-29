@@ -55,6 +55,7 @@ mod buy_land;
 mod camera_presets;
 mod capture_360;
 mod chat_commands;
+mod water_capture;
 mod chat_import;
 mod click_pick;
 mod color_picker;
@@ -172,6 +173,7 @@ mod spinning_cat;
 mod stand_fidget;
 mod stand_fly;
 mod stream_list;
+mod wake_recording;
 mod suggest_demo;
 mod task_notecards;
 mod teleport_lookup;
@@ -610,6 +612,9 @@ pub struct App {
     /// Duration of the frame before the last one (s).
     prev_dt: f32,
     start: Instant,
+    /// One phase-continuous enhanced-water snapshot for the entire frame.
+    water_wave_runtime: aurora_render::water_controls::WaveRuntime,
+    water_capture: Option<water_capture::Request>,
     right_drag: bool,
     /// The camera's vertical angle last sent in AgentFOV.
     sent_fov: f32,
@@ -877,6 +882,8 @@ pub struct App {
     /// output told the input method to drop its composition, since the start
     /// (scripts/test-ime-linux.py).
     demo_ime_interrupts: u64,
+    // The recording fixture advances by one 60 Hz step per rendered world frame.
+    wake_record_frame: u64,
     demo_rlva_frame: Option<u64>,
     /// Whether RLVa runs in this start of the viewer: it starts with a
     /// login, and the preference (`settings.rlva_enabled`) only applies at
@@ -1373,6 +1380,7 @@ pub struct App {
     /// _NIGHT_SKY) in an automated capture, held until its last frame
     /// (`hold_demo_sky_view`): eye and target.
     demo_sky_view: Option<(Vec3, Vec3)>,
+    wake_recorder: Option<wake_recording::Recorder>,
 }
 
 /// The bandwidth setting, or AURORA_BANDWIDTH_KBPS for this launch: a value
@@ -1869,6 +1877,24 @@ impl App {
         // the regional 12 / 24 hours and time zone of the bars' clock, read once
         ui::bars::clock::read_system_clock();
         let mut settings = Settings::load();
+        let startup_water = settings.water_effects.for_session(std::env::var("AURORA_DEMO").as_deref() == Ok("1"));
+        log::info!(
+            "Aurora Water startup: effects={}, FFT={}, boat wakes={}, boat wake foam={}, shoreward waves={}, shoreline foam={}, wet ground={}, distant shading={}, crest foam={}, extended coast={}, reflection level={}, swell amplitude={}, swell length={}, chop={}",
+            startup_water.enabled,
+            startup_water.experimental_ocean,
+            startup_water.interactions,
+            startup_water.vessel_foam,
+            startup_water.shoreward_waves,
+            startup_water.shore_foam,
+            startup_water.wet_ground,
+            startup_water.distant_swell_shading,
+            startup_water.crest_foam,
+            startup_water.extend_ocean_terrain,
+            settings.water_reflections,
+            startup_water.macro_amplitude,
+            startup_water.ocean_swell_length,
+            startup_water.ocean_choppiness,
+        );
         if std::env::var("AURORA_DEMO").as_deref() == Ok("1")
             && std::env::var("AURORA_DEMO_INVENTORY")
                 .is_ok_and(|mode| matches!(mode.as_str(), "delete-confirm" | "delete-tab") || mode.starts_with("aurora-delete-confirm"))
@@ -2122,6 +2148,8 @@ impl App {
             last_frame: Instant::now(),
             prev_dt: 0.0,
             start: Instant::now(),
+            water_wave_runtime: Default::default(),
+            water_capture: None,
             right_drag: false,
             sent_fov: crate::camera::DEFAULT_FOV,
             cursor_hold: Default::default(),
@@ -2254,6 +2282,7 @@ impl App {
             loading_target: 0.0,
             frame_count: 0,
             demo_ime_interrupts: 0,
+            wake_record_frame: 0,
             demo_rlva_frame: None,
             rlva_switch,
             rlva_minimap: Default::default(),
@@ -2560,6 +2589,7 @@ impl App {
             folders: Default::default(),
             settings_backup: Default::default(),
             stream_list: Default::default(),
+            wake_recorder: std::env::var_os("AURORA_LIVE_WAKE_RECORDING").map(|root| wake_recording::Recorder::new(root.into())),
             capture: std::env::var_os("AURORA_CAPTURE").map(|p| {
                 let frames = std::env::var("AURORA_CAPTURE_FRAMES").unwrap_or_default();
                 (
@@ -11855,6 +11885,56 @@ impl App {
             self.world.auto_land(&self.input);
         }
         self.update_native_movelock();
+        // Resolve once before flotation/camera sampling, then reuse these EEP
+        // frames below. Every surface consumer receives the same wave phase.
+        self.world.eep.set_manual_transition(self.settings.env_manual_transition);
+        let (sky_frame, water_frame) = self.world.environment_frames(&mut self.panels.time_of_day);
+        let session_water = self.settings.water_effects.for_session(self.demo);
+        let water_visibility_probe = crate::demo::water::visibility_probe(self.demo, session_water.experimental_ocean);
+        let water_flicker = if water_visibility_probe {
+            Some(aurora_render::water_effects::FlickerDiagnostic::Baseline)
+        } else {
+            crate::demo::water::flicker_diagnostic(self.demo, session_water.experimental_ocean)
+        };
+        if let Some(mode) = water_flicker {
+            crate::demo::water::log_flicker(mode);
+        }
+        let record_wake = self.demo && self.capture.is_some() && crate::demo::water::record_wake();
+        let water_frame_number = if record_wake { self.wake_record_frame } else { self.frame_count };
+        let water_time = if water_flicker.is_some() {
+            8.0
+        } else if self.demo {
+            crate::demo::water::inspection_time(world_clock(), water_frame_number)
+        } else {
+            world_clock()
+        };
+        // Fixed-phase offline probes must resolve requested strengths immediately:
+        // a stopped clock cannot advance the normal control smoothing. Recreate
+        // only this test runtime; flotation and every GPU consumer still share it.
+        if self.demo && (crate::demo::water::inspection_frozen() || water_flicker.is_some()) {
+            self.water_wave_runtime = Default::default();
+        }
+        let fft_water =
+            session_water.enabled && session_water.waves && session_water.experimental_ocean;
+        let water_wave_frame = if fft_water && !self.demo {
+            let unix = self.world.wave_utc.unix(world_now());
+            self.water_wave_runtime.advance_shared(
+                unix,
+                self.world.shared_wave_schedule(),
+                |time| self.world.shared_wave_directions_at(time),
+                || self.world.shared_wave_keys_utc(),
+                [session_water.macro_amplitude, session_water.micro_amplitude],
+            )
+        } else {
+            self.water_wave_runtime.advance_model(
+                water_time,
+                water_frame.wave1,
+                water_frame.wave2,
+                session_water.macro_amplitude,
+                session_water.micro_amplitude,
+                fft_water,
+            )
+        };
         self.update_movement();
         self.update_weather_now();
         if self.demo {
@@ -12133,8 +12213,9 @@ impl App {
                 &mut self.camera,
                 &mut self.settings,
                 &mut self.world,
+                &mut self.scene,
                 &mut self.panels,
-                self.frame_count,
+                water_frame_number,
                 self.start.elapsed().as_secs_f32(),
             )
         {
@@ -12685,6 +12766,7 @@ impl App {
             if self.world.shape_tweens.active() {
                 self.world.shape_tweens.step(Instant::now());
             }
+            self.scene.extend_ocean_terrain = self.settings.water_effects.for_session(self.demo).extend_ocean_terrain;
             self.scene.sync(&mut gfx.renderer, &mut self.world, &cull);
             self.frame_profile.lap(Lap::Sync);
             {
@@ -12813,7 +12895,20 @@ impl App {
                 (self.camera.first_person_view() && studio_view.is_none()).then_some(self.settings.camera.show_avatar_in_mouselook),
             );
             self.scene.update_portal_clipping(&mut gfx.renderer, &self.world);
-            self.scene.build_lists(&mut gfx.renderer, &cull, self.settings.shadows);
+            static DISTANT_REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            self.scene.distant_ocean_demo = self.demo
+                && *DISTANT_REQUESTED
+                    .get_or_init(|| std::env::var_os("AURORA_DEMO_OCEAN_DISTANCE").as_deref() == Some(std::ffi::OsStr::new("1")));
+            static OCEAN_COMPARE: std::sync::OnceLock<aurora_render::OceanCompare> = std::sync::OnceLock::new();
+            self.scene.ocean_compare = OCEAN_COMPARE
+                .get_or_init(|| aurora_render::OceanCompare::parse(std::env::var("AURORA_DEMO_OCEAN_COMPARE").ok().as_deref()))
+                .offline(self.demo, self.scene.distant_ocean_demo);
+            self.scene.build_lists(
+                &mut gfx.renderer,
+                &cull,
+                self.settings.shadows,
+                self.settings.water_effects.for_session(self.demo).render(),
+            );
             // the poser's subject drawn as meshes or not (an impostor, a
             // jelly doll, first person): its part falls back to the bones
             self.ik_editor
@@ -13132,8 +13227,6 @@ impl App {
 
         // ---- environment: local preset > parcel > region (or default day),
         // with crossfades; the simulator sun only for regions without EEP
-        self.world.eep.set_manual_transition(self.settings.env_manual_transition);
-        let (sky_frame, water_frame) = self.world.environment_frames(&mut self.panels.time_of_day);
         self.world.sky_directions = (sky_frame.sun_direction(), sky_frame.moon_direction());
         // cloud scroll (LLEnvironment::updateCloudScroll: rate / 100 per
         // second), held still by the photo's light (pauseCloudScroll)
@@ -13144,11 +13237,19 @@ impl App {
             self.world.cloud_scroll.x.rem_euclid(1024.0),
             self.world.cloud_scroll.y.rem_euclid(1024.0),
         );
-        let mut env = Environment::from_eep(&sky_frame, &water_frame, self.world.cloud_scroll, self.settings.draw_distance)
+        let cloud_scroll = if self.demo && crate::demo::sky::is_frozen_cloud_bank(&sky_frame) {
+            glam::Vec2::ZERO
+        } else {
+            self.world.cloud_scroll
+        };
+        let mut env = Environment::from_eep(&sky_frame, &water_frame, cloud_scroll, self.settings.draw_distance)
             .with_colored_ambient(
                 &sky_frame,
                 crate::world::env::colored_ambient_now(self.settings.colored_sky_ambient),
             );
+        env.sky.cloud_origin_phase = crate::world::env::cloud_origin_phase(self.world.main_origin().unwrap_or_default(), sky_frame.cloud_scale);
+        env.sky.cloud_track_base = self.world.eep.cloud_track_base();
+        env.sky.cloud_edge_reference = self.demo && crate::demo::sky::cloud_edge_reference(&sky_frame);
         if studio_view.is_some() && self.avatar_studio.lighting == crate::avatar_studio::Lighting::Studio {
             env = Environment::from_eep(
                 &crate::world::eep::SkyFrame::with_sun(
@@ -13158,6 +13259,9 @@ impl App {
                 glam::Vec2::ZERO,
                 64.0,
             );
+        }
+        if fft_water {
+            env.water.fft_normal_scroll = self.water_wave_runtime.normal_scroll();
         }
         if let Some(sun) = self.demo.then(crate::demo::sun_override).flatten() {
             env.sun_dir = sun;
@@ -13228,9 +13332,48 @@ impl App {
             self.scene.update_water_effects(
                 &self.world,
                 self.camera.position,
-                world_clock(),
-                self.settings.water_effects.render(),
+                self.camera.target.truncate(),
+                water_time,
+                aurora_render::WaterEffects {
+                    wave_frame: Some(water_wave_frame),
+                    ..self.settings.water_effects.for_session(self.demo).render()
+                },
             );
+            if let Some(frame) = self.scene.lists.water_ground.shoreward_controls.as_mut() {
+                frame.zones = crate::surf_zones::active(
+                    &self.settings,
+                    &self.world,
+                    crate::demo::water::wave_authoring(self.demo),
+                    &frame.chart,
+                    self.camera.target.truncate(),
+                );
+            }
+            self.scene.sync_shore_receivers(&mut gfx.renderer, &self.world);
+        }
+        if let Some(request) = self.water_capture.take() {
+            let (next, notice) = request.poll(|| {
+                if !in_world {
+                    anyhow::bail!("{}", aurora_i18n::tr!("water-capture-enter"));
+                }
+                let ground = &self.scene.lists.water_ground;
+                if ground.heights.len() != 4096 || ground.extent <= 0.0 {
+                    anyhow::bail!("{}", aurora_i18n::tr!("water-capture-loading"));
+                }
+                let mut effects = session_water.render();
+                effects.wave_frame = Some(water_wave_frame);
+                let planes: Vec<_> = self.world.regions.values().filter_map(|r| {
+                    let offset = self.world.region_offset(r.handle)?;
+                    let level = r.info.as_ref()?.water_height;
+                    Some([offset.x, offset.y, r.heightmap.size_x as f32, r.heightmap.size_y as f32, level])
+                }).collect();
+                let metadata = water_capture::frame_metadata(ground, effects, water_time, self.world.main_water_height(),
+                    &planes, self.camera.position, self.camera.target, self.camera.fov_y, view, proj);
+                Ok((ground.clone(), effects, metadata))
+            });
+            self.water_capture = next;
+            if let Some(text) = notice {
+                self.world.system_message(text);
+            }
         }
         // particles
         if in_world {
@@ -13481,10 +13624,24 @@ impl App {
             },
             far: self.settings.draw_distance,
             fov_y: render_fov,
-            time: if self.demo {
-                crate::demo::water::inspection_time(world_clock())
-            } else {
-                world_clock()
+            time: water_time,
+            water_wave_frame: Some(water_wave_frame),
+            water_flicker_diagnostic: water_flicker.unwrap_or_default(),
+            water_visibility_probe,
+            water_state_trace: {
+                // Exact offline gate. Do not freeze clocks or alter controls here.
+                static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let active = self.settings.water_effects.for_session(self.demo).render();
+                let enabled = self.demo
+                    && active.enabled
+                    && active.waves
+                    && active.experimental_ocean
+                    && *REQUESTED.get_or_init(|| {
+                        let requested = std::env::var_os("AURORA_DEMO_WATER_STATE_TRACE");
+                        requested.as_deref() == Some(std::ffi::OsStr::new("1"))
+                            && aurora_render::water_state_trace::gate(true, true, aurora_updater::test_environment().is_some(), Some("1"))
+                    });
+                enabled.then(|| self.scene.water_state_trace(self.frame_count))
             },
             // (objects still rez in while the world is frozen: the camera
             // finds new ones)
@@ -14567,6 +14724,25 @@ impl App {
         }
         // the second camera's view, drawn after this frame
         gfx.renderer.second_view = self.second_camera_job;
+        // Arm the capture on the frame whose water and boat were just prepared.
+        // A late pipeline or GPU readback holds the fixture clock at that target.
+        let wake_world_ready = record_wake && matches!(self.screen, Screen::World) && gfx.renderer.settings_applied() && !self.scene_paused();
+        if wake_world_ready
+            && self.capture.as_ref().and_then(|(files, _)| files.first()).is_some_and(|(at, _)| *at == water_frame_number)
+            && !self.inventory_images.auto_capture_pending
+            && self.inventory_images.capturing.is_none()
+            && !self.scene_capture_pending
+        {
+            gfx.renderer.capture_request = true;
+            self.inventory_images.auto_capture_pending = true;
+        }
+        if let Some(recorder) = &mut self.wake_recorder {
+            let region = if matches!(self.screen, Screen::World) && !lists.water.is_empty() { self.world.main_region } else { None };
+            let message = recorder.frame(region, &fp, lists, &mut gfx.renderer);
+            if let Some(message) = message {
+                self.world.system_notice(message, crate::world::notice_topics::Topic::Info);
+            }
+        }
         let stats = if self.demo && gfx.renderer.capture_request && std::env::var_os("AURORA_DEMO_RENDER_TEXTURE").is_some() {
             gfx.renderer.render_world_texture_capture(fp, lists)
         } else {
@@ -15310,7 +15486,8 @@ impl App {
             }
         }
         if let Some((files, exit)) = &mut self.capture {
-            if !self.inventory_images.auto_capture_pending
+            if !record_wake
+                && !self.inventory_images.auto_capture_pending
                 && files.iter().any(|(at, _)| *at <= self.frame_count)
                 && self.inventory_images.capturing.is_none()
                 && !self.scene_capture_pending
@@ -15320,8 +15497,9 @@ impl App {
                 gfx.renderer.capture_request = true;
                 self.inventory_images.auto_capture_pending = true;
             }
-            // the picture of the earliest pending capture
-            if let Some((w, h, px)) = gfx.renderer.captured.take()
+            // The picture of the earliest pending capture.
+            if (!record_wake || self.inventory_images.auto_capture_pending)
+                && let Some((w, h, px)) = gfx.renderer.captured.take()
                 && !files.is_empty()
             {
                 self.inventory_images.auto_capture_pending = false;
@@ -15334,6 +15512,11 @@ impl App {
                     self.quit_at = Some(Instant::now());
                 }
             }
+        }
+        if wake_world_ready
+            && self.capture.as_ref().and_then(|(files, _)| files.first()).is_some_and(|(at, _)| *at > water_frame_number)
+        {
+            self.wake_record_frame += 1;
         }
         let mut net = self.net.stats.snapshot();
         if self.demo {
@@ -16763,7 +16946,7 @@ impl App {
                 s.shadow_quality,
                 s.reflection_probes,
                 s.mirrors,
-                s.render_settings(),
+                s.render_settings(self.demo),
             )
         });
         let in_world = self.in_world();
@@ -16921,6 +17104,12 @@ impl App {
     /// Local chat from the chat bar or the conversations window: a chat bar
     /// command (FSCmdLine) or a line sent on its channel.
     fn send_local_chat(&mut self, mut c: ui::chat::OutgoingChat) {
+        if c.channel == 0 && water_capture::command(&c.message) {
+            if self.water_capture.is_none() {
+                self.water_capture = Some(water_capture::Request::Pending);
+            }
+            return;
+        }
         if c.channel == 0 {
             // the OOC close and the MU* pose first, then the gesture
             // (FSNearbyChat::sendChat), and the channel read again from what
@@ -18742,6 +18931,17 @@ impl App {
         // the Legacy Viewer's CameraAngle is the user's under @setcam too
         // (panel_preferences_move.xml): only bounded by the fov limits
         self.options_ui.rlva_camera_fov_locked = false;
+        self.options_ui.offline_water = self.demo;
+        self.options_ui.wave_authoring = crate::demo::water::wave_authoring(self.demo);
+        self.options_ui.coastal_status = self.scene.coastal_status();
+        self.options_ui.coastal_view = self.scene.coastal_view;
+        self.options_ui.coastal_edge =
+            if open && self.options_ui.page == ui::options::Page::Graphics && self.settings.water_effects.for_session(self.demo).extend_ocean_terrain {
+                self.scene.coastal_edge_ground(&self.world, self.camera.target.truncate())
+            } else {
+                None
+            };
+        self.options_ui.shoreward_detection = self.scene.shoreward_detection();
         self.options_ui.joystick = self.joystick.snapshot.clone();
         self.options_ui.game_control = crate::game_control::View::of(&self.game_control.engine);
         self.options_ui.flycam_active = self.joystick.active;
@@ -22448,6 +22648,22 @@ impl App {
                 self.draw_env_editor(&ctx, &p);
                 self.draw_day_editor(&ctx, &p);
                 self.draw_options(&ctx, &p, &mut a);
+                if crate::demo::water::wave_authoring(self.demo) && self.options_ui.surf_editor.open {
+                    let prim = crate::surf_zones::prim_placement(&self.world, &self.build.selection);
+                    let chart = self.scene.lists.water_ground.shoreward_controls.as_ref().map(|f| f.chart.as_ref());
+                    if self.options_ui.surf_editor.show(
+                        ui,
+                        &self.build.cam,
+                        &mut self.settings,
+                        &self.world,
+                        self.demo,
+                        self.camera.target.truncate(),
+                        chart,
+                        prim,
+                    ) {
+                        self.settings.save();
+                    }
+                }
                 self.startup_windows.remember(&self.panels, &mut self.settings);
                 self.chat_ui.remember_layout(&mut self.settings);
                 self.settings.show_camera_controls = self.panels.camera_controls;
@@ -26316,6 +26532,20 @@ impl ApplicationHandler for App {
         let held_pointer = self.cursor_hold.held() && cursor_hold::held_from_ui(&event);
         // Repeated position reports must not put egui's hover back while typing.
         let stationary_hidden_pointer = self.typing_pointer.hidden() && matches!(event, WindowEvent::CursorMoved { .. });
+        // This shortcut exists only in the separately launched wake recorder.
+        if matches!(self.screen, Screen::World)
+            && matches!(&event, WindowEvent::KeyboardInput { event: ke, .. }
+                if ke.physical_key == PhysicalKey::Code(KeyCode::F8) && !self.egui_ctx.egui_wants_keyboard_input())
+            && let Some(recorder) = &mut self.wake_recorder
+        {
+            if let WindowEvent::KeyboardInput { event: ke, .. } = &event
+                && ke.state == ElementState::Pressed && !ke.repeat
+            {
+                let message = recorder.arm(self.world.main_region);
+                self.world.system_notice(message, crate::world::notice_topics::Topic::Info);
+            }
+            return;
+        }
         // AltGr's shortcut key must not also reach egui as a plain key:
         // for example G would snap a selection while Ctrl+Alt+G runs.
         // Releases still clear any key pressed before AltGr was held.
@@ -26414,6 +26644,7 @@ impl ApplicationHandler for App {
                         &self.settings,
                         &self.snapshots.ui.light,
                         self.panels.snapshot,
+                        self.demo,
                     ));
                 }
                 g.renderer.resize(s.width, s.height);
@@ -26429,6 +26660,7 @@ impl ApplicationHandler for App {
                         &self.settings,
                         &self.snapshots.ui.light,
                         self.panels.snapshot,
+                        self.demo,
                     ));
                 }
             }

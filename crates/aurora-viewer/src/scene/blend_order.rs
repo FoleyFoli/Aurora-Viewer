@@ -541,18 +541,14 @@ pub fn quiet_runs(entries: &[BlendEntry], runs: &[u32], out: &mut Vec<u32>) {
     }));
 }
 
-/// Which side of the water a blended object is drawn on, by its bounding
-/// sphere (centre height, radius) against `plane`, the agent region's water
-/// height, given only while the camera is above it: `(after, before)` the
-/// water. A group reaching above the plane goes after it
-/// (POOL_ALPHA_POST_WATER), one reaching below it before
-/// (POOL_ALPHA_PRE_WATER), one crossing it in both, each draw clipped to its
-/// side (LLDrawPoolAlpha::renderPostDeferred, lldrawpoolalpha.cpp, and
-/// waterClip in deferredUtil.glsl). Without a plane (camera under water, no
-/// region) everything goes after, as before.
-pub fn water_sides(center_z: f32, radius: f32, plane: Option<f32>) -> (bool, bool) {
-    match plane {
-        Some(h) => (center_z + radius >= h, center_z - radius < h),
+/// Whether the face must be submitted after and before the water. A face whose
+/// sphere intersects the displaced surface band is submitted to both pools;
+/// per-pixel interface depth decides which pool owns each fragment. A zero-width
+/// band preserves the legacy agent-region plane, including the equality rule.
+/// Without a band (underwater camera or no region), the face is drawn after water.
+pub fn water_sides(center_z: f32, radius: f32, band: Option<[f32; 2]>) -> (bool, bool) {
+    match band {
+        Some([low, high]) => (center_z + radius >= low, center_z - radius < high),
         None => (true, false),
     }
 }
@@ -569,7 +565,7 @@ const FACE_HEIGHT_SLACK: f32 = 0.01;
 /// standing above the water was drawn a second time before it, every
 /// fragment clipped. The image is the same either way, each draw being
 /// clipped to its side of the plane.
-pub fn water_sides_of(center_z: f32, radius: f32, face: Option<(f32, f32)>, plane: Option<f32>) -> (bool, bool) {
+pub fn water_sides_of(center_z: f32, radius: f32, face: Option<(f32, f32)>, plane: Option<[f32; 2]>) -> (bool, bool) {
     let sphere = water_sides(center_z, radius, plane);
     let Some((z, half)) = face.filter(|(z, half)| z.is_finite() && half.is_finite()) else {
         return sphere;
@@ -1007,11 +1003,23 @@ mod tests {
 
     #[test]
     fn water_sides_follow_the_legacy_pools() {
-        let h = Some(20.0);
+        let waves = Some([13.8, 26.2]);
+        assert_eq!(water_sides(20.25, 0.05, waves), (true, true));
+        assert_eq!(water_sides(19.75, 0.05, waves), (true, true));
+        assert_eq!(water_sides(12.0, 0.05, waves), (false, true));
+        assert_eq!(water_sides(28.0, 0.05, waves), (true, false));
+        let h = Some([20.0, 20.0]);
         assert_eq!(water_sides(30.0, 2.0, h), (true, false), "above: after the water only");
         assert_eq!(water_sides(10.0, 2.0, h), (false, true), "below: before the water only");
         assert_eq!(water_sides(20.5, 2.0, h), (true, true), "crossing: both, clipped");
         assert_eq!(water_sides(10.0, 2.0, None), (true, false), "camera under water: as before");
+    }
+
+    #[test]
+    fn a_small_blended_face_near_a_moving_crest_is_submitted_to_both_pools() {
+        let face = Some((21.0, 0.05));
+        assert_eq!(water_sides_of(20.5, 3.0, face, Some([20.0, 20.0])), (true, false));
+        assert_eq!(water_sides_of(20.5, 3.0, face, Some([18.5, 21.5])), (true, true));
     }
 
     /// A face is sorted by its own height where it is known: an object whose
@@ -1019,7 +1027,7 @@ mod tests {
     /// the water.
     #[test]
     fn a_face_above_the_water_is_not_drawn_before_it_for_its_objects_sphere() {
-        let h = Some(20.0);
+        let h = Some([20.0, 20.0]);
         // a wide panel standing on the shore: sphere of 15 m centred at 30 m
         assert_eq!(water_sides(30.0, 15.0, h), (true, true), "by the sphere: both sides");
         assert_eq!(

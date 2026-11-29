@@ -1225,6 +1225,7 @@ mod tests {
 
     fn logged_in(world: &mut World) {
         world.login = Some(Arc::new(aurora_net::LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: world.agent_id,
             session_id: uuid::Uuid::nil(),
             secure_session_id: uuid::Uuid::nil(),

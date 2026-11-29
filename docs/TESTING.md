@@ -1,5 +1,19 @@
 # Test options and profiling
 
+## Enhanced FFT dock and water-entry checks
+
+Run `Test-Dock-Contact.cmd` from the extracted v47 kit after building. For the avatar, compare the dock at normal strength and with `calm clear`. Watch alternate foot contacts and the split around a narrow post. Use `hand` to watch an arm move against a stationary root. The raised deck should stay clear of the surface. Use `drop` and `lower` for a linked vehicle approaching the same water at different rates. Add `control` to suppress local motion, splashes and bubbles for a matched view. Check the existing `Test-Boat-Wake.cmd` course for wake continuity through turns and stops. The native viewer fixture uses a linked body, cab and four wheels. The smaller offscreen renderer fixture uses one pitched rectangular body to isolate entry placement.
+
+The [dock contact replay inputs](../scripts/dock-contact-replay/) include the twelve-float records accepted by `shore_contact_receiver_color_replay`, instructions for paired renders and the reproducers for the original body and entry events. The JSON in `Test-Images/Rigid-Entry-v47.json` identifies the local producer inputs. The staged body records have their XY origin moved into the dock view for rendering. Separate producer tests exercise dry ground, missing poses, teleports, overlapping link parts, still water and motion with foam off. The GPU tests `fft_dock_motion_survives_foam_off_and_shares_boat_particle_budget_gpu`, `fft_piling_front_splits_and_travels_with_all_foam_off` and `fft_entry_has_compression_and_drawdown_across_subcell_translations_gpu` exercise the Enhanced renderer directly.
+
+`Test-Shore-Lap.cmd cliff` enables local spray in the moving cliff scene. `Test-Shore-Lap.cmd cliff exposed` selects macro 2 and micro 1 to reproduce the wave settings of the controlled spray test. Use `Test-Shore-Lap.cmd cliff fixed` to inspect the existing frozen rock material. Observe the toe of the wall over several wave periods when comparing normal and exposed runs.
+
+For a field check, observe a nearby raised deck and posts, then an exposed wall with a grounded footing and a sheltered face on the same coast. Watch ordinary water first, then a hard arrival. Repeat with a swimmer whose hand moves while the torso stays almost still. Compare the same site between two already-loaded viewers and capture the camera angle and EEP conditions. Record resolution, render scale, graphics preset and frame times separately from the visual review.
+
+The v34 hull-contact replay lives in [wake-contact-replay](../scripts/wake-contact-replay/). Its paired broadside and stern-quarter views compare the same hull, turn, water and sun. The Windows kit includes the already rendered video, PNG and diagnostics under `Test-Images/Hull-Contact-v34.*`. To repeat the native viewer's three-way test at low sun, run `Test-Record-Wakes.cmd -Contact -Speed 21 -Sky Sunset`. The `heeled` demo option banks the fixture during its port turn, and `side-view` follows the forward waterline. `hull-surface` selects surface foam, `hull-sheet` enables the raised sheet, and the full setting also allows spray. The live launcher `Record-My-Boat.cmd -Contact` sets `AURORA_LIVE_WAKE_RECORDING_MODE=contact`. F8 during an active contact saves six groups of three frozen scene captures and a local HTML viewer.
+
+For the v32/v33 boat-wake comparison, see [the wake shape replay](../scripts/wake-shape-replay/). The Windows source kit includes the recorded comparison, still frames and a six-angle open-water reflection check under `Test-Images`.
+
 All the `AURORA_*` environment variables of the viewer: demo mode,
 screenshots, test scenarios, forced settings and profiling. The command-line
 arguments are in the [README](../README.md#command-line).
@@ -16308,10 +16322,146 @@ rendered Gerstner spectrum at all qualities and several depths.
 | Variable | Purpose |
 |---|---|
 | `AURORA_DEMO_WATER=medium` | Offline coast, moving hull, pillars, wading and submerged avatars |
+| `Test-Record-Wakes.cmd` in the Windows wake recording kit | Captures a fixed-camera 7 and 21 mph course at matching 60 Hz simulation ticks in three wake modes under two skies. Builds the viewer and assembles side-by-side recordings. |
+| `Record-My-Boat.cmd` in the same kit | F8 starts six sets of scene-only captures during normal boating. The three renders in each set share a scene and camera. Open the take's local index.html for a timed comparison. |
+| `AURORA_DEMO_WATER=medium:ocean:fft:scale:submerged-edge:interactive` | Stationary hull above two submerged matte objects for water-silhouette comparisons. |
+| `AURORA_DEMO_WATER=medium:ocean:fft:boat-wake:wake-foam:interactive:realtime` | Fixed-camera run, port turn and stop. Add `stern-view` or `bow-view` for a rear or low forward chase camera, and `no-wake-foam` for a matched bare wake. Add `fast-boat` for 7.33 m/s and a ten-second stop. Set `AURORA_DEMO_SKY=boat-sunset` for a low sun ahead of the chase camera on the straight leg. |
+| `AURORA_DEMO_WATER=medium:fft:scale` | Measured stationary hull, human reference and reflected targets |
 | `AURORA_DEMO_WATER=off:exclusion` | Invisible water exclusion above/below the surface; use `medium` for enhanced water |
 | `AURORA_DEMO_WATER_ACTIONS=dive` | Local native water animation and jump/entry preview |
 | `AURORA_DEMO_WATER_ANIMS=<folder>` | Read-only folder containing the twelve native water clips |
 | `AURORA_DEMO_WATER_SHADERS=1` | Load water shader sources for offline material iteration |
+| `AURORA_DEMO_WAVE_AUTHORING=1` | Show experimental wave-shape controls and enable personal surf zones in the offline viewer. |
+
+The `:scale` fixture adds a stationary 6.0 m by 2.2 m oval reference hull, a
+1.80 m mannequin beside a 1.80 m staff divided into 20 cm sections, a jetty
+marked in one-metre sections, and contrasting reflected objects at several
+distances. These are synthetic prims using the ordinary object-update path,
+not copied grid assets. It starts 3 m above the nominal water plane with
+planar reflections at level 2 and SSR enabled. Wave time advances by producer
+frame, independently of rendering speed. The existing `:still` modifier
+freezes it at 8 seconds; `:interactive` releases the camera and settings after
+initial framing. Compare the surface beside the hull, mannequin and jetty,
+then move the camera through the near-to-distant water. Physical feature size
+must remain fixed, while unresolved ripples broaden reflections smoothly.
+This stationary fixture does not validate boat physics or a moving wake.
+
+The renderer test `water_scale_scene_production_material_and_band_ablation_gpu`
+uses a separate measured 6 m hull, 1.8 m figure, quay and cliff as controlled
+opaque-scene and planar-capture inputs. It executes production FFT evolution,
+reflection mip generation and `water_pixel` at two viewpoints. Suppressing
+individual spectral bands or the EEP normal overlay checks their actual RGB
+contribution. The full EEP blur range must affect reflected light without
+changing geometry. With `AURORA_WATER_SCALE_REFERENCE` pointing to the v18
+`env.wgsl`, the same test compares materials and checks that disabled-enhanced
+water remains identical. `AURORA_WATER_SCALE_CAPTURE` can name an output
+directory for PPMs and numeric measurements. These test-only variables do not
+change the ordinary viewer. The fixture has a fixed 2 m water mesh and simple
+analytic subjects; it does not validate streamed terrain, the adaptive mesh
+planner, temporal postprocessing, a user's grid assets or hardware timing.
+
+Revision 19 also checks the material budget against independent quantized
+normal blocks and a reflected resolution target, including camera roll,
+native-resolution rejection and the horizon aperture. The quiet-contact GPU
+test executes the production contact branch and foam union, then advances the
+real contact producer for 120 frames: a stationary hull must create contact
+coverage but no foam. Existing wave-driven film must survive. The scene's
+`water_motion` tests check inherited root motion and conservative rejection of
+unknown parent chains; the full gather test also checks region-scoped parents
+and preservation of the visual bed. These are distinct from moving wakes,
+which remain disabled in the FFT path.
+
+Water revision 19 validation (2026-11-23): the unmodified production workspace
+passes `cargo check --workspace --locked`. Twenty-nine focused renderer checks
+pass on Mesa llvmpipe/Vulkan, including the three new material/contact/scale
+checks and the existing fine-spectrum, horizon, shore, mesh-depth and reflection
+checks. Five tests execute the dependency-free production motion predicate.
+The zoom test's stale copied dense-mesh constructor was synchronized with the
+already shipped constructor; this repairs test drift without changing runtime
+geometry. Its raster fixtures use ordinary tiles and do not validate animated
+refinement handoff. The archive still lacks four historical spike fixtures,
+so renderer checks use a separate assembly with their test inclusions disabled
+and a QA-only empty viewer library to retain dependency features. These QA
+edits are not shipped and are not a full viewer test result. The full scene
+gather integration test, Windows executable, live grid and hardware timings
+remain unvalidated here.
+
+For the v20 ripple calibration, run
+`water_ocean_fine_fft_and_mips_keep_scale_motion_and_variance_gpu`.
+At unit amplitude it checks native slope on the GPU, including two samples
+1/60 second apart, and the variance in the coarsest mip. The planar visibility
+fixture `water_planar_visibility_resolves_a_near_wall_without_covering_open_sky_gpu`
+compares the color-only lookup with a verified depth hit at a silhouette.
+`water_crest_transmission_scales_once_with_directional_visibility` checks full
+shadow, partial shadow and full light. For a material-only A/B, point
+`AURORA_WATER_SCALE_REFERENCE` to v19's `env.wgsl`. Both materials see the
+same wave inputs in that test. On Windows, use the same boat, camera position,
+water preset and Large-wave height as v19. Inspect reflected edges during a
+slow camera pan and compare sheltered water with a clear opening beside it.
+
+For water kit v24, run `Test-Horizon.cmd` at +1 degree, then `glare` and
+`wide` at +10 degrees to isolate Glow Size at the same focus (0.10).
+`Test-Horizon.cmd midday` loads the offline Library Midday values for a
+separate exposure and surface-lighting comparison. Inspect the disk, haze
+several degrees around it, illuminated clouds, and the water's reflection.
+Compare fixed-input frames against v23 and the normal high-sun response.
+The horizon GPU regression measures clear sky at the solar direction, at
+the displaced v23 maximum, and at other bearings for signed EEP extremes.
+`Glare-Comparison.png` contains two fixed-exposure pairs.
+
+The water kit v23 launcher `Test-Horizon.cmd` uses a one-key EEP region day
+and an interactive camera facing the open ocean. Set the first argument to
+`moon`, `twilight` or `day` for the low moon, the sun after setting, or the
+high-sun control. The initial source elevation is +1, -2 or +35 degrees as
+described in the kit README. These fixtures exercise the ordinary EEP sky
+rotations plus their lighting and reflection paths. The separate lighting-only
+`AURORA_DEMO_SUN` override does not position the visible sky disk.
+Compare the colour a few degrees beside the body, the opposite horizon, the
+ocean beneath it, and an opaque object crossing the reflected source.
+Keep exposure and the WindLight preset fixed across builds.
+
+For the water kit v22, run `Test-Shoreline.cmd` after building. The offline
+bank has a 6.3% grade, a fixed torus at the waterline and a post reflected in
+the water. A low stationary camera looks obliquely across the bank. Large-wave
+height starts at 2.0 with fine-wave strength at zero and foam and wet ground disabled.
+Watch the reflected post and the waterline at the torus through several waves.
+Enable shoreline foam and wet ground one at a time. `Test-Shoreline.cmd foam`
+starts the same view with shoreline foam and wet ground enabled.
+
+`Test-Shoreline-Mesh.cmd` selects an actual uploaded-format sand ramp next
+to matching native ground. The native surface is recessed beneath the ramp.
+Its two triangles meet at a long diagonal and share one plane. Move the
+camera along the seam, try wireframe, then return to filled rendering.
+The ordinary dry sand materials differ. The active water interface should
+cross both surfaces without a straight cut following the internal diagonal.
+The older curved 1:32 terrain view remains available using
+`AURORA_DEMO_WATER=medium:ocean:fft:surf-beach:shoreward:shore-foam:macro-2:interactive`.
+
+In the v36 Windows water kit, `Test-Mirrored-Beaches.cmd east` and
+`Test-Mirrored-Beaches.cmd west` put dry land on opposite sides of the same
+straight 1:32 beach. Double-clicking the launcher offers the same choice.
+Both use v36 foam transport by default. To compare the two transport rules
+with land to the west, run `Test-Mirrored-Beaches.cmd west v35`,
+close the viewer, then run `Test-Mirrored-Beaches.cmd west v36`. Replace
+`west` with `east` to repeat on the opposite bank. Both commands use the
+same executable. The title identifies the land direction and the transport
+rule selected by the offline `AURORA_DEMO_SHORE_TRANSPORT` setting.
+The camera faces north, with east on the right. The orange stake marks the
+still-water line and the two dark stakes sit 4 m to either side. Follow the
+foam in the foreground through a crest and its retreat. Both runs use the
+same camera, midday sky and frame-based wave clock. Shoreline foam is on,
+including the persistent foam field and the crest pattern. Wet ground,
+offshore whitecaps and contact foam are off. The terrain tokens in
+`AURORA_DEMO_WATER` are `bank-land-east` and `bank-land-west`.
+
+To compare Gentle, Spilling and Sheltered, set `AURORA_DEMO_WAVE_AUTHORING=1`
+before starting the offline demo. Select a preset for the same incoming wave using
+Preferences > Graphics > Reflections and water > Personal surf zones. Move
+a zone, resize and rotate it, close the editor and reopen the viewer.
+During a grid session the enhanced ocean uses the region or parcel water
+environment and the automatic shoreline survey. Saved personal surf zones and
+graphics-profile wave shapes do not change the live surface. In-world validation
+should cover opposing beaches, a seawall and a same-height region seam.
 
 Water exclusion: compare `off:exclusion-control` with `off:exclusion`, then
 `medium:exclusion-control` with `medium:exclusion`. The left red floor must

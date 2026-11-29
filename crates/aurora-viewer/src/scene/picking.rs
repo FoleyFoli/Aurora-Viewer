@@ -2,6 +2,7 @@
 //! build mode (Firestorm llvovolume.cpp / llspatialpartition.cpp, LGPL 2.1).
 //! CPU triangles share the lifetime of the uploaded geometry, including sculpts.
 use super::pick_accel::{self, PickAccel};
+use super::water_effects::SectionHit;
 use super::*;
 use crate::media::pick::{self, FaceTris};
 use aurora_net::TouchSurface;
@@ -83,6 +84,19 @@ pub(super) enum FacePick {
 }
 
 impl PickFace {
+    // A point/line, an unpopulated face or corrupt indices cannot establish that a
+    // waterline is dry. A bounded prefix suffices to prove a usable triangle exists;
+    // if it cannot, a live probe conservatively defers to the existing bounds.
+    fn has_waterline_surface(&self) -> bool {
+        self.indices.as_chunks::<3>().0.iter().take(16).any(|tri| {
+            let [Some(a), Some(b), Some(c)] = tri.map(|i| self.positions.get(usize::from(i)).copied().map(Vec3::from_array)) else {
+                return false;
+            };
+            let area = (b - a).cross(c - a).length_squared();
+            area.is_finite() && area > 1e-20
+        })
+    }
+
     pub fn new(positions: Vec<[f32; 3]>, uvs: Vec<[f32; 2]>, indices: Vec<u16>) -> PickFace {
         PickFace {
             bounds: super::blend_order::FaceBounds::of(&positions),
@@ -1305,6 +1319,148 @@ impl Scene {
             .any(|draw| self.blend_face_mode(world, o, g, usize::from(draw.te_index), left))
     }
 
+    /// First visible solid waterline on the selected side of one linkset. A ray starts
+    /// outboard and stops at the station center, so inner faces cannot win over the
+    /// hull flank. This uses the same displayed LOD and visual transform as picking.
+    /// Never block the frame on an unbuilt large-face hierarchy, or scan arbitrarily
+    /// many triangles/parts when a resident linkset is exceptionally complicated.
+    pub(super) fn hull_section_width(
+        &self,
+        world: &World,
+        parts: impl Iterator<Item = usize>,
+        now: Instant,
+        station: Vec3,
+        outward: Vec2,
+        beam: f32,
+    ) -> Option<SectionHit> {
+        if !station.is_finite() || !outward.is_finite() || !beam.is_finite() || beam <= 0.0 {
+            return None;
+        }
+        let outward = outward.try_normalize()?.extend(0.0);
+        let reach = 1.6 * beam + 0.4;
+        let ray = (station + reach * outward, -outward);
+        let mut best = reach;
+        let mut has_solid = false;
+        let mut uncertain = f32::INFINITY;
+        let mut parts_left = 24usize;
+        let mut triangles_left = 2048usize;
+        for idx in parts {
+            let g = self.gpu.get(idx)?;
+            if g.hud || g.owner_avatar.is_some() {
+                continue;
+            }
+            let o = world.objects.get(idx)?;
+            if o.is_flexible() || o.update_flags & crate::build::edits::FLAGS_PHANTOM != 0 {
+                continue;
+            }
+            let may_hit = ray_may_hit(g, ray) || ray_may_hit(g, (ray.0, -ray.1));
+            if g.rigged || g.faces.is_empty() || g.geom.is_none() {
+                if may_hit {
+                    return None;
+                }
+                continue;
+            }
+            let key = g.geom?;
+            let Some(geom) = self.geom_ready(&key) else {
+                if may_hit {
+                    return None;
+                }
+                continue;
+            };
+            // An empty or all-alpha linkset cannot prove an emerged waterline.
+            has_solid = has_solid
+                || g.faces.iter().any(|draw| {
+                    matches!(draw.pass, Pass::Opaque | Pass::OpaqueTwoSided)
+                        && !draw.fully_transparent()
+                        && !draw.water_exclusion()
+                        && draw.cmd.index_count >= 3
+                        && geom
+                            .pick_faces
+                            .get(usize::from(draw.te_index))
+                            .is_some_and(|f| f.as_ref().is_some_and(PickFace::has_waterline_surface))
+                });
+            if !may_hit {
+                continue;
+            }
+            let (pos, rot, _) = Self::object_transform(world, idx, now, 0)?;
+            let inv = self
+                .drawn_model(g, o, world.visual_scale_at(idx, now), Some(key), pos, rot)
+                .inverse();
+            let origin = inv.transform_point3(ray.0);
+            let dir = inv.transform_vector3(ray.1);
+            if !origin.is_finite() || !dir.is_finite() {
+                return None;
+            }
+            // An oversized or offset linkset may extend beyond the ray's outboard
+            // start. The finite probe then cannot establish its exterior waterline.
+            if ray_box(origin, -dir, geom.min, geom.max).is_some() {
+                return None;
+            }
+            if ray_box(origin, dir, geom.min, geom.max).is_none_or(|t| t >= best) {
+                continue;
+            }
+            parts_left = parts_left.checked_sub(1)?;
+            for draw in &g.faces {
+                // An alpha card can have clear texels anywhere. Use solid triangles only;
+                // water-exclusion prims may also be opaque to the water pass but invisible.
+                if draw.pass == Pass::Hidden || draw.fully_transparent() || draw.water_exclusion() || draw.cmd.index_count == 0 {
+                    continue;
+                }
+                let face = usize::from(draw.te_index);
+                let f = geom.pick_faces.get(face)?.as_ref()?;
+                let b = f.bounds;
+                let Some(near) = ray_box(origin, dir, b.center - b.half, b.center + b.half) else {
+                    continue;
+                };
+                if near >= best {
+                    continue;
+                }
+                if !matches!(draw.pass, Pass::Opaque | Pass::OpaqueTwoSided) {
+                    // A partly transparent face in front of the best solid hit is
+                    // ambiguous. Never assume a texture triangle is all air/water.
+                    uncertain = uncertain.min(near);
+                    continue;
+                }
+                if !f.has_waterline_surface() {
+                    return None;
+                }
+                if f.indices.len() >= pick_accel::MIN_TRIANGLES * 3 {
+                    let accel = self.pick_face_hierarchy(&geom, face, f)?;
+                    best = accel.nearest(&f.positions, &f.indices, origin, dir, true, best);
+                    continue;
+                }
+                triangles_left = triangles_left.checked_sub(f.indices.len() / 3)?;
+                for tri in f.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = tri.map(|i| f.positions.get(usize::from(i)).copied().map(Vec3::from_array));
+                    if let Some(hit) = pick::ray_triangle(origin, dir, a?, b?, c?, true)
+                        && hit.t > 0.0
+                        && hit.t < best
+                    {
+                        best = hit.t;
+                    }
+                }
+            }
+        }
+        if !has_solid || uncertain <= best {
+            None
+        } else if best < reach {
+            Some(SectionHit::Width(reach - best))
+        } else {
+            Some(SectionHit::Dry)
+        }
+    }
+
+    fn pick_face_hierarchy<'a>(&self, geom: &Arc<GpuGeom>, face: usize, f: &'a PickFace) -> Option<&'a pick_accel::Accel> {
+        f.accel.get_or_ask(|| {
+            let geom = geom.clone();
+            self.jobs.run(move || {
+                if let Some(Some(f)) = geom.pick_faces.get(face) {
+                    f.accel.build(&f.positions, &f.indices);
+                }
+            });
+        })
+    }
+
     /// The distance at which the ray meets the triangles of an object
     /// (`face_hit(…).t`). For the candidates of the hover search (`among`),
     /// through the hierarchies of its large faces when they are built.
@@ -1431,14 +1587,7 @@ impl Scene {
                 })
             };
             let accel = if large && f.indices.len() >= pick_accel::MIN_TRIANGLES * 3 {
-                f.accel.get_or_ask(|| {
-                    let geom = geom.clone();
-                    self.jobs.run(move || {
-                        if let Some(Some(f)) = geom.pick_faces.get(face) {
-                            f.accel.build(&f.positions, &f.indices);
-                        }
-                    });
-                })
+                self.pick_face_hierarchy(&geom, face, f)
             } else {
                 None
             };
@@ -3435,6 +3584,79 @@ pub(crate) mod tests {
             scene.gpu[idx].faces.push(face);
         }
         (world, scene, front, back)
+    }
+
+    #[test]
+    fn hull_section_uses_nearest_solid_on_the_requested_side() {
+        let (mut world, mut scene, front, back) = scene_with_two_objects();
+        let now = Instant::now();
+        // Fixture faces lie at x=2.5 and 6.5. Start at x=8.8 and trace
+        // inward to x=0, then reverse the ray onto the empty side.
+        let sample =
+            |s: &Scene, w: &World, axis| s.hull_section_width(w, [front, back].into_iter(), now, Vec3::new(0.0, 0.0, 50.0), axis, 5.25);
+        for idx in [front, back] {
+            world.objects.get_mut(idx).unwrap().update_flags = 0;
+        }
+        assert!(matches!(sample(&scene, &world, Vec2::X), Some(SectionHit::Width(w)) if (w - 6.5).abs() < 1e-4));
+        assert!(matches!(sample(&scene, &world, -Vec2::X), Some(SectionHit::Dry)));
+        scene.gpu[back].faces[0].pass = Pass::Blend;
+        assert!(
+            sample(&scene, &world, Vec2::X).is_none(),
+            "unresolved alpha may lie in front of the solid"
+        );
+        scene.gpu[back].faces[0].pass = Pass::Hidden;
+        assert!(matches!(sample(&scene, &world, Vec2::X), Some(SectionHit::Width(w)) if (w - 2.5).abs() < 1e-4));
+        world.objects.get_mut(front).unwrap().update_flags = crate::build::edits::FLAGS_PHANTOM;
+        assert!(sample(&scene, &world, Vec2::X).is_none());
+    }
+
+    #[test]
+    fn hull_section_cannot_call_missing_or_degenerate_geometry_dry() {
+        let (mut world, mut scene, front, _) = scene_with_two_objects();
+        world.objects.get_mut(front).unwrap().update_flags = 0;
+        let left = |s: &Scene| {
+            s.hull_section_width(
+                &world,
+                [front].into_iter(),
+                Instant::now(),
+                Vec3::new(0.0, 0.0, 50.0),
+                -Vec2::X,
+                3.0,
+            )
+        };
+        let key = scene.gpu[front].geom.take().unwrap();
+        assert!(left(&scene).is_none());
+        scene.gpu[front].geom = Some(key);
+        scene.gpu[front].faces[0].pass = Pass::Blend;
+        assert!(left(&scene).is_none());
+        scene.gpu[front].faces[0].pass = Pass::Opaque;
+        let GeomState::Ready(geom) = &mut scene.geoms.get_mut(&key).unwrap().state else {
+            panic!("expected fixture geometry")
+        };
+        let face = Arc::get_mut(geom).unwrap().pick_faces[0].as_mut().unwrap();
+        face.positions.fill([0.0; 3]);
+        assert!(left(&scene).is_none());
+    }
+
+    #[test]
+    fn hull_section_yields_until_a_large_face_hierarchy_is_ready() {
+        let (mut world, mut scene, front, _) = scene_with_two_objects();
+        world.objects.get_mut(front).unwrap().update_flags = 0;
+        let key = scene.gpu[front].geom.unwrap();
+        let GeomState::Ready(geom) = &mut scene.geoms.get_mut(&key).unwrap().state else {
+            panic!("expected fixture geometry")
+        };
+        let face = Arc::get_mut(geom).unwrap().pick_faces[0].as_mut().unwrap();
+        face.indices = face.indices.repeat(pick_accel::MIN_TRIANGLES);
+        let sample = |s: &Scene| s.hull_section_width(&world, [front].into_iter(), Instant::now(), Vec3::new(0.0, 0.0, 50.0), Vec2::X, 3.0);
+        assert!(
+            sample(&scene).is_none(),
+            "first query must not synchronously walk or build the large face"
+        );
+        let geom = scene.geom_ready(&key).unwrap();
+        let face = geom.pick_faces[0].as_ref().unwrap();
+        face.accel.get_or_build(&face.positions, &face.indices);
+        assert!(matches!(sample(&scene), Some(SectionHit::Width(w)) if (w - 2.5).abs() < 1e-4));
     }
 
     #[test]

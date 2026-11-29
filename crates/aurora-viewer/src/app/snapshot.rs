@@ -1427,7 +1427,7 @@ impl App {
     /// MSAA samples the frames are drawn with (the renderer takes the most
     /// the GPU supports up to the setting's).
     fn msaa_samples(&self, renderer: &Renderer) -> u32 {
-        match self.settings.render_settings().aa {
+        match self.settings.render_settings(self.demo).aa {
             aurora_render::AntiAliasing::Msaa(n) => renderer.msaa_supported().iter().copied().filter(|&m| m <= n).max().unwrap_or(1),
             _ => 1,
         }
@@ -2959,7 +2959,7 @@ LUT_3D_SIZE {n}
 
     /// The render settings with the photo's levels (`snapshot::light::render_settings`).
     pub(super) fn photo_render_settings(&self) -> aurora_render::RenderSettings {
-        snapshot::light::render_settings(&self.settings, &self.snapshots.ui.light, self.panels.snapshot)
+        snapshot::light::render_settings(&self.settings, &self.snapshots.ui.light, self.panels.snapshot, self.demo)
     }
 
     /// The exposure the frame is drawn with: the photo's, else Preferences'.

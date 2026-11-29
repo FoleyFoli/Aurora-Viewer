@@ -153,7 +153,7 @@ impl SurfaceGpu {
         true
     }
 
-    fn record(&self, offset: Vec3) -> DrawRecord {
+    pub(super) fn record(&self, offset: Vec3) -> DrawRecord {
         DrawRecord {
             model: Mat4::from_translation(offset).to_cols_array_2d(),
             uv_st: [12.0, 12.0, 0.0, 0.0],

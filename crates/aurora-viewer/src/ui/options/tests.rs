@@ -2811,3 +2811,232 @@ fn clicking_switch_to_offer_updates_account_folder_row() {
     assert!(!texts.iter().any(|(t, _)| t == &switch_label), "{texts:?}");
     assert!(texts.iter().any(|(t, _)| t == default_label), "{texts:?}");
 }
+
+/// Exercise the real declarations and Cx draw/dependency decisions without a
+/// native window. Count/collect must stay complete when Show hides a branch.
+fn water_model_rows(s: &mut Settings, mode: Mode, query: &str) -> Vec<(String, bool, bool)> {
+    session_water_rows(s, mode, query, true, true)
+}
+
+fn session_water_rows(s: &mut Settings, mode: Mode, query: &str, offline_water: bool, wave_authoring: bool) -> Vec<(String, bool, bool)> {
+    let ctx = egui::Context::default();
+    let theme = crate::theme::Theme::default();
+    theme.apply(&ctx, 1.0);
+    let d = Settings::default();
+    let mut st = OptionsUi {
+        offline_water,
+        wave_authoring,
+        ..Default::default()
+    };
+    let mut r = OptionsResult::default();
+    let mut rows = Vec::new();
+    run_ui(&ctx, egui::RawInput::default(), |ui| {
+        let mut cx = Cx::new(ui, theme.palette(), s, &d, &mut st, &mut r, mode, query);
+        run_page(&mut cx, Page::Graphics, Some(3));
+        rows = if mode == Mode::Collect {
+            cx.collected.iter().map(|(_, path)| (path.replace(' ', ""), false, false)).collect()
+        } else {
+            cx.rendered
+                .iter()
+                .map(|(path, enabled, modified)| (path.replace(' ', ""), *enabled, *modified))
+                .collect()
+        };
+        rows.retain(|(path, _, _)| path.starts_with("water_effects."));
+    });
+    rows
+}
+
+fn water_model_row(rows: &[(String, bool, bool)], field: &str) -> Option<(bool, bool)> {
+    rows.iter()
+        .find(|(path, _, _)| path == &format!("water_effects.{field}"))
+        .map(|(_, enabled, modified)| (*enabled, *modified))
+}
+
+#[test]
+fn water_model_visibility_and_complete_enumeration() {
+    let mut s = Settings::default();
+    s.water_effects.enabled = true;
+    let before = s.water_effects.clone();
+    let traditional = water_model_rows(&mut s, Mode::Show, "");
+    assert_eq!(water_model_row(&traditional, "ocean_swell_length"), None);
+    assert_eq!(water_model_row(&traditional, "distant_swell_shading"), None);
+    assert_eq!(water_model_row(&traditional, "shoreward_waves"), None);
+    for field in ["interactions", "caustics", "splashes", "bubbles"] {
+        assert!(water_model_row(&traditional, field).unwrap().0);
+    }
+    let declared = water_model_rows(&mut s, Mode::Collect, "");
+    s.water_effects.experimental_ocean = true;
+    let fft = water_model_rows(&mut s, Mode::Show, "");
+    assert!(water_model_row(&fft, "ocean_swell_length").unwrap().0);
+    for field in ["interactions", "caustics", "splashes", "bubbles"] {
+        assert_eq!(water_model_row(&fft, field), None);
+    }
+    for field in [
+        "macro_amplitude",
+        "micro_amplitude",
+        "shore_foam",
+        "contact_foam",
+        "crest_foam",
+        "absorption",
+        "fresnel",
+        "wet_ground",
+    ] {
+        assert!(water_model_row(&traditional, field).unwrap().0, "{field}");
+        assert!(water_model_row(&fft, field).unwrap().0, "{field}");
+    }
+    assert_eq!(declared, water_model_rows(&mut s, Mode::Collect, ""));
+    assert_eq!(declared.len(), 21, "every water field exactly once");
+    let unique: std::collections::HashSet<_> = declared.iter().map(|(path, _, _)| path).collect();
+    assert_eq!(unique.len(), declared.len());
+    s.water_effects.experimental_ocean = false;
+    assert_eq!(s.water_effects, before, "drawing and model switches preserve values");
+}
+
+#[test]
+fn water_model_dependencies_preserve_values() {
+    let mut s = Settings::default();
+    s.water_effects.experimental_ocean = true;
+    for master in [false, true] {
+        for waves in [false, true] {
+            s.water_effects.enabled = master;
+            s.water_effects.waves = waves;
+            let before = s.water_effects.clone();
+            let rows = water_model_rows(&mut s, Mode::Show, "");
+            for field in [
+                "macro_amplitude",
+                "micro_amplitude",
+                "distant_swell_shading",
+                "shoreward_waves",
+                "ocean_swell_length",
+                "ocean_choppiness",
+                "crest_foam",
+            ] {
+                assert_eq!(water_model_row(&rows, field).unwrap().0, master && waves, "{field}");
+            }
+            assert_eq!(water_model_row(&rows, "absorption").unwrap().0, master);
+            assert!(water_model_row(&rows, "extend_ocean_terrain").unwrap().0);
+            assert!(water_model_row(&rows, "experimental_ocean").unwrap().0);
+            assert_eq!(s.water_effects, before);
+        }
+    }
+    s.water_effects.enabled = true;
+    s.water_effects.waves = true;
+    for (height, chop) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+        s.water_effects.macro_amplitude = height;
+        s.water_effects.ocean_choppiness = chop;
+        let rows = water_model_rows(&mut s, Mode::Show, "");
+        assert_eq!(water_model_row(&rows, "crest_foam").unwrap().0, height > 0.0 && chop > 0.0);
+    }
+    s.water_effects.experimental_ocean = false;
+    s.water_effects.waves = false;
+    let rows = water_model_rows(&mut s, Mode::Show, "");
+    // Traditional foam/caustic shaders still read strength with waves off.
+    assert!(water_model_row(&rows, "macro_amplitude").unwrap().0);
+    assert!(water_model_row(&rows, "micro_amplitude").unwrap().0);
+    assert!(water_model_row(&rows, "crest_foam").unwrap().0);
+}
+
+#[test]
+fn water_model_search_modified_reset_and_roundtrip() {
+    let mut s = Settings::default();
+    s.water_effects.ocean_swell_length = 1.75;
+    s.water_effects.shoreward_waves = true;
+    s.water_effects.caustics = !s.water_effects.caustics;
+    let initial_modified = water_model_rows(&mut s, Mode::Modified, "").len();
+    assert_eq!(initial_modified, 3);
+    // FFT-only rows remain searchable and modified while Traditional is active.
+    let rows = water_model_rows(&mut s, Mode::Search, aurora_i18n::tr!("water-ocean-swell-length"));
+    assert_eq!(water_model_row(&rows, "ocean_swell_length"), Some((false, true)));
+    assert_eq!(
+        water_model_row(&water_model_rows(&mut s, Mode::Modified, ""), "ocean_swell_length"),
+        Some((false, true))
+    );
+    s.water_effects.experimental_ocean = true;
+    s.water_effects.enabled = true;
+    let rows = water_model_rows(&mut s, Mode::Search, aurora_i18n::tr!("water-effects-caustics"));
+    assert_eq!(water_model_row(&rows, "caustics"), Some((false, true)));
+    assert_eq!(
+        water_model_row(&water_model_rows(&mut s, Mode::Modified, ""), "caustics"),
+        Some((false, true))
+    );
+    let saved = s.water_effects.clone();
+    for fft in [false, true, false, true] {
+        s.water_effects.experimental_ocean = fft;
+        water_model_rows(&mut s, Mode::Show, "");
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("experimental_ocean"));
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.water_effects, s.water_effects);
+    }
+    assert_eq!(saved, s.water_effects);
+    reset_page_settings_for(Page::Graphics, &mut s, true);
+    assert_eq!(s.water_effects, Settings::default().water_effects);
+    assert_eq!(water_model_rows(&mut s, Mode::Modified, "").len(), 0, "no stale hidden modified badges");
+    assert!(water_model_rows(&mut s, Mode::Modified, "").is_empty());
+    // Selector choice words participate in the existing Cx search index.
+    assert!(!water_model_rows(&mut s, Mode::Search, aurora_i18n::tr!("water-model-fft")).is_empty());
+}
+
+#[test]
+fn wave_shape_controls_require_offline_authoring() {
+    let mut s = Settings::default();
+    s.water_effects.experimental_ocean = true;
+    for (offline, authoring) in [(false, false), (false, true), (true, false)] {
+        for mode in [Mode::Show, Mode::Search, Mode::Collect] {
+            let rows = session_water_rows(&mut s, mode, "", offline, authoring);
+            for field in [
+                "experimental_ocean",
+                "waves",
+                "macro_amplitude",
+                "micro_amplitude",
+                "shoreward_waves",
+                "ocean_swell_length",
+                "ocean_choppiness",
+                "extend_ocean_terrain",
+            ] {
+                assert!(water_model_row(&rows, field).is_none(), "{field} in {mode:?}");
+            }
+            if mode != Mode::Search {
+                for field in [
+                    "enabled",
+                    "quality",
+                    "interactions",
+                    "shore_foam",
+                    "crest_foam",
+                    "distant_swell_shading",
+                ] {
+                    assert!(water_model_row(&rows, field).is_some(), "{field} in {mode:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn water_model_renderer_capability_contract() {
+    let mut s = Settings::default();
+    s.water_effects.enabled = true;
+    s.water_effects.macro_amplitude = 1.4;
+    s.water_effects.micro_amplitude = 0.6;
+    s.water_effects.shoreward_waves = true;
+    // Local interaction features are available in the traditional model.
+    let local = 16 | 32 | 64 | 128;
+    let shared = 1 | 2 | 4 | 8 | 256 | 512 | 1024;
+    for fft in [false, true] {
+        s.water_effects.experimental_ocean = fft;
+        let render = s.water_effects.render();
+        assert_eq!(render.flags() & local, if fft { 0 } else { local });
+        assert_eq!(render.flags() & shared, shared);
+        assert_eq!(render.flags() & (1 << 14) != 0, fft);
+        s.water_effects.waves = false;
+        assert_eq!(s.water_effects.render().flags() & (1 << 14), 0);
+        s.water_effects.waves = true;
+        assert_eq!(render.macro_amplitude, 1.4);
+        assert_eq!(render.micro_amplitude, 0.6);
+        s.water_effects.extend_ocean_terrain = true;
+        assert_eq!(s.water_effects.render(), render, "coast is independent of surface effects");
+        s.water_effects.enabled = false;
+        assert_eq!(s.water_effects.render().flags(), 0);
+        s.water_effects.enabled = true;
+    }
+}

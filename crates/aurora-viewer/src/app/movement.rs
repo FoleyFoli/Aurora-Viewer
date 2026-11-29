@@ -496,8 +496,16 @@ impl App {
                 .map(|g| g[0])
                 .or(frame.ground)
                 .unwrap_or(level - 20.0);
-            aurora_render::water_effects::surface_level(position.truncate(), time, self.settings.water_effects.render(), level, ground)
-                - level
+            aurora_render::water_effects::surface_level(
+                position.truncate(),
+                time,
+                aurora_render::WaterEffects {
+                    wave_frame: Some(self.water_wave_runtime.frame()),
+                    ..self.settings.water_effects.for_session(self.demo).render()
+                },
+                level,
+                ground,
+            ) - level
         });
         self.world.water_float.update(
             self.world.main_region.unwrap_or(0),

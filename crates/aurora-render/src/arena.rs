@@ -799,6 +799,17 @@ impl RecordStore {
         }
     }
 
+    /// Only the surveyed beach records receive the land-side water film.
+    pub fn set_shore_receiver(&mut self, id: u32, enabled: bool) {
+        let marker = u32::from(enabled);
+        if let Some(slot) = self.mirror.get_mut(id as usize)
+            && slot.identity[1] != marker
+        {
+            slot.identity[1] = marker;
+            self.mark(id as usize);
+        }
+    }
+
     /// Bodies and world attachments share one finite portal opening.
     pub fn set_portal_clip(&mut self, id: u32, clip: Option<crate::PortalClip>) {
         if let Some(slot) = self.mirror.get_mut(id as usize) {

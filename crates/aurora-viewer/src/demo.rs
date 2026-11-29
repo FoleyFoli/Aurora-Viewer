@@ -5070,6 +5070,7 @@ fn caps() -> std::collections::HashMap<String, String> {
 pub fn events() -> Vec<NetEvent> {
     let agent = Uuid::from_u128(0xA0E0_A6E1_0000_0000_0000_0000_0000_0001);
     let login = LoginResponse {
+        received_at: std::time::Instant::now(),
         agent_id: agent,
         session_id: Uuid::nil(),
         secure_session_id: Uuid::nil(),
@@ -6913,11 +6914,45 @@ pub fn events() -> Vec<NetEvent> {
         object.position = Vec3::new(cx, cy, g(cx, cy) - 0.5);
         object.rotation = Quat::IDENTITY;
     }
-    ev.push(NetEvent::ObjectUpdates {
-        handle: HANDLE,
-        objects: objs,
-    });
-    ev.extend(overrides);
+    if water::mode().is_some_and(|m| m.split(':').any(|p| p == "occlusion-post")) {
+        // The post is eight metres from the initial ocean camera on the
+        // azimuth of the sun. Farther water on either side sees open sky.
+        let eye = Vec3::new(35.0, 110.0, 27.0);
+        let (y, x) = 164.0_f32.to_radians().sin_cos();
+        objs.push(prim(
+            99509,
+            eye + Vec3::new(8.0 * x, 8.0 * y, -2.0),
+            Quat::IDENTITY,
+            Vec3::new(0.5, 0.5, 12.0),
+            boxp,
+            te([0.22, 0.19, 0.16, 1.0], 0, false, 0.0),
+            Default::default(),
+            "",
+        ));
+    }
+    if water::mode().is_some_and(|m| m.split(':').any(|part| part == "daylight-reference")) {
+        // From the open-ocean camera, the Midday sun lights the east face
+        // and the top. The visible south face points away from direct sun.
+        objs.push(prim(
+            99508,
+            Vec3::new(16.0, 120.0, 21.2),
+            Quat::IDENTITY,
+            Vec3::splat(4.0),
+            boxp,
+            te([0.5, 0.5, 0.5, 1.0], 0, false, 0.0),
+            Default::default(),
+            "",
+        ));
+    }
+    // The inlet replaces the terrain under the ordinary demo display. Sending
+    // its plaza and props would leave them suspended above the shoreline.
+    if !water::mode().is_some_and(|m| m.split(':').any(|part| part == "coastal-inlet")) {
+        ev.push(NetEvent::ObjectUpdates {
+            handle: HANDLE,
+            objects: objs,
+        });
+        ev.extend(overrides);
+    }
     if matches!(particles_mode.as_str(), "region-wind" | "region-calm") {
         ev.push(NetEvent::Wind {
             handle: HANDLE,
@@ -7078,6 +7113,8 @@ pub fn events() -> Vec<NetEvent> {
         });
     }
     ev.push(NetEvent::Sun(SunInfo {
+        region: 0,
+        received_at: std::time::Instant::now(),
         sun_direction: Vec3::new(0.55, 0.35, 0.6).normalize(),
         sun_phase: 0.0,
         sec_per_day: 14400,
@@ -7098,6 +7135,9 @@ pub fn events() -> Vec<NetEvent> {
     let sky = std::env::var("AURORA_DEMO_SKY").ok().and_then(|v| {
         if v.trim().eq_ignore_ascii_case("midday") {
             return Some(demo_day(midday_sky()));
+        }
+        if let Some(frame) = sky::ocean_horizon(v.trim()) {
+            return Some(demo_day(frame));
         }
         let mut fields = v.split(',').map(str::trim);
         let gamma = fields.next()?.parse::<f64>().ok()?;
@@ -9500,7 +9540,9 @@ pub fn projector_camera(frame: u64) -> Option<(Vec3, Vec3)> {
 /// The procedural texture `id` takes a mip chain (the others are the
 /// 64-texel test panels, kept as they are).
 pub fn local_texture_mips(id: &Uuid) -> bool {
-    *id == TEX_HAIR
+    *id == sky::HORIZON_DISK
+        || *id == sky::CLOUD_EDGE_TILE
+        || *id == TEX_HAIR
         || *id == TEX_HAIR_CARD
         || *id == TEX_HAIR_CARD_LAYERED
         || *id == TEX_SHEER

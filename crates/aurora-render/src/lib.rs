@@ -29,6 +29,8 @@ pub use device_lost::{
     GPU_WORK_NONE, GPU_WORK_VERDICTS, in_guarded_drop, in_guarded_poll, in_guarded_start, in_guarded_ui_upload, is_drop_loss_panic,
     is_loss_panic, is_start_loss_panic, loss_details, start_guarded,
 };
+#[cfg(test)]
+mod coastal_pick_tests;
 mod dof;
 mod drawn_pick;
 mod equirect;
@@ -57,6 +59,11 @@ mod motion_history;
 mod occlusion;
 pub mod oit_stochastic;
 mod outside;
+mod ocean;
+mod ocean_foam;
+mod ocean_spectral;
+pub mod ocean_support;
+pub mod ocean_support_far;
 pub mod pacing;
 mod packet;
 pub mod panorama;
@@ -89,6 +96,8 @@ pub mod shadow_cull;
 mod shadow_merge;
 mod shutter;
 mod soft_shadows;
+pub mod shore_zones;
+pub mod shoreward;
 #[cfg(test)]
 mod specular_aa;
 pub mod spirv_fix;
@@ -114,8 +123,12 @@ mod vr_control;
 pub mod vram;
 pub mod vulkan_drivers;
 pub mod vulkan_layers;
+pub mod water_controls;
 pub mod water_effects;
+mod water_obstacles;
 mod water_optics;
+mod water_reflection_mips;
+pub mod water_state_trace;
 mod water_wake;
 pub use rt_shadows::LampQuality;
 pub use thumbnail::{THUMBNAIL_MAX, Thumbnail};
@@ -183,7 +196,11 @@ pub const BACKENDS: wgpu::Backends = if cfg!(target_os = "macos") {
 pub(crate) const COMMON_SHADER: &str = concat!(
     include_str!("shaders/common.wgsl"),
     "\n",
-    include_str!("shaders/water_spectrum.wgsl")
+    include_str!("shaders/water_spectrum.wgsl"),
+    "\n",
+    include_str!("shaders/ocean_distant.wgsl"),
+    "\n",
+    include_str!("shaders/shoreward_wave.wgsl")
 );
 
 /// Offline material iteration only. Normal viewers always use their baked shaders.
@@ -209,7 +226,30 @@ pub(crate) fn water_shader_source(files: &[&str], baked: &'static str) -> std::b
 }
 
 pub(crate) fn common_shader_source() -> std::borrow::Cow<'static, str> {
-    water_shader_source(&["common.wgsl", "water_spectrum.wgsl"], COMMON_SHADER)
+    water_shader_source(
+        &["common.wgsl", "water_spectrum.wgsl", "ocean_distant.wgsl", "shoreward_wave.wgsl"],
+        COMMON_SHADER,
+    )
+}
+
+/// Rendered coastal displacement and the swash source use the same phase function.
+pub(crate) fn water_sim_source() -> std::borrow::Cow<'static, str> {
+    water_shader_source(
+        &["shoreward_wave.wgsl", "water_sim.wgsl"],
+        concat!(
+            include_str!("shaders/shoreward_wave.wgsl"),
+            "\n",
+            include_str!("shaders/water_sim.wgsl")
+        ),
+    )
+}
+
+/// Production sampling functions for isolated ocean GPU fixtures.
+#[cfg(test)]
+pub(crate) fn ocean_test_kernel() -> String {
+    let start = COMMON_SHADER.find("fn ocean_rotate(").expect("ocean kernel");
+    let end = COMMON_SHADER.find("fn water_fx_on(").expect("end of ocean kernel");
+    format!("{}\n{}", include_str!("shaders/shoreward_wave.wgsl"), &COMMON_SHADER[start..end])
 }
 
 /// object.wgsl as the device takes it: without the attributes of the early
@@ -220,7 +260,11 @@ pub(crate) fn common_shader_source() -> std::borrow::Cow<'static, str> {
 /// object.wgsl (the scene, the stochastic transparency, the impostors)
 /// takes it from here (#3751).
 pub(crate) fn object_shader_source(features: wgpu::Features) -> String {
-    let source = water_shader_source(&["object.wgsl"], include_str!("shaders/object.wgsl"));
+    specialize_object_shader(water_shader_source(&["object.wgsl"], include_str!("shaders/object.wgsl")), features)
+}
+
+/// Accept the source supplied by a paired offline replay as well as the live asset.
+pub(crate) fn specialize_object_shader(source: std::borrow::Cow<'_, str>, features: wgpu::Features) -> String {
     if features.contains(blend_exact::EARLY_TEST) {
         source.into_owned()
     } else {
@@ -263,8 +307,19 @@ mod shader_tests {
     }
 
     #[test]
+    fn water_ocean_shader_is_valid() {
+        validate(include_str!("shaders/ocean.wgsl"));
+        validate(&format!(
+            "{}\n{}\n{}",
+            crate::COMMON_SHADER,
+            include_str!("shaders/object.wgsl"),
+            include_str!("shaders/env.wgsl")
+        ));
+    }
+    #[test]
     fn water_compute_shader_is_valid() {
-        validate(include_str!("shaders/water_sim.wgsl"));
+        validate(&super::water_sim_source());
+        validate(include_str!("shaders/water_obstacles.wgsl"));
         validate(include_str!("shaders/water_wake.wgsl"));
     }
 
@@ -289,10 +344,11 @@ mod shader_tests {
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .expect("scene shader validates");
-        for entry in ["fs_mask", "fs_mask_g", "fs_blend"] {
+        for entry in ["fs_mask", "fs_mask_g", "fs_blend", "fs_water_blend_receiver"] {
             for coverage in [0.0, 1.0] {
                 for early_discard in [0.0, 1.0] {
                     let mut constants = naga::back::PipelineConstants::default();
+                    constants.insert("WATER_CLIP".into(), if entry == "fs_water_blend_receiver" { 2.0 } else { 1.0 });
                     constants.insert("ALPHA_TO_COVERAGE".into(), coverage);
                     constants.insert("BLEND_EARLY_DISCARD".into(), early_discard);
                     let result = naga::back::pipeline_constants::process_overrides(
@@ -357,13 +413,13 @@ struct ProbeFrame {{view_proj:mat4x4<f32>}};
 @group(0) @binding(0) var<uniform> frame:ProbeFrame;
 fn world_clip(p:vec3<f32>)->vec4<f32> {{return frame.view_proj*vec4<f32>(p,1.0);}}
 struct VsIn {{@builtin(vertex_index) vertex:u32,@builtin(instance_index) layer:u32}};
-struct WaterOut {{@builtin(position) clip:vec4<f32>,@location(0) world_pos:vec3<f32>,@location(1) level:f32}};
+struct WaterOut {{@builtin(position) clip:vec4<f32>,@location(0) world_pos:vec3<f32>,@location(1) level:f32,@location(2) ocean_source_xy:vec3<f32>}};
 struct VsOut {{@builtin(position) clip:vec4<f32>,@location(0) world_pos:vec3<f32>}};
 fn water_vertex(input:VsIn)->WaterOut {{
     let corners=array<vec2<f32>,6>(vec2<f32>(-100.0,-100.0),vec2<f32>(100.0,-100.0),vec2<f32>(100.0,100.0),
         vec2<f32>(-100.0,-100.0),vec2<f32>(100.0,100.0),vec2<f32>(-100.0,100.0));
     let world=vec3<f32>(corners[input.vertex],20.0-f32(input.layer)*0.01);
-    return WaterOut(frame.view_proj*vec4<f32>(world,1.0),world,20.0);
+    return WaterOut(frame.view_proj*vec4<f32>(world,1.0),world,20.0,vec3<f32>(world.xy,1.0));
 }}
 fn water_pixel(surface:WaterOut)->vec4<f32> {{return vec4<f32>(0.0,0.0,1.0,1.0);}}
 @vertex fn vs_exclusion(input:VsIn)->VsOut {{let water=water_vertex(input);return VsOut(water.clip,water.world_pos);}}
@@ -900,7 +956,7 @@ struct VsOut {{@builtin(position) clip:vec4<f32>,@location(0) world_pos:vec3<f32
         let source = format!(
             r#"
 struct FogFrame {{camera_pos:vec4<f32>,params:vec4<f32>,water_params:vec4<f32>,water_fog:vec4<f32>,
-    sun_color:vec4<f32>,sun_dir:vec4<f32>,sky_zenith:vec4<f32>,cam_up:vec4<f32>,water_air:vec4<f32>}};
+    sun_color:vec4<f32>,sun_dir:vec4<f32>,sky_zenith:vec4<f32>,cam_up:vec4<f32>,water_air:vec4<f32>,curvature:vec4<f32>}};
 var<private> enhanced:bool;
 var<private> fine_wake:f32;
 var<private> reflection:bool;
@@ -908,6 +964,7 @@ fn water_fx_on(bit:u32)->bool {{return (enhanced && bit==256u) || (fine_wake!=0.
 fn in_reflection_pass()->bool {{return reflection;}}
 fn water_fx_bed(p:vec2<f32>)->vec2<f32> {{return vec2<f32>(0.0);}}
 fn water_wake_sample(p:vec2<f32>,level:f32)->vec4<f32> {{return vec4<f32>(0.0,0.0,fine_wake,0.0);}}
+fn vessel_camera_height()->f32 {{return 0.0;}}
 var<private> frame:FogFrame;
 @group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>>;
 {}
@@ -933,14 +990,14 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
     if(id.x==15u) {{frame.camera_pos.z=0.1;}}
     if(id.x==18u) {{frame.camera_pos.z=0.001;}}
     if(id.x==19u) {{frame.camera_pos.z=2.0;}}
-    if(id.x >= 20u) {{
+    if(id.x >= 24u) {{
         // Check both sides of the surface, with and without enhanced water.
         enhanced = (id.x & 1u) == 0u;
-        frame.camera_pos.z = select(-2.0, 2.0, id.x >= 22u);
+        frame.camera_pos.z = select(-2.0, 2.0, id.x >= 26u);
         let bed = vec3<f32>(0.0, 0.0, -4.0);
-        frame.water_air.y = 0.0;
+        frame.curvature.w = 0.0;
         let visible = water_fogs_source(bed);
-        frame.water_air.y = 1.0;
+        frame.curvature.w = 1.0;
         result[id.x * 2u] = vec4<f32>(select(0.0, 1.0, visible),
             select(0.0, 1.0, water_fogs_source(bed)), select(0.0, 1.0, camera_underwater()), 0.0);
         return;
@@ -951,10 +1008,16 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
         vec3<f32>(0.0,0.0,-20.0),vec3<f32>(0.0,0.0,-2.0),vec3<f32>(0.0,0.0,-2.0),vec3<f32>(0.0,0.0,-4.0),
         vec3<f32>(0.0,0.0,-20.0),vec3<f32>(0.0,0.0,-20.0),vec3<f32>(0.0,0.0,-20.0),vec3<f32>(0.0,0.0,-20.0),
         vec3<f32>(0.0,0.0,2.0),vec3<f32>(0.0,0.0,-2.0),vec3<f32>(0.0,0.0,-2.0),vec3<f32>(0.0,0.0,2.0));
-    var fog=water_fog_view(targets[id.x],select(2.0,0.0,id.x==7u));
+    var fog=water_fog_view(targets[min(id.x,19u)],select(2.0,0.0,id.x==7u));
     // A real wave-interface hit is authoritative even when a local flat
     // boundary would incorrectly shorten that optical segment.
     if(id.x==16u || id.x==17u) {{fog=water_fog_segment(targets[id.x],2.0,0.001,0.0);}}
+    if(id.x>=20u) {{
+        // Matched descending rays with a deep bed, no bed, or visible shallow bed.
+        let path=array<f32,4>(92.0,100000.0,4.0,100000.0)[id.x-20u];
+        let density=select(2.0,1e36,id.x==23u);
+        fog=water_fog_segment(vec3<f32>(0.8660254,0.0,-0.5)*path,density,0.0,0.5*path);
+    }}
     result[id.x*2u]=vec4<f32>(fog.transmission,select(0.0,1.0,camera_underwater()));
     let angles=array<f32,7>(0.0,20.0,41.0,42.0,45.0,60.0,90.0);
     result[id.x*2u+1u]=vec4<f32>(fog.color,water_dielectric(sin(angles[min(id.x,6u)]*0.01745329252)));
@@ -976,15 +1039,17 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
             compilation_options: Default::default(),
             cache: None,
         });
+        let cases = 28;
+        let size = u64::from(cases) * 2 * 16;
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fog samples"),
-            size: 768,
+            size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fog sample readback"),
-            size: crate::readback::readback_size(768),
+            size: crate::readback::readback_size(size),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1001,15 +1066,15 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(24, 1, 1);
+            pass.dispatch_workgroups(cases, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 768);
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
         queue.submit([encoder.finish()]);
         readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("fog sample readback"));
         device.poll(wgpu::PollType::wait_indefinitely()).expect("GPU completion");
         let mapped = readback.get_mapped_range(..).expect("mapped fog samples");
         let samples = crate::readback::f32x4s(&mapped);
-        for index in 20..24 {
+        for index in 24..28 {
             assert_eq!(samples[index * 2], [1.0, 0.0, 0.0, 0.0], "water visibility case {index}");
         }
         for (a, b) in [(0, 1), (2, 3)] {
@@ -1063,6 +1128,19 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
         assert_eq!(samples[26][3], 0.0, "a trough exposes a camera below the native plane");
         assert_eq!(samples[28][3], 0.0, "reflections never enter the underwater path");
         assert_eq!(samples[30][3], 1.0, "GPU-only interaction displacement also submerges the camera");
+        // An optically hidden finite bed and the same ray into open water
+        // converge to the EEP-tinted scattering limit. Visible shallows retain
+        // their existing midpoint illumination and exact Beer transmission.
+        for (c, tint) in [0.05_f32, 0.12, 0.18].into_iter().enumerate() {
+            let sigma = ([0.14, 0.055, 0.032][c] + (1.0 - tint / 0.18) * 0.03) * 2.0;
+            let surface_light = tint * 2.5 * (0.08 + 0.3 * 0.7 + 0.14);
+            let deep_limit = surface_light * sigma / (sigma + 0.035);
+            assert!((samples[43][c] - deep_limit).abs() < 1e-5, "deep water {c}");
+            assert!((samples[47][c] - deep_limit).abs() < 1e-5, "opaque EEP ray {c}");
+            assert!((samples[41][c] - samples[43][c]).abs() < 5e-5, "finite bed/void {c}");
+            let shallow = surface_light * (-0.07_f32).exp() * (1.0 - (-4.0 * sigma).exp());
+            assert!((samples[45][c] - shallow).abs() < 1e-5, "shallow water {c}");
+        }
         assert_eq!(samples[1][3], 1.0, "a horizontal underwater ray has total internal reflection");
         assert_eq!(samples[3][3], 1.0, "grazing underwater rays retain physical total reflection");
         assert!(samples[9][3] < 0.15, "a 45-degree upward ray must mostly transmit the exterior");
@@ -1264,3 +1342,33 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
         validate(include_str!("shaders/taa.wgsl"));
     }
 }
+
+#[cfg(test)]
+mod ocean_distant_tests;
+#[cfg(test)]
+mod ocean_reusable_spike_tests;
+#[cfg(test)]
+mod ocean_shoal_tests;
+
+/// Complete-mode diagnostic reference for cross-crate topology acceptance;
+/// never used by terrain, buoyancy, picking, camera or production rendering.
+#[doc(hidden)]
+pub fn distant_topology_reference(p: glam::Vec2, settings: WaterEffects, time: f32) -> glam::Vec3 {
+    ocean::distant_topology_reference(p, settings, time)
+}
+
+pub mod ocean_compare;
+pub use ocean_compare::OceanCompare;
+
+#[cfg(test)]
+mod ocean_compare_raster_tests;
+
+#[cfg(test)]
+mod ocean_gain_tests;
+
+#[cfg(test)]
+mod ocean_fine_tests;
+#[cfg(test)]
+mod ocean_horizon_tests;
+#[cfg(test)]
+mod ocean_spectral_tests;

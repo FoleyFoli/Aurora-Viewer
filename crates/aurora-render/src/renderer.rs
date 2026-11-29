@@ -270,6 +270,7 @@ struct FrameU {
     photo: [f32; 4],
     /// x: the material textures' mip bias (main view under FSR drawing the
     /// world smaller, [`crate::fsr::mip_bias`]); 0 in every other pass.
+    /// yzw: atmospheric direct light for terrain and object materials.
     tex_lod: [f32; 4],
     /// x: 1 when the shading reads the soft shadows' mask (main view only);
     /// y: the share of the light the sun's shadows let through
@@ -286,6 +287,9 @@ struct FrameU {
     curvature: [f32; 4],
     /// Aurora Weather's fog (fog.rs `frame_terms`; zero: none).
     fog_look: [[f32; 4]; 7],
+    /// Unjittered camera of the existing planar water capture.
+    water_refl_vp: [[f32; 4]; 4],
+    water_refl_inv_vp: [[f32; 4]; 4],
 }
 
 /// Must match `ShadowParams` in object.wgsl.
@@ -1037,6 +1041,7 @@ fn lost_at_start(lost: &crate::device_lost::DeviceLost, surface: &Arc<wgpu::Surf
 
 /// A planar reflection render target.
 struct ReflTarget {
+    filtered: Option<crate::water_reflection_mips::ReflectionMips>,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     width: u32,
@@ -1147,6 +1152,9 @@ struct Pipelines {
     water: wgpu::RenderPipeline,
     water_unclipped: Option<wgpu::RenderPipeline>,
     water_mask: wgpu::RenderPipeline,
+    /// Separate matched-depth replay; original exclusion-mask producer is unchanged.
+    water_interface_matched: Option<wgpu::RenderPipeline>,
+    water_exclusion_interface: Option<wgpu::RenderPipeline>,
     water_exclusion: wgpu::RenderPipeline,
     blend: SidedPipelines,
     /// Blended faces lit before their invisible fragments are dropped, for
@@ -2165,6 +2173,7 @@ pub(crate) struct Backend {
     stars: wgpu::Buffer,
     /// The Milky Way map (stars.rs milky_way_texels), made once.
     milky_way: wgpu::TextureView,
+    ocean_foam_pattern: crate::ocean_foam::FilmPattern,
     contact: crate::contact_shadows::ContactShadows,
     /// The volumetric clouds (clouds.rs), made while the setting is on.
     clouds: Option<crate::clouds::Clouds>,
@@ -2213,6 +2222,9 @@ pub(crate) struct Backend {
     histogram: crate::histogram::Histogram,
     /// The small pictures of the view asked for (thumbnail.rs).
     thumbnails: crate::thumbnail::Thumbnails,
+    water_visibility_probe: water_visibility_probe::Probe,
+    water_state_trace: crate::water_state_trace::Trace,
+    water_matched_logged: bool,
     /// The glow was drawn last frame: its image is there for the exposure.
     glow_drawn: bool,
     frame_buffer: wgpu::Buffer,
@@ -2859,6 +2871,18 @@ pub(crate) fn common_shader_for(soft: bool) -> std::borrow::Cow<'static, str> {
     common.replace(SOFT_PATH_ON, "const SOFT_PATH: bool = false;").into()
 }
 
+fn scene_shader_source(soft: bool, features: wgpu::Features) -> String {
+    // (without the stochastic transparency's passes: its own module,
+    // `make_st`, when the method is first on)
+    let src = format!(
+        "{}\n{}\n{}",
+        common_shader_for(soft),
+        crate::oit_stochastic::without_st(&crate::object_shader_source(features)),
+        crate::water_shader_source(&["env.wgsl"], include_str!("shaders/env.wgsl"))
+    );
+    crate::blend_exact::scene_source(src, features)
+}
+
 /// Rain prototype: the wetness memory's bookkeeping. The memory covers
 /// a square around the camera ([`wet_extent_for`]), its corner snapped to
 /// [`RAIN_WET_SNAP`] m (it moves only after the camera has; the update reads
@@ -3301,6 +3325,12 @@ fn rain_constants() -> &'static [(&'static str, f64)] {
     })
 }
 
+// Portable and MSAA retain their original gate and prepass until separately
+// integrated. No sample1 tightening may be inferred merely from FFT being on.
+fn matched_water_interface_supported(hardware_depth: bool, samples: u32) -> bool {
+    hardware_depth && samples == 1
+}
+
 fn make_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, d: PipeDesc) -> wgpu::RenderPipeline {
     let mesh_bufs = [Some(vertex_layout()), Some(skin_layout())];
     let part_bufs = [Some(particle_layout())];
@@ -3433,6 +3463,368 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
         },
         count: None,
     }
+}
+
+// The viewer and its surface-free GPU replay use the same scene bindings.
+fn scene_layout_entries() -> (Vec<wgpu::BindGroupLayoutEntry>, Vec<wgpu::BindGroupLayoutEntry>) {
+    let frame_entries = vec![
+        // snow footprints: how deep the snow is pressed down
+        wgpu::BindGroupLayoutEntry {
+            binding: 28,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // rain prototype: the wetness memory
+        wgpu::BindGroupLayoutEntry {
+            binding: 27,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // rain prototype: the terrain's heights around the camera
+        wgpu::BindGroupLayoutEntry {
+            binding: 26,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            // the vertex stage too: the rain prototype's splashes
+            // read where they land in the shelter map
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 15,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 16,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        uniform_entry(17, wgpu::ShaderStages::VERTEX_FRAGMENT),
+        wgpu::BindGroupLayoutEntry {
+            binding: 18,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        float_tex(19),
+        float_tex(21),
+        float_tex(23),
+        wgpu::BindGroupLayoutEntry {
+            binding: 22,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 20,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        float_tex(3),
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        float_tex(5),
+        float_tex(6),
+        float_tex(7),
+        tex_entry(8, wgpu::TextureSampleType::Depth),
+        // the solid surfaces of the depth the occlusion and the contact
+        // shadows were made from (common.wgsl `solid_depth`)
+        tex_entry(29, wgpu::TextureSampleType::Depth),
+        wgpu::BindGroupLayoutEntry {
+            binding: 9,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 10,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::CubeArray,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 11,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 12,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::CubeArray,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // the contact shadows' mask (contact_shadows.rs)
+        float_tex(13),
+        // what the glass leaves of the traced sun's red, green and blue
+        // (rt_shadows.wgsl, common.wgsl `sun_glass`)
+        float_tex(31),
+        // GTAO's screen-space indirect light (gtao.rs)
+        float_tex(14),
+        // how open each place is, from the traced probes (rt_gi.wgsl
+        // `cs_gi_sky`, common.wgsl `screen_open`)
+        float_tex(32),
+        // the night sky's stars (stars.rs)
+        wgpu::BindGroupLayoutEntry {
+            binding: 24,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        // the Milky Way map (stars.rs milky_way_texels)
+        wgpu::BindGroupLayoutEntry {
+            binding: 25,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // the soft shadows' mask (soft_shadows.rs)
+        wgpu::BindGroupLayoutEntry {
+            binding: 30,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // Aurora Weather's fog volume (fog.rs; 31 and 32 are the sun
+        // glass and the GI's openness, of the lighting's group)
+        wgpu::BindGroupLayoutEntry {
+            binding: 33,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // its flow grid (fog.rs `Flow`): how open the air is
+        wgpu::BindGroupLayoutEntry {
+            binding: 34,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // the ground it pools on (fog.rs `upload_ground`)
+        wgpu::BindGroupLayoutEntry {
+            binding: 35,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        float_tex(37),
+        wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            ..float_tex(42)
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 44,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        uniform_entry(38, wgpu::ShaderStages::FRAGMENT),
+        tex_entry(43, wgpu::TextureSampleType::Depth),
+        wgpu::BindGroupLayoutEntry {
+            binding: 39,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 36,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 40,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 41,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+    let records_entries = vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        // the last frame's palettes and model matrices
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+    ];
+    (frame_entries, records_entries)
+}
+
+fn water_frame_records_layouts(
+    device: &wgpu::Device,
+    frame_entries: &[wgpu::BindGroupLayoutEntry],
+    records_entries: &[wgpu::BindGroupLayoutEntry],
+) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
+    let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame"),
+        entries: frame_entries,
+    });
+    let records_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("records"),
+        entries: records_entries,
+    });
+    (frame_layout, records_layout)
 }
 
 /// Shadows do not bind the scene frame group. Their paintmap sampler lives
@@ -4337,304 +4729,8 @@ impl Backend {
         };
 
         // ---- layouts
-        // (the entries kept: the stochastic transparency's sample mask shader
-        // is written against them, oit_stochastic.rs)
-        let frame_entries = vec![
-            // snow footprints: how deep the snow is pressed down
-            wgpu::BindGroupLayoutEntry {
-                binding: 28,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // rain prototype: the wetness memory
-            wgpu::BindGroupLayoutEntry {
-                binding: 27,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // rain prototype: the terrain's heights around the camera
-            wgpu::BindGroupLayoutEntry {
-                binding: 26,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                // the vertex stage too: the rain prototype's splashes
-                // read where they land in the shelter map
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 15,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 16,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            uniform_entry(17, wgpu::ShaderStages::VERTEX_FRAGMENT),
-            wgpu::BindGroupLayoutEntry {
-                binding: 18,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            float_tex(19),
-            float_tex(21),
-            float_tex(23),
-            wgpu::BindGroupLayoutEntry {
-                binding: 22,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 20,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            float_tex(3),
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            float_tex(5),
-            float_tex(6),
-            float_tex(7),
-            tex_entry(8, wgpu::TextureSampleType::Depth),
-            // the solid surfaces of the depth the occlusion and the contact
-            // shadows were made from (common.wgsl `solid_depth`)
-            tex_entry(29, wgpu::TextureSampleType::Depth),
-            wgpu::BindGroupLayoutEntry {
-                binding: 9,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 10,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::CubeArray,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 11,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 12,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::CubeArray,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // the contact shadows' mask (contact_shadows.rs)
-            float_tex(13),
-            // what the glass leaves of the traced sun's red, green and blue
-            // (rt_shadows.wgsl, common.wgsl `sun_glass`)
-            float_tex(31),
-            // GTAO's screen-space indirect light (gtao.rs)
-            float_tex(14),
-            // how open each place is, from the traced probes (rt_gi.wgsl
-            // `cs_gi_sky`, common.wgsl `screen_open`)
-            float_tex(32),
-            // the night sky's stars (stars.rs)
-            wgpu::BindGroupLayoutEntry {
-                binding: 24,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // the Milky Way map (stars.rs milky_way_texels)
-            wgpu::BindGroupLayoutEntry {
-                binding: 25,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // the soft shadows' mask (soft_shadows.rs)
-            wgpu::BindGroupLayoutEntry {
-                binding: 30,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // Aurora Weather's fog volume (fog.rs; 31 and 32 are the sun
-            // glass and the GI's openness, of the lighting's group)
-            wgpu::BindGroupLayoutEntry {
-                binding: 33,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // its flow grid (fog.rs `Flow`): how open the air is
-            wgpu::BindGroupLayoutEntry {
-                binding: 34,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // the ground it pools on (fog.rs `upload_ground`)
-            wgpu::BindGroupLayoutEntry {
-                binding: 35,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ];
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frame"),
-            entries: &frame_entries,
-        });
-        let records_entries = vec![
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // the last frame's palettes and model matrices
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ];
-        let records_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("records"),
-            entries: &records_entries,
-        });
+        let (frame_entries, records_entries) = scene_layout_entries();
+        let (frame_layout, records_layout) = water_frame_records_layouts(&device, &frame_entries, &records_entries);
         let shadow_layout = shadow_layout(&device);
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post"),
@@ -4982,6 +5078,10 @@ impl Backend {
             );
             view
         };
+        let ocean_foam_pattern = crate::ocean_foam::FilmPattern {
+            view: crate::ocean_foam::pattern_view(&device, &queue),
+            vessel_sampler: crate::ocean_foam::vessel_sampler(&device),
+        };
         let groups = Self::make_frame_groups(
             &device,
             &frame_layout,
@@ -4999,6 +5099,7 @@ impl Backend {
             &milky_way,
             None,
             None,
+            &ocean_foam_pattern,
         );
         let indirect = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("indirect"),
@@ -5096,6 +5197,7 @@ impl Backend {
             water_effects,
             stars,
             milky_way,
+            ocean_foam_pattern,
             contact,
             clouds: None,
             clouds_now: false,
@@ -5117,6 +5219,9 @@ impl Backend {
             exposure,
             histogram,
             thumbnails: crate::thumbnail::Thumbnails::new(),
+            water_visibility_probe: Default::default(),
+            water_state_trace: Default::default(),
+            water_matched_logged: false,
             glow_drawn: false,
             frame_buffer,
             refl_buffers,
@@ -5531,15 +5636,7 @@ impl Backend {
         soft: bool,
     ) -> Pipelines {
         let ssr = gbuf.is_some();
-        // (without the stochastic transparency's passes: its own module,
-        // `make_st`, when the method is first on)
-        let src = format!(
-            "{}\n{}\n{}",
-            common_shader_for(soft),
-            crate::oit_stochastic::without_st(&crate::object_shader_source(device.features())),
-            crate::water_shader_source(&["env.wgsl"], include_str!("shaders/env.wgsl"))
-        );
-        let src = crate::blend_exact::scene_source(src, device.features());
+        let src = scene_shader_source(soft, device.features());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
             source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
@@ -5668,17 +5765,40 @@ impl Backend {
         });
         // pass B
         let hardware_water_depth = device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+        let matched_interface = matched_water_interface_supported(hardware_water_depth, samples);
         log::info!(
-            "water interface depth clamp: {}",
-            if hardware_water_depth { "hardware" } else { "portable" }
+            "water interface depth clamp: {}; matched interface supported={} samples={} scope=enabled-FFT-only extra-depth-pass=water+exclusion original-mask=unchanged cost=unmeasured",
+            if hardware_water_depth { "hardware" } else { "portable" },
+            matched_interface,
+            samples
         );
+        let water_constants = [("MATCHED_WATER_INTERFACE", if matched_interface { 1.0 } else { 0.0 })];
         let water = pipe(PipeDesc {
+            constants: &water_constants,
             cull: None,
             blend: Some(premultiplied()),
             depth_write: false,
             depth_compare: wgpu::CompareFunction::Greater,
             unclipped_depth: hardware_water_depth,
             ..base("water", "vs_water", "fs_water")
+        });
+        let water_interface_matched = matched_interface.then(|| {
+            pipe(PipeDesc {
+                format: None,
+                samples: 1,
+                cull: None,
+                unclipped_depth: true,
+                depth_compare: wgpu::CompareFunction::Greater,
+                ..base("matched water interface", "vs_water", "fs_water_interface")
+            })
+        });
+        let water_exclusion_interface = matched_interface.then(|| {
+            pipe(PipeDesc {
+                format: None,
+                samples: 1,
+                depth_compare: wgpu::CompareFunction::Greater,
+                ..base("matched interface exclusion depth", "vs_main", "fs_water_exclusion_interface")
+            })
         });
         let water_unclipped = (!hardware_water_depth).then(|| {
             pipe(PipeDesc {
@@ -6392,7 +6512,7 @@ impl Backend {
         // wherever it crossed the water plane
         let under_depth = |label: &'static str, samples: u32| {
             sided_pipe(PipeDesc {
-                fs: Some("fs_depth_contact"),
+                fs: Some("fs_water_blend_receiver"),
                 samples,
                 format: None,
                 depth_compare: wgpu::CompareFunction::Greater,
@@ -6722,6 +6842,8 @@ impl Backend {
             water: water.resolve(&mut done),
             water_unclipped: water_unclipped.resolve(&mut done),
             water_mask: water_mask.resolve(&mut done),
+            water_interface_matched: water_interface_matched.resolve(&mut done),
+            water_exclusion_interface: water_exclusion_interface.resolve(&mut done),
             water_exclusion: water_exclusion.resolve(&mut done),
             blend: blend.resolve(&mut done),
             blend_late: blend_late.resolve(&mut done),
@@ -6969,12 +7091,19 @@ impl Backend {
                 hh,
             )
         });
-        let refl = |label: &str, scale: f32, sample_depth: bool| {
+        let refl = |label: &str, scale: f32, sample_depth: bool, filter: bool| {
             (scale > 0.0).then(|| {
                 let rw = ((w as f32 * scale.min(1.0)) as u32).max(16);
                 let rh = ((h as f32 * scale.min(1.0)) as u32).max(16);
+                let (color, filtered) = if filter {
+                    let (attachment, mips) = crate::water_reflection_mips::ReflectionMips::new(device, rw, rh, post_sampler);
+                    (attachment, Some(mips))
+                } else {
+                    (make_view(device, label, rw, rh, HDR_FORMAT, 1, sampled).1, None)
+                };
                 ReflTarget {
-                    color: make_view(device, label, rw, rh, HDR_FORMAT, 1, sampled).1,
+                    color,
+                    filtered,
                     depth: make_view(device, label, rw, rh, DEPTH_FORMAT, 1, if sample_depth { sampled } else { att }).1,
                     width: rw,
                     height: rh,
@@ -7016,9 +7145,10 @@ impl Backend {
                 sampled | wgpu::TextureUsages::COPY_DST,
             )
         });
-        let water_refl = refl("water reflection", s.water_reflection_scale, false);
-        let water_air = refl("water exterior", crate::water_optics::scale(s.water_effects), true);
-        let mirror = refl("mirror", s.mirror_scale, false);
+        let fft_reflection = s.water_effects.rough_reflections();
+        let water_refl = refl("water reflection", s.water_reflection_scale, fft_reflection, fft_reflection);
+        let water_air = refl("water exterior", crate::water_optics::scale(s.water_effects), true, false);
+        let mirror = refl("mirror", s.mirror_scale, false, false);
         let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post"),
             layout: post_layout,
@@ -7090,6 +7220,7 @@ impl Backend {
         milky_way: &wgpu::TextureView,
         fog_volume: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
         fog_ground: Option<&wgpu::TextureView>,
+        ocean_foam_pattern: &crate::ocean_foam::FilmPattern,
     ) -> FrameGroups {
         let mk = |label: &str,
                   buffer: &wgpu::Buffer,
@@ -7110,6 +7241,38 @@ impl Backend {
                 label: Some(label),
                 layout,
                 entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 40,
+                        resource: wgpu::BindingResource::TextureView(&water_effects.ocean.spectral.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 41,
+                        resource: wgpu::BindingResource::Sampler(&water_effects.ocean.spectral.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 37,
+                        resource: wgpu::BindingResource::TextureView(&water_effects.ocean_foam.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 42,
+                        resource: wgpu::BindingResource::TextureView(&ocean_foam_pattern.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 44,
+                        resource: wgpu::BindingResource::Sampler(&ocean_foam_pattern.vessel_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 38,
+                        resource: water_effects.ocean_foam.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 39,
+                        resource: wgpu::BindingResource::TextureView(&water_effects.support_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 36,
+                        resource: water_effects.ocean.buffer.as_entire_binding(),
+                    },
                     wgpu::BindGroupEntry {
                         binding: 23,
                         resource: wgpu::BindingResource::TextureView(if sample_mask { &t.water_mask } else { &dummies.white }),
@@ -7261,7 +7424,7 @@ impl Backend {
                     },
                     wgpu::BindGroupEntry {
                         binding: 20,
-                        resource: wgpu::BindingResource::TextureView(if sample_water { &t.water_interface } else { &dummies.depth }),
+                        resource: wgpu::BindingResource::TextureView(if sample_mask { &t.water_interface } else { &dummies.depth }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 21,
@@ -7279,6 +7442,18 @@ impl Backend {
                             &dummies.depth
                         }),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 43,
+                        // Never bind the depth attachment in a capture group.
+                        resource: wgpu::BindingResource::TextureView(if sample_water {
+                            t.water_refl
+                                .as_ref()
+                                .filter(|r| r.filtered.is_some())
+                                .map_or(&dummies.depth, |r| &r.depth)
+                        } else {
+                            &dummies.depth
+                        }),
+                    },
                 ],
             })
         };
@@ -7288,7 +7463,11 @@ impl Backend {
             t.ao.as_ref().map(|a| &a.1)
         }
         .unwrap_or(&dummies.white);
-        let water = t.water_refl.as_ref().map(|r| &r.color).unwrap_or(&dummies.black);
+        let water = t
+            .water_refl
+            .as_ref()
+            .map(|r| r.filtered.as_ref().map_or(&r.color, |f| &f.sampled))
+            .unwrap_or(&dummies.black);
         let mirror = t.mirror.as_ref().map(|r| &r.color).unwrap_or(&dummies.black);
         // the traced mask holds the contact shadows too (rt_shadows.wgsl)
         let contact =
@@ -7605,6 +7784,7 @@ impl Backend {
             &self.milky_way,
             self.fog.as_ref().and_then(|f| f.volume().map(|v| (v, f.flow_view()))),
             self.fog.as_ref().map(|f| f.ground_view()),
+            &self.ocean_foam_pattern,
         );
     }
 
@@ -8130,6 +8310,7 @@ impl Backend {
             // (the traced indirect light's textures are of its grid)
             || s.rt_tuning.gi_step != self.settings.rt_tuning.gi_step
             || s.water_reflection_scale != self.settings.water_reflection_scale
+            || (s.water_reflection_scale > 0.0 && s.water_effects.rough_reflections() != self.settings.water_effects.rough_reflections())
             || crate::water_optics::scale(s.water_effects) != crate::water_optics::scale(self.settings.water_effects)
             || s.mirror_scale != self.settings.mirror_scale;
         let taa_was = self.taa.is_some();
@@ -8641,8 +8822,15 @@ impl Backend {
         u.camera_pos = camera_pos.extend(f.time).to_array();
         u.anim_clock = self.anim_now;
         u.sun_dir = f.sun_dir.normalize_or(Vec3::Z).extend(f.sun_visible).to_array();
-        u.sun_color = f.sun_color.extend(1.0).to_array();
-        u.sky_zenith = f.sky_zenith.extend(1.0).to_array();
+        let source = if f.sun_dir.z < 0.0 {
+            -1.0
+        } else if f.sky.surface_light_is_sun {
+            1.0
+        } else {
+            0.0
+        };
+        u.sun_color = f.sun_color.extend(source).to_array();
+        u.sky_zenith = f.sky_zenith.extend(f.sky.cloud_track_base).to_array();
         u.sky_horizon = f.sky_horizon.extend(1.0).to_array();
         u.ground_color = f.ground_color.extend(1.0).to_array();
         u.fog = f.fog_color.extend(f.fog_density).to_array();
@@ -8684,10 +8872,10 @@ impl Backend {
         }
         // SL uses the clamped light norm's GL z component (world x) here
         let ks = 1.0 / f.sky.light_norm.x.max(0.3);
-        u.water_air[1] = f32::from(u8::from(f.hide_water));
+        u.curvature[3] = f32::from(u8::from(f.hide_water));
         u.water_fog = lin(w.fog_color.max(Vec3::ZERO)).extend(kd.max(0.0)).to_array();
         u.water_params = [ks, w.fresnel_scale, w.fresnel_offset, w.blur_multiplier];
-        u.water_waves = [w.wave1.x, w.wave1.y, w.wave2.x, w.wave2.y];
+        u.water_waves = w.normal_scroll(f.time);
         u.water_normal = w
             .normal_scale
             .extend(if kd_under.is_finite() { kd_under.max(0.0) } else { 1.0 })
@@ -8717,10 +8905,15 @@ impl Backend {
         };
         // z: the PBR materials' occlusion applied (eval_material)
         u.sky_ll = [ll_mode, s.distance_multiplier, if pbr_occlusion_now() { 1.0 } else { 0.0 }, 0.0];
+        // Keep tex_lod.x available for FSR's per-view material mip bias.
+        u.tex_lod[1..].copy_from_slice(&s.surface_sunlight.to_array());
         // w: colored sky ambient (common.wgsl colored_sky_ambient)
         u.sky_obj_light = s.object_sunlight.extend(if s.colored_ambient { 1.0 } else { 0.0 }).to_array();
-        u.sky_optics = [s.moisture_level, s.droplet_radius, s.ice_level, 0.0];
-        u.sky_optics_tex = [s.rainbow_texture, s.halo_texture, 0, 0];
+        u.sky_optics = [s.moisture_level, s.droplet_radius, s.ice_level, s.surface_shadow_weight];
+        // Preserve the large grid origin's UV phase across region rebases and
+        // pass it unchanged to the sky, surfaces, probes and planar captures.
+        let [cloud_x, cloud_y] = s.cloud_origin_phase.map(f32::to_bits);
+        u.sky_optics_tex = [s.rainbow_texture, s.halo_texture, cloud_x, cloud_y];
         u.sky_stars = s.stars.uniform();
         u.sky_star_pass = [0.0; 4];
         u.studio_aurora = s.studio_aurora;
@@ -8729,6 +8922,9 @@ impl Backend {
         // Aurora Weather: the shelter map's slot + 1, 0 when it is not drawn
         // (env.wgsl `rain_shelter_on`)
         u.features[1] = self.rain_shelter_map(f).map_or(0, |(k, _)| k as u32 + 1);
+        if s.cloud_edge_reference {
+            u.features[0] |= 2; // common.wgsl FEATURE_CLOUD_POINT_REFERENCE
+        }
         for (i, m) in cascades.iter().enumerate() {
             u.cascade_vp[i] = m.to_cols_array_2d();
         }
@@ -10024,17 +10220,14 @@ impl Backend {
         // ---- planar reflections this frame
         // LLViewerCamera::cameraUnderWater uses a flat region plane. Our
         // displaced surface needs the camera's actual wave height instead.
-        let camera_water_level =
-            lists
-                .water_ground
-                .camera_level(f.camera_pos.truncate(), f.time, self.settings.water_effects, f.water_height);
+        let mut camera_water_settings = self.settings.water_effects;
+        camera_water_settings.wave_frame = f.water_wave_frame.or(camera_water_settings.wave_frame);
+        let (camera_datum, camera_water_level) = lists
+            .water_ground
+            .camera_levels(f.camera_pos.truncate(), f.time, camera_water_settings, f.water_height);
         // Fine interaction height stays on the GPU. Keep both eligible paths
         // within its bounded displacement; their fragments select the side.
-        let wake_margin = if self.settings.water_effects.enabled && self.settings.water_effects.interactions {
-            0.16
-        } else {
-            0.0
-        };
+        let wake_margin = self.settings.water_effects.wake_height_limit();
         let above_water_possible = f.camera_pos.z >= camera_water_level - wake_margin;
         // Only the portable path needs late fragment depth at the waterline.
         // Hardware clamp keeps ordinary early depth testing for the same mesh.
@@ -10150,6 +10343,8 @@ impl Backend {
         } else if self.fog_terms.is_some() && self.rain_shelter_map(f).is_some() {
             main.fog_look[2][3] += crate::fog::MODE_SHELTER;
         }
+        main.water_air[3] = camera_datum - f.water_height;
+        main.water_air[1..3].copy_from_slice(&lists.blend_water_band);
         if f.photo_tile != Mat4::IDENTITY {
             main.photo = photo_part(f.photo_tile);
         }
@@ -10452,6 +10647,14 @@ impl Backend {
             // (env.wgsl, features.w: the sky pass leaves the clouds to clouds.rs)
             main.features[3] = 1;
         }
+        let water_capture_view = do_water_refl.then(|| f.view * reflection_matrix(Vec3::Z, -f.water_height));
+        if let Some(view) = water_capture_view.filter(|_| self.settings.water_effects.rough_reflections()) {
+            // The planar pass below uses f (unjittered), whereas main uses fu.
+            // Keep its exact projection for local reflected-depth visibility.
+            let reflected_vp = f.proj * view;
+            main.water_refl_vp = reflected_vp.to_cols_array_2d();
+            main.water_refl_inv_vp = reflected_vp.inverse().to_cols_array_2d();
+        }
         self.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&main));
         let fu_sun_color = main.sun_color;
         let fu_sky = [main.sky_zenith, main.sky_horizon, main.ground_color];
@@ -10525,11 +10728,10 @@ impl Backend {
         // Its shadows are the main view's cascades (shadow_factor picks them
         // from the real camera); without the probes its surfaces took the
         // sky's light, pale skin and black latex turned blue (#3479)
-        let refl_frame = |this: &Self, n: Vec3, d: f32, keep_offset: f32, lit: bool| {
-            let m = reflection_matrix(n, d);
+        let refl_frame = |this: &Self, view: Mat4, n: Vec3, d: f32, keep_offset: f32, lit: bool| {
             let mut rf = f.clone();
             rf.shadows = lit && f.shadows;
-            let mut u = this.frame_uniforms(&rf, f.view * m, None, &cascades, &splits);
+            let mut u = this.frame_uniforms(&rf, view, None, &cascades, &splits);
             // 2: a reflection pass whose view is mirrored (mirrored_pass, common.wgsl)
             u.misc = [0.0, 0.0, 0.0, 2.0];
             u.clip_plane = n.extend(d + keep_offset).to_array();
@@ -10552,8 +10754,8 @@ impl Backend {
         // openness their faces take with the traced probes (rt_gi.wgsl
         // `gi_points`, common.wgsl `reflection_open`; TRACED_SKY tells them)
         let mut gi_points: [Option<Vec3>; 2] = [None; 2];
-        if do_water_refl {
-            let mut u = refl_frame(self, Vec3::Z, -f.water_height, 0.05, false);
+        if let Some(view) = water_capture_view {
+            let mut u = refl_frame(self, view, Vec3::Z, -f.water_height, 0.05, false);
             // The mirror flips z after the bend: a point bent down by the
             // drop would come out raised by it, its reflection twice the
             // drop too high. Bent up, it comes out as the reflection of the
@@ -10561,13 +10763,16 @@ impl Backend {
             // this horizontal plane; a mirror's tilted plane is near the
             // camera, where the drop is nothing)
             u.curvature[2] = -u.curvature[2];
+            // Only the dedicated water capture can omit the FFT material's direct solar disc.
+            u.misc[3] = 3.0;
             u.sky_star_pass = star_pass(&self.targets.water_refl);
             water_vp = Mat4::from_cols_array_2d(&u.view_proj);
             self.queue.write_buffer(&self.refl_buffers[0], 0, bytemuck::bytes_of(&u));
         }
         if let Some(m) = &mirror {
             let n = m.normal.normalize_or(Vec3::Z);
-            let mut u = refl_frame(self, n, -n.dot(m.point), 0.01, true);
+            let d = -n.dot(m.point);
+            let mut u = refl_frame(self, f.view * reflection_matrix(n, d), n, d, 0.01, true);
             u.sky_star_pass = star_pass(&self.targets.mirror);
             // (half a metre in front of it, on the camera's side: on its
             // plane the place is the mirror's own panel)
@@ -11215,7 +11420,11 @@ impl Backend {
 
         let mut water_settings = self.settings.water_effects;
         water_settings.enabled &= !f.hide_water;
+        water_settings.wave_frame = f.water_wave_frame.or(water_settings.wave_frame);
+        water_settings.flicker_diagnostic = f.water_flicker_diagnostic;
         water_settings.particle_budget = water_settings.particle_budget.saturating_sub(n_particles);
+        self.water_effects
+            .enable_state_trace(f.water_state_trace.is_some() && self.water_state_trace.wants(true));
         if self.water_effects.prepare(
             &self.device,
             &self.queue,
@@ -12167,7 +12376,12 @@ impl Backend {
                     view: &t.depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
+                        // Only the filtered FFT water pass reads its depth later.
+                        store: if t.filtered.is_some() {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -12185,6 +12399,10 @@ impl Backend {
             draw_bin(&mut pass, Some(&self.pipelines.refl_obj), bin, bin);
             draw(&mut pass, &self.pipelines.refl_blend_rigged, blended[0]);
             draw(&mut pass, &self.pipelines.refl_blend, blended[1]);
+        }
+
+        if do_water_refl && let Some(mips) = self.targets.water_refl.as_ref().and_then(|r| r.filtered.as_ref()) {
+            mips.encode(&mut encoder);
         }
 
         mark(&mut encoder, MARK_WATER_AIR_BEGIN);
@@ -12418,6 +12636,44 @@ impl Backend {
                 BIN_WATER_EXCLUSION,
                 BIN_WATER_EXCLUSION,
             );
+        }
+        // Keep the original mask/exclusion producer and its color untouched.
+        // Only FFT sample1 on depth-clamp hardware gets a gate-specific depth
+        // replay with the SAME vertex/clip path as the ordinary main water.
+        // Alpha pools also classify against this nearest sampled interface;
+        // haze/SSR exclusion consumers continue to read the original mask color.
+        if self.settings.water_effects.enabled
+            && self.settings.water_effects.experimental_ocean
+            && let Some(pipeline) = &self.pipelines.water_interface_matched
+        {
+            if !self.water_matched_logged {
+                log::info!(
+                    "matched water interface active: hardware=true samples=1 FFT=true depth-only=water+exclusion mask-color=unchanged performance=unmeasured"
+                );
+                self.water_matched_logged = true;
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("matched water interface depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.water_interface,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            bind_mesh(&mut pass, &self.groups.mask);
+            draw(&mut pass, pipeline, rg.water);
+            // Preserve the original water/exclusion nearest-depth ordering too,
+            // including mask-projection boundary cases. This is depth-only;
+            // the authoritative mask color above is never rewritten.
+            if let Some(exclusion) = &self.pipelines.water_exclusion_interface {
+                draw(&mut pass, exclusion, rg.water_exclusion);
+                draw_bin(&mut pass, Some(exclusion), BIN_WATER_EXCLUSION, BIN_WATER_EXCLUSION);
+            }
         }
         mark(&mut encoder, MARK_WATER_INTERFACE_END);
         let prepass_wanted = match msaa_prepass() {
@@ -12802,13 +13058,17 @@ impl Backend {
             );
         }
         mark(&mut encoder, MARK_WEATHER_MEMORY_END);
-        if water_particles > 0 && above_water_possible {
+        let ordinary_particles = water_particles.min(self.water_effects.ordinary_particles);
+        let vessel_particles = water_particles - ordinary_particles;
+        let water_start = self.water_effects.first_vessel_particle;
+        let underwater_particles = ordinary_particles > 0;
+        if underwater_particles && above_water_possible {
             let mut pass = begin_scene_b(&mut encoder, &self.targets, "submerged water particles", false, false);
             bind_mesh(&mut pass, &self.groups.a);
             pass.set_pipeline(&self.pipelines.water_particles_under);
-            pass.draw(0..crate::water_effects::WATER_PARTICLE_VERTICES, 0..water_particles);
+            pass.draw(0..crate::water_effects::WATER_PARTICLE_VERTICES, 0..ordinary_particles);
         }
-        if water_particles > 0 && self.targets.color_msaa.is_some() && above_water_possible {
+        if underwater_particles && self.targets.color_msaa.is_some() && above_water_possible {
             let _resolve = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("resolve submerged particles"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -12965,6 +13225,20 @@ impl Backend {
             };
 
         mark(&mut encoder, MARK_COPY_END);
+        let probe_samples = self.targets.depth_msaa_tex.as_ref().map_or(1, |t| t.sample_count());
+        let probe_now=self.water_visibility_probe.prepare(
+            f.water_visibility_probe && !external_output && snapshot.is_none() && rg.water.1>0 && (!lists.terrain.is_empty() || !lists.terrain_pbr.is_empty()),probe_samples,&self.device,
+            [&self.frame_layout,&self.records_layout,&self.tex_layout],world_size,
+            (f.view.to_cols_array(),f.proj.to_cols_array()),
+            ||format!("frame={index} eye={:?} view={:?} proj={:?} actual_vp={:?} wave_time={} output={}x{} water_draws={} near={} terrain_draws={}",f.camera_pos,f.view.to_cols_array(),f.proj.to_cols_array(),main.view_proj,f.time,self.config.width,self.config.height,rg.water.1,water_near,lists.terrain.len()+lists.terrain_pbr.len()),
+        );
+        if probe_now {
+            self.water_visibility_probe
+                .encode(&mut encoder, &self.targets.depth_ss, water_near, |pass, pipeline| {
+                    bind_mesh(pass, &self.groups.b);
+                    draw(pass, pipeline, rg.water);
+                });
+        }
 
         // the copy of the depth `RiggedBlendDepth::Layered` and `Layers`
         // draw into, and `Exact` writes its cut into, made on its first use
@@ -13185,7 +13459,12 @@ impl Backend {
             pass_mark(pass, MARK_BLEND_END);
             if water_particles > 0 {
                 pass.set_pipeline(&self.pipelines.water_particles);
-                pass.draw(0..crate::water_effects::WATER_PARTICLE_VERTICES, 0..water_particles);
+                if ordinary_particles != 0 {
+                    pass.draw(0..crate::water_effects::WATER_PARTICLE_VERTICES, 0..ordinary_particles);
+                }
+                if vessel_particles != 0 {
+                    pass.draw(0..crate::water_effects::WATER_PARTICLE_VERTICES, water_start..water_start + vessel_particles);
+                }
             }
             pass_mark(pass, MARK_RAIN_BEGIN);
             if rain_drops > 0 {
@@ -14652,6 +14931,7 @@ impl Backend {
         self.exposure.after_submit();
         self.histogram.after_submit();
         self.thumbnails.after_submit();
+        self.water_visibility_probe.after_submit();
         self.drawn_pick.after_submit();
         self.part_pick.after_submit();
         prof.mark("submit");
@@ -14660,6 +14940,57 @@ impl Backend {
             self.queue.present(t);
             stats.presented = true;
             stats.input_ms = input_at.map(|at| at.elapsed().as_secs_f32() * 1000.0);
+        }
+        // Only submitted packets reach here. Gate loss records sequence only.
+        if self.water_state_trace.wants(f.water_state_trace.is_some()) {
+            let record = if f.water_state_trace.is_some() {
+                crate::water_state_trace::Record {
+                    input: f.water_state_trace,
+                    packet: index,
+                    renderer_frame: self.frame_index,
+                    view: f.view.to_cols_array().map(f32::to_bits),
+                    proj: f.proj.to_cols_array().map(f32::to_bits),
+                    uploaded_vp: Mat4::from_cols_array_2d(&main.view_proj).to_cols_array().map(f32::to_bits),
+                    uploaded_eye_vp: Mat4::from_cols_array_2d(&main.eye_view_proj).to_cols_array().map(f32::to_bits),
+                    camera: main.camera_pos.map(f32::to_bits),
+                    upload: self.water_effects.state_trace_upload(),
+                    water_span: [rg.water.0, u64::from(rg.water.1)],
+                    selected_signature: crate::water_state_trace::hash(
+                        lists
+                            .water
+                            .iter()
+                            .flat_map(|d| [d.record, d.first_index, d.index_count, d.base_vertex as u32]),
+                    ),
+                    modes: [
+                        probe_samples,
+                        u32::from(
+                            self.settings.water_effects.enabled
+                                && self.settings.water_effects.experimental_ocean
+                                && self.pipelines.water_interface_matched.is_some(),
+                        ),
+                        u32::from(water_near && self.pipelines.water_unclipped.is_some()),
+                        u32::from(stats.presented),
+                        u32::from(water_near),
+                        f.water_flicker_diagnostic as u32,
+                    ],
+                    ..Default::default()
+                }
+            } else {
+                crate::water_state_trace::Record {
+                    packet: index,
+                    renderer_frame: self.frame_index,
+                    ..Default::default()
+                }
+            };
+            // A distant-ocean yaw can spend the whole run facing away from
+            // terrain. A submitted FFT water draw is enough to arm that trace.
+            let distant_water = record.upload.is_some_and(|u| u.distant.far_requested && u.fft_active);
+            self.water_state_trace.observe(
+                f.water_state_trace.is_some(),
+                rg.water.1 > 0 && (distant_water || !lists.terrain.is_empty() || !lists.terrain_pbr.is_empty()),
+                crate::water_state_trace::clock_us(),
+                record,
+            );
         }
         self.lost.poll(&self.device);
         // a click answered by now goes back with this frame's result
@@ -16049,5 +16380,117 @@ mod tests {
         // (every kind of face is on screen: well over a tenth of the samples)
         assert!(drawn > SIZE * SIZE * SAMPLES / 10, "{drawn} samples drawn");
         assert_eq!(differ, 0, "samples whose scene depth is not the prepass depth, of {drawn} drawn");
+    }
+}
+
+#[cfg(test)]
+#[path = "water_color_tests.rs"]
+mod water_color_tests;
+
+#[path = "water_visibility_probe.rs"]
+mod water_visibility_probe;
+
+#[cfg(test)]
+#[path = "water_real_replay_tests.rs"]
+mod water_real_replay_tests;
+
+#[cfg(test)]
+#[test]
+fn water_matched_proposal_scope_and_source_contract() {
+    for hardware in [false, true] {
+        for samples in [0, 1, 2, 4, 8] {
+            assert_eq!(matched_water_interface_supported(hardware, samples), hardware && samples == 1);
+        }
+    }
+    let source = include_str!("renderer.rs");
+    let shader = include_str!("shaders/env.wgsl");
+    assert!(shader.contains("override MATCHED_WATER_INTERFACE: bool = false;"));
+    assert!(shader.contains("let tolerance=0.6*(abs(dpdx(depth))+abs(dpdy(depth)))+0.000001;"));
+    assert!(shader.contains("if(depth+tolerance<first){discard;}"));
+    assert!(shader.contains("MATCHED_WATER_INTERFACE && water_fx_on(2048u) && depth+max(depth,first)*0.0000005<first"));
+    let mask = source
+        .split("let water_mask = pipe(PipeDesc {")
+        .nth(1)
+        .unwrap()
+        .split("let water_exclusion")
+        .next()
+        .unwrap();
+    assert!(mask.contains("vs_water_unclipped") && mask.contains("fs_water_mask"));
+    assert!(!mask.contains("unclipped_depth:"));
+    let producer = source.find(r#"label: Some("water exclusion mask")"#).unwrap();
+    let replay = source.find(r#"label: Some("matched water interface depth")"#).unwrap();
+    let end = source[replay..].find("mark(&mut encoder, MARK_WATER_INTERFACE_END)").unwrap() + replay;
+    assert!(producer < replay && replay < end);
+    let replay = &source[replay..end];
+    assert!(replay.contains("color_attachments: &[]"));
+    assert!(replay.contains("draw(&mut pass, pipeline, rg.water)"));
+    assert!(replay.contains("draw(&mut pass, exclusion, rg.water_exclusion)"));
+    assert!(replay.contains("BIN_WATER_EXCLUSION"));
+}
+
+#[cfg(test)]
+#[test]
+fn water_matched_proposal_actual_pipelines_gpu() {
+    let _lock = crate::test_gpu::lock();
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::DEPTH_CLIP_CONTROL
+            | wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let (frame_entries, records_entries) = scene_layout_entries();
+    let (frame, records) = water_frame_records_layouts(&device, &frame_entries, &records_entries);
+    let mut writes = crate::writes::GpuWrites::default();
+    let textures = crate::textures::TextureTable::new(&device, &mut writes, 32, 16, 1);
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("matched proposal production layouts"),
+        bind_group_layouts: &[Some(&frame), Some(&records), Some(&textures.layout)],
+        immediate_size: 0,
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("matched proposal complete production shader"),
+        source: wgpu::ShaderSource::Wgsl(scene_shader_source(false, device.features()).into()),
+    });
+    // Pipeline constants specialize the complete shader again at pipeline creation.
+    // The color pass uses distinct entry points on the hardware and portable depth paths.
+    for (vs, fs, samples, unclipped_depth, matched, color) in [
+        ("vs_water", "fs_water", 1, true, true, true),
+        ("vs_water", "fs_water", 4, true, false, true),
+        ("vs_water_unclipped", "fs_water_unclipped", 1, false, false, true),
+        ("vs_water_unclipped", "fs_water_unclipped", 4, false, false, true),
+        ("vs_water", "fs_water_interface", 1, true, false, false),
+        ("vs_main", "fs_water_exclusion_interface", 1, false, false, false),
+    ] {
+        let water_constants = [("MATCHED_WATER_INTERFACE", if matched { 1.0 } else { 0.0 })];
+        let _pipeline = make_pipeline(
+            &device,
+            &shader,
+            &layout,
+            PipeDesc {
+                label: fs,
+                vs,
+                fs: Some(fs),
+                vb: Vb::Mesh,
+                cull: (vs == "vs_main").then_some(wgpu::Face::Back),
+                blend: color.then(premultiplied),
+                write_mask: wgpu::ColorWrites::COLOR,
+                depth_write: !color,
+                depth_compare: wgpu::CompareFunction::Greater,
+                a2c: false,
+                samples,
+                format: color.then_some(HDR_FORMAT),
+                gbuf: None,
+                range: None,
+                depth_format: Some(DEPTH_FORMAT),
+                depth_bias: Default::default(),
+                constants: if color && vs == "vs_water" { &water_constants } else { &[] },
+                polygon_line: false,
+                unclipped_depth,
+            },
+        );
     }
 }

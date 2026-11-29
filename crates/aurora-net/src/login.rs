@@ -168,6 +168,8 @@ impl Default for LastExec {
 
 #[derive(Debug, Clone)]
 pub struct LoginResponse {
+    /// Monotonic receipt time of the login answer for its whole-second UTC sample.
+    pub received_at: std::time::Instant,
     pub agent_id: Uuid,
     pub session_id: Uuid,
     pub secure_session_id: Uuid,
@@ -566,6 +568,7 @@ fn parse_success(v: Llsd) -> Result<LoginResponse, LoginError> {
     let inventory_root = v["inventory-root"][0]["folder_id"].as_uuid();
     let size = |k: &str| crate::session::region_side(u32::try_from(v[k].as_i32()).unwrap_or(256));
     Ok(LoginResponse {
+        received_at: std::time::Instant::now(),
         agent_id,
         session_id: uuid("session_id"),
         secure_session_id: uuid("secure_session_id"),

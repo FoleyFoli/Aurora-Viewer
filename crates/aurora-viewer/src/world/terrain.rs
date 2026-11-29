@@ -185,7 +185,7 @@ pub struct EdgeHeights {
 }
 
 impl EdgeHeights {
-    fn height(&self, hm: &Heightmap, x: i32, y: i32) -> f32 {
+    pub(crate) fn height(&self, hm: &Heightmap, x: i32, y: i32) -> f32 {
         // the north-east corner is the same global point in `east` and
         // `north`: either supplies it
         if x == hm.size_x as i32
@@ -203,7 +203,7 @@ impl EdgeHeights {
 }
 
 /// Parameters for the texture composition (from RegionHandshake).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Composition {
     /// TerrainStartHeight00, 01, 10, 11 = LLVLComposition corners SOUTHWEST,
     /// SOUTHEAST, NORTHWEST, NORTHEAST.
@@ -226,7 +226,7 @@ fn bilinear(v: [f32; 4], x: f32, y: f32) -> f32 {
 impl Composition {
     /// LLSurfacePatch::eval's second alpha-ramp coordinate, computed at
     /// mesh vertices and interpolated independently of the composition.
-    pub(super) fn blend_noise(&self, x: f32, y: f32) -> f32 {
+    pub(crate) fn blend_noise(&self, x: f32, y: f32) -> f32 {
         let scale = (1.0 / (4.9215_f32 * 7.0)) * 0.222_222_22;
         let vx = (((self.origin_x + f64::from(x)) as f32) * scale) % 256.0;
         let vy = (((self.origin_y + f64::from(y)) as f32) * scale) % 256.0;
@@ -238,14 +238,36 @@ impl Composition {
     /// LGPL 2.1). Only the horizontal position feeds the noise (noise2 /
     /// turbulence2 ignore the height component LL fills in).
     pub fn value(&self, hm: &Heightmap, x: f32, y: f32, height: f32) -> f32 {
+        self.value_size(glam::Vec2::new(hm.size_x as f32, hm.size_y as f32), x, y, height)
+    }
+
+    pub(crate) fn value_size(&self, size: glam::Vec2, x: f32, y: f32, height: f32) -> f32 {
+        let fx = x / size.x;
+        let fy = y / size.y;
+        let start = bilinear(self.start_height, fx, fy);
+        let range = bilinear(self.height_range, fx, fy);
+        self.value_thresholds(x, y, height, start, range)
+    }
+
+    /// Render-only continuation: clamp authored corner interpolation, not the
+    /// noise coordinates or generated height. Ordinary terrain is unchanged.
+    pub(crate) fn coastal_value_size(&self, size: glam::Vec2, x: f32, y: f32, height: f32) -> f32 {
+        let fx = (x / size.x).clamp(0.0, 1.0);
+        let fy = (y / size.y).clamp(0.0, 1.0);
+        self.value_thresholds(
+            x,
+            y,
+            height,
+            bilinear(self.start_height, fx, fy),
+            bilinear(self.height_range, fx, fy),
+        )
+    }
+
+    fn value_thresholds(&self, x: f32, y: f32, height: f32, start: f32, range: f32) -> f32 {
         const XY_SCALE_INV: f32 = 1.0 / 4.9215;
         const SLOPE_SQUARED: f32 = 1.5 * 1.5;
         const NOISE_MAGNITUDE: f32 = 2.0;
         const ASSET_COUNT: f32 = 4.0;
-        let fx = x / hm.size_x as f32;
-        let fy = y / hm.size_y as f32;
-        let start = bilinear(self.start_height, fx, fy);
-        let range = bilinear(self.height_range, fx, fy);
         let vx = ((self.origin_x + x as f64) as f32) * XY_SCALE_INV;
         let vy = ((self.origin_y + y as f64) as f32) * XY_SCALE_INV;
         // low frequency component for large divisions
@@ -305,7 +327,7 @@ pub fn build_chunk(hm: &Heightmap, comp: &Composition, chunk: u32, edges: &EdgeH
 /// LLSurfacePatch::calcNormal<false>(..., stride=2), used by default for
 /// PBR too (RenderTerrainPBRNormalsEnabled defaults to false). Its diagonal
 /// four-metre stencil is different from an axial one-metre central gradient.
-fn terrain_normal(hm: &Heightmap, x: i32, y: i32) -> Vec3 {
+pub(crate) fn terrain_normal(hm: &Heightmap, x: i32, y: i32) -> Vec3 {
     let sw = hm.height(x - 2, y - 2);
     let se = hm.height(x + 2, y - 2);
     let nw = hm.height(x - 2, y + 2);
@@ -316,7 +338,7 @@ fn terrain_normal(hm: &Heightmap, x: i32, y: i32) -> Vec3 {
 /// gen_terrain_tangents / LLCalculateTangentArray (llvosurfacepatch.cpp,
 /// llvolume.cpp, LGPL 2.1). Accumulate the mesh's dP/dU and dP/dV, then
 /// orthogonalize against its normal; a tangent cannot be inferred from N.
-fn terrain_frames(vertices: &mut [Vertex], normals: &[Vec3], indices: &[u16], region_width: f32) -> Vec<SkinVertex> {
+pub(crate) fn terrain_frames(vertices: &mut [Vertex], normals: &[Vec3], indices: &[u16], region_width: f32) -> Vec<SkinVertex> {
     let mut tan1 = vec![Vec3::ZERO; vertices.len()];
     let mut tan2 = vec![Vec3::ZERO; vertices.len()];
     for tri in indices.as_chunks::<3>().0 {
@@ -516,5 +538,57 @@ mod region_size_tests {
         assert!(!map.grow(256, 256));
         assert!(!map.grow(1024, 1024));
         assert_eq!((map.size_x, map.size_y), (1024, 1024));
+    }
+    #[test]
+    fn water_coast_composition_threshold_bounds_seams_and_ordinary_parity() {
+        // Frozen pre-continuation formula: changing helper plumbing must not
+        // alter ordinary value/value_size, even for out-of-region callers.
+        let original = |c: &Composition, size: glam::Vec2, x: f32, y: f32, height: f32| {
+            let fx = x / size.x;
+            let fy = y / size.y;
+            let start = bilinear(c.start_height, fx, fy);
+            let range = bilinear(c.height_range, fx, fy);
+            let vx = ((c.origin_x + x as f64) as f32) * (1.0 / 4.9215);
+            let vy = ((c.origin_y + y as f64) as f32) * (1.0 / 4.9215);
+            let mut twiddle = noise::noise2(vx * 0.222_222_22, vy * 0.222_222_22) * 6.5;
+            twiddle += noise::turbulence2(vx, vy, 2.0) * (1.5 * 1.5);
+            twiddle *= 2.0;
+            let v = (height + twiddle - start) * 4.0 / range;
+            if v.is_nan() { 0.0 } else { v.clamp(0.0, 3.0) }
+        };
+        let size = glam::Vec2::new(64.0, 32.0);
+        let hm = Heightmap::new(64, 32);
+        for (ox, oy) in [(-4096.0, 8192.0), (8192.0, -4096.0)] {
+            let c = Composition {
+                start_height: [-50.0, 10.0, 40.0, 100.0],
+                height_range: [80.0, 120.0, 160.0, 200.0],
+                origin_x: ox,
+                origin_y: oy,
+            };
+            for x in [-16000.0, -512.0, -0.5, 0.0, 0.5, 32.0, 64.0, 64.5, 512.0, 16000.0] {
+                for y in [-16000.0, -512.0, -0.5, 0.0, 0.5, 16.0, 32.0, 32.5, 512.0, 16000.0] {
+                    for h in [-300.0, 0.0, 20.0, 100.0, 1000.0] {
+                        assert_eq!(c.value_size(size, x, y, h).to_bits(), original(&c, size, x, y, h).to_bits());
+                        assert_eq!(c.value(&hm, x, y, h).to_bits(), original(&c, size, x, y, h).to_bits());
+                        let fx = (x / size.x).clamp(0.0, 1.0);
+                        let fy = (y / size.y).clamp(0.0, 1.0);
+                        let start = bilinear(c.start_height, fx, fy);
+                        let range = bilinear(c.height_range, fx, fy);
+                        assert!((-50.0001..=100.0001).contains(&start));
+                        assert!((79.9999..=200.0001).contains(&range));
+                        let got = c.coastal_value_size(size, x, y, h);
+                        assert_eq!(got, c.value_thresholds(x, y, h, start, range));
+                        if (0.0..=64.0).contains(&x) && (0.0..=32.0).contains(&y) {
+                            assert_eq!(got, c.value_size(size, x, y, h));
+                        }
+                    }
+                }
+            }
+            for x in [0.0, 64.0] {
+                for y in [0.0, 32.0] {
+                    assert_eq!(c.coastal_value_size(size, x, y, 20.0), c.value_size(size, x, y, 20.0));
+                }
+            }
+        }
     }
 }

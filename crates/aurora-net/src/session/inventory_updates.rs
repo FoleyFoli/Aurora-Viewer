@@ -345,6 +345,7 @@ mod tests {
             seen_avatars: Default::default(),
         };
         let login = Arc::new(LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: agent,
             session_id: Uuid::from_u128(5),
             secure_session_id: Uuid::nil(),

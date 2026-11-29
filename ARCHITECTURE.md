@@ -322,6 +322,68 @@ join the main state's windows, so they stay when the layout is turned off. The
 right pane is skipped while the window is closed, unless one of its dialogs is
 open.
 
+The v47 FFT water path accepts local contact contributions alongside the ocean spectrum and vessel wakes. The viewer samples the existing seventeen animated volumes in `scene/water_contacts.rs`. Their surface segments and strikes feed the fine near-camera field. Entry impulses feed the coarser field. The material includes the resulting local shape and slope when drawing the FFT surface. Ordinary spray and bubble instances use a separate range from attached vessel sheets and falling droplets within a common particle budget. Local quality determines how much detail can be drawn.
+
+`scene/water_pilings.rs` qualifies a passing swell at a stationary upright support. A nearby opaque mesh section supplies its dimensions along and across the approach. Two finite disturbances move around the sides in the fine water field. `scene/water_cliff_spray.rs` uses sparse points on qualified steep shoreline intersections. It checks the water plane, shore support, local shelter and incident water motion before emitting a directional fan. The existing rock material owns the high-water mark and draining film.
+
+`scene/water_rigid_entry.rs` caches up to eight support points from a moving part’s visible, indexed opaque triangles. Each part uses its displayed transform, including linked-parent motion. Its sweep tests the displaced surface above the local bed. Coarse height checks share a two-metre sparse grid with a bounded number of new samples per frame. The chosen strike receives a full displaced-water lookup at its launch point. A link root owns the primary impact. Qualifying vessel motion owns its established cruising wake. Missing, hidden and newly streamed samples reset the sweep. Movement events use locally available object and pose updates. The existing shared ocean clock still controls the incident sea state.
+
+In water kit v44, four shoreward components from the broad ocean spectrum advance toward the surveyed shoreline. Each has a different smooth envelope along the bank. Neighboring component frequencies vary the envelopes on the shared clock. Drawn elevation, normals, shallow-water activity and the recent high-water calculation use the same packet model. The detailed rock contour contributes local shelter and timing at an established receiver.
+
+The camera query supplies both its local native datum and displaced surface elevation. The main water material uses that medium for the first intersection of an enhanced sheet at the matching datum. Independent levels keep local face orientation. A grazing footprint computed from the projected source-plane coordinates controls the optical filter. Terrain wetness uses the continuous heightfield normal. The survey worker can certify a large cliff by tracing locally connected submerged edges from the intersection to the surveyed bed. A supported straight section supplies wall contact without introducing a new steering wave.
+
+In v43 the incoming FFT phase controls an oblique, asymmetric front across the swash corridor. `shoreward_wave.wgsl` evaluates elevation, slope, transport and wet-history samples from the same components. `shoreward::visual_level` mirrors the deformation for local CPU queries. Both use the existing shared clock. This treatment runs on ordinary surveyed terrain without a nearby mesh. Whitewater strength still depends on the energy and depth of the individual lap.
+
+The survey worker in `scene/shore_waves.rs` first builds the usual 4 m steering chart. `water_bed::Snapshot` then intersects eligible grounded mesh faces with their local water plane. `shore_corners.rs` welds and walks the connected waterline edges by object and plane. It evaluates seaward visibility within each component, path distance around its perimeter and local loss of energy. An accepted small rock can modify the arriving front without becoming a new coast in the coarse chart. Different resident objects do not form one outline. Ambiguous topology and excess capacity leave the broad shore model active.
+
+The existing float bathymetry texture carries an additional sparse rock survey. Each 4 m tile has eight half-metre intervals per side plus a quadratic-filter apron. The lookup and padded data reserve 1,081,344 additional GPU bytes at 128 cells across. Up to 512 tiles can be populated. The worker accepts or skips each connected component as a whole. Receivers far from surveyed rock skip the detailed taps. Ordinary waves, resident materials and the optional surf markers retain their established input paths.
+
+Enhanced water uses the frontmost displaced interface when shading an above-water view of a shallow receiver below datum. The corresponding refraction source uses the same view path. Where water meets a continuous, opaque bank, the lit receiver at the same pixel is the limiting color of the last sheet. This optical contact can operate on an unsurveyed inclined face. The separate dry-side material uses recent crest height on surveyed native terrain and eligible opaque shore mesh. A stationary mesh can also receive film when a verified opaque triangle crosses the charted shore and reaches its bed, even if that mesh did not generate the shore chart. Larger faces require local footing at their waterline triangles. Classifying per draw material can reject an ambiguous submesh that also contains a floating platform. Moving props and unsupported floating geometry are excluded from this dry-side history. On steep faces the retained film projects vertically. Its four channels occupy the seventh layer of the existing foam texture array.
+
+Live FFT water samples the shared parcel or region water track through `world/eep_env.rs`.
+`world/wave_utc.rs` anchors the viewer's monotonic clock from the login response
+and suitable main-circuit timestamps. `aurora-render/src/water_shared_phase.rs`
+caches a period of the shared wave schedule and gives CPU and GPU consumers a
+bounded phase. The offline water demos retain their fixture clocks. A local
+sky or water preset still supplies optical settings. The coast, foam history
+and boat interactions are built from each viewer's loaded scene.
+
+The shore shader reconstructs four frequencies of the macro FFT on the
+charted coast. Each has its own alongshore phase, and the same result drives
+displacement, normals, foam transport, and wet-ground history. In the Enhanced
+water material, reverse depth supplies coverage for the shallow planar
+reflection fallback. A submerged, sloping opaque receiver can show through
+the last sheet of water at the geometric intersection. The measured contact
+limits the porous foam film to breaking or previously aerated, advancing
+water on a sloping bank. The offline
+`coastal-inlet` fixture combines a sloping native bank with a steep headland.
+
+Broad breaking foam uses the crest and pore textures. At the waterline,
+the terrain slope and signed shoreward wave velocity position separate
+advancing and returning silhouettes from four paired foam layers. Each
+coverage channel has a matching lifetime so that holes open as a lap drains.
+The shader varies patch boundaries in shore coordinates. Relative phases
+of the incoming harmonics select a pair for each patch and determine how
+its outline gathers, bends and tapers. The terrain samples the material
+at the phase of the recent high water to place the deposit in bank coordinates.
+On very flat banks the length of a recent run-up also sets the extent
+of sparse return ribbons left on the ground.
+The ground material retains the wet sheen, while the water shader owns
+the thin sheet over the receiver and shades the moving surface.
+
+At the edge of the local depth map the shoreline shading blends into the
+larger survey, with support filtered on the matching regional water plane.
+A shallow, aligned opaque slope can refine contact at the drawn waterline.
+The coastal phase supplies a low-energy advancing lap for fine normal
+variation and sparse surface film. Breaking waves have a separate underwater
+aeration signal. The opaque bank can retain wetness after the crest passes.
+
+Above the regional plane, Enhanced water sorts alpha-blended faces within
+the water mesh's displacement band into both candidate lists. The fragment
+passes classify each pixel against the existing displaced interface depth.
+A translucent underwater face contributes color, while high-coverage texels
+can also supply receiving depth for refraction.
+
 Search and filter inputs use `ui/widgets/pills.rs::search_text_edit` or the
 shared `search_field`/`clearable_search_box` wrappers. The in-field clear
 action reserves text padding, preserves editor ids, marks the response
@@ -5378,6 +5440,219 @@ Fresnel/total internal reflection remain intact. This single exterior depth
 view improves offscreen coverage but does not resolve transparent layers or
 all disocclusions around nearby geometry.
 
+In the FFT ocean, `ocean_foam.wgsl` uses the existing 2 m history grid to track
+residual surface film, recent breaking activity and entrained air in R, G and B.
+The alpha channel records current breaking activity. Broad-wave compression
+and elevation feed the bright cap. Short, steep waves deposit foam across
+neighboring history cells. A delayed frame ages the film by the elapsed time
+and limits how much foam that single observation can create. As the crest passes, the film
+thins and the slower bubble history can linger. The fragment shader uses
+these channels to select coverage from
+`assets/ocean-foam/crest-film.rgba8`. Its four nested masks share the same
+surface coordinates, so holes grow continuously as a crest ages. Each mask
+has its own area-averaged mip chain. The blue channel supplies a smooth,
+shallow bubble layer sampled along the viewing ray. Above water it changes
+the transmitted light before the Fresnel blend. Surface film receives
+separate lighting and interrupts reflections only where it covers the water.
+The foam mip selection is stable under camera roll. Fine FFT wind waves bend
+resolved reflections. As that slope detail falls below a pixel its variance
+broadens the sun highlight and filters reflected radiance. The source texture,
+MIT license and offline generator ship with the source.
+
+The same 512² linear RGBA8 array contains four shoreline motifs in layers
+2–5 after the crest and vessel layers. RG stores advancing-lip coverage and
+coverage-weighted lifetime. BA stores the corresponding returning strand
+pair. The linear maps in `assets/ocean-foam/shore-wash/` include the first
+pair and three additional pairs of silhouettes in `shoal/`, `islets/`, and
+`rake/`. `scripts/generate-ocean-foam.py` filters each channel from its source
+for all ten mip levels. The material projects each square layer back to the
+physical alongshore and cross-shore dimensions. Dividing the filtered
+lifetime moment by its matching coverage recovers the mean lifetime of
+foam in a pixel; mixing empty texels cannot age nearby strings.
+
+The FFT water material filters planar reflections across a footprint derived
+from wave slope variance and the intersection of neighboring camera rays with
+the nominal water plane. Adjacent mesh levels share this footprint. The FFT
+planar path uses local bed depth for shoreline distortion and keeps valid
+reflected scenery continuous across underwater object silhouettes. `water_reflection_mips.rs`
+prefilters the planar capture into four lower-resolution levels. A screen-space
+hit uses its travel distance to estimate its footprint. The water shader
+filters the supported part of that hit and uses the environment for the rest.
+The FFT mip array also carries the short-wave surface slopes and their second
+moment in a fourth layer. The short-wave filter samples along the long axis of
+the projected pixel and estimates the remaining slope variance from those
+samples. Reflected radiance uses the same slope gain as its reflected ray.
+Direct sunlight uses the full optical normal. The short-wave filter runs
+whenever the FFT waves are active, including when distant swell shading is
+disabled.
+
+Water client revision 18 adds a separate 128-square fine FFT on a 2 m patch.
+Its 0.0625--0.8 m wavelengths fill the optical gap below the 0.9--6 m short
+wave band. The spectrum is normalized to a 0.04 RMS slope at the reconstructed
+native samples, with smooth wavelength limits and broad directional spread.
+It uses the existing micro-wave heading, amplitude and integrated clock.
+Swell length does not resize these ripples. One height-only complex field is
+appended after the six existing displacement fields; it never contributes to
+mesh displacement, buoyancy queries, shoreward phase or foam generation.
+The fifth spectral mip layer stores its signed slopes and second moment,
+scaled before half-float storage. Even with broad distant shading disabled,
+both ripple layers are produced. The fragment shader filters the fine field
+over the projected pixel footprint with bounded anisotropic taps. Resolved
+fine slopes join the optical surface tangents; their remaining variance joins
+the reflection and sun filters. There is no radial fade or mesh-LOD switch.
+The existing WindLight controls, ranges and serialized settings are unchanged.
+The extra coefficients, three FFT buffers and mip layer total approximately
+1.42 MiB. Target-hardware GPU timing and live-grid visual acceptance remain
+required. This revision does not enable the legacy object-wake simulation in
+FFT mode; consistent local interaction is a separate follow-up.
+The existing rotated spectral charts remain relative to the current render
+origin. Camera movement does not change their phase, but a main-region origin
+change can still shift the phase at oblique headings. Compensating that shared
+crossing behavior is not part of this scale calibration. The existing
+single-precision shader clock also limits temporal precision during very
+long sessions; the higher fine-wave frequencies make that a follow-up concern.
+
+`demo_water_scale.rs`, selected by the water demo's `scale` suffix, supplies
+synthetic measured references through ordinary object updates: a static 6 m
+hull, a 1.8 m mannequin, metre dock sections and reflection targets. It is a
+calibration scene, not a reconstruction of a user's grid assets. Its fixed
+camera and producer-frame clock support reproducible captures.
+
+Water client revision 19 keeps these spectra and changes the FFT material.
+The existing EEP blur control supplies one bounded intrinsic roughness budget
+to planar reflections, screen-space reflections, sky/probes and direct sun.
+Unresolved wave slopes add to that budget with the gain used by each reflected
+ray; the intrinsic material term is not scaled down with the artistic wave
+tilt. The authored EEP normal map also contributes bounded unresolved variance
+when its existing samples are minified. This avoids losing that roughness as
+fine normal-map detail disappears. Native-resolution samples and small normal
+length errors do not create extra variance. The normal-variance estimate
+reuses the three existing texture samples. The shared budget drives the
+existing reflection filters; more pixels can therefore take a filtered path.
+No new reflection pass or distance cutoff is introduced. This is
+a visual calibration of the FFT path, not a change to the legacy material or
+EEP options, ranges and serialization.
+
+A stationary opaque object contact no longer emits foam in the FFT material.
+The existing contact locator can preserve already present wave-driven film at
+the waterline when the visual bed contains the hull. It cannot create film
+from an empty history. Moving linked objects are also excluded from persistent
+shore charts using `scene/water_motion.rs`: shore admission follows the
+region-scoped parent chain and rejects inherited translation, rotation,
+incomplete chains and cycles. Stationary linked surrounds remain eligible.
+This does not add wakes, hull displacement or boat buoyancy.
+
+Water client revision 20 normalizes the fine band's reconstructed RMS slope to
+0.028 at unit strength and reduces power at its shortest wavelengths. Each
+mode still follows the same dispersion relation and clock. This changes
+reflected surface detail while retaining the broad and metre-scale wave fields.
+Direct crest transmission now uses the same directional shadow visibility as
+sun glint.
+
+The active FFT planar reflection pass stores its existing reverse-Z depth.
+The main water pass reads this depth with the unjittered reflected camera that
+produced it. Geometry near the flat or displaced lookup can trigger a local
+reflected ray query. A verified hit supplies its color and a reflection filter
+width based on the distance from the water to the hit. The correction fades
+over 24 to 32 m of ray travel. Clear sky, unsupported depths, and a different
+nominal water plane use the ordinary reflection lookup. Capture passes bind a
+dummy depth view so they can write their own attachments.
+
+The near FFT mesh uses 8 m tiles around the camera. Within each refined
+tile, vertices move continuously between their fine positions and the corners
+of the ordinary water triangles. Both meshes evaluate swell displacement at
+the same coordinates at handoff. The color and water-depth passes share this
+vertex mapping. Fine ripples use the water depth at the shaded point. The conservative
+neighboring depth limit still controls geometry displacement. The depth atlas
+scrolls by two cells. Its contribution to displacement and reflections fades
+relative to the continuous camera position, inside the area where both atlas
+positions contain all the samples needed by the cubic filter. If a depth
+survey for the next camera position exceeds its work budget, the current
+swell-depth data remains usable inside its certified footprint. A change to
+its source terrain or exclusions invalidates it immediately.
+
+The FFT ocean interprets the existing large and small EEP vectors independently.
+Near center, a broad mix of wave headings keeps the water moving. Increasing
+magnitude favors the authored heading and gently increases phase speed and
+wave amplitude. Phase speed ranges from 0.75 times the reference rate at center
+to less than 1.25 times that rate at the vector extremes.
+The viewer integrates the clocks and normal-map offsets through preset edits.
+The legacy water path keeps its original vector response.
+
+Shoreward Waves derives an incoming wave phase from the distance to the nearest
+waterline on the same water plane. Its 512 m chart has 4 m cells and is separate
+from the finer camera-local interaction grid. A 96 m margin supplies shore
+samples around the published chart as the focus crosses a tile. It uses streamed simulator terrain,
+the published coastal shelf and waterline crossings on displayed rigid meshes.
+Rigid beach meshes use spatially indexed waterline intersections in the chart
+worker. Adjacent crossing cells establish a coastline. Small isolated props
+contribute contact detail without seeding an incoming train of swells.
+Mesh triangle slopes identify which side of a crossing faces the water.
+Shoreward Waves samples the bank height at increasing distances inland. A
+gently rising beach provides a wave source. A broad lip just above the water
+can still appear in the depth field while contributing no incoming swell.
+Near open mesh ends, the chart weakens steering where the nearest segment
+cannot establish a consistent landward side. Eight directional sweeps measure shelter from nearby banks over a
+96 m fetch. The chart stores mean obstruction and its first angular moment.
+The macro wave heading selects the incident swell transmitted into each
+location. This shapes broad surface displacement and breaking foam while
+retaining local small-wave detail.
+The direction blend is applied before any additional swell height. Opposing
+beaches can receive waves from different directions on connected regions. The blend reaches up to 64 m offshore. Displacement, shading and
+breaking foam follow the same phase. Horizontal displacement uses the broader
+ground clearance test. In the shallows, vertical shoreward displacement
+uses the surveyed shore and a depth-limited trough. At a real beach the
+crest continues across the rest line until it meets the solid bank.
+A high crest adds coastal foam where its
+height relative to the water depth permits breaking. The Graphics pane reports whether the
+current chart contains wet cells with incoming waves. The viewer log records
+waterline source counts and the number of wet cells receiving swells. FFT
+object contact foam uses the projected footprint to find candidates and the
+opaque depth at the waterline to place visible foam along the actual surface. `scene/water_bed_grid.rs`
+retains sampled depths in the overlap between camera windows while the worker
+fills newly exposed cells. Each depth tracks the object that contributed it,
+so moving or removing one object invalidates its own contribution.
+
+Revision 22 gives the moving waterline to the region water mesh. Within a
+charted surf zone its incoming wave continues vertically through contact
+with the bank. The ordinary depth comparison against native ground or opaque
+mesh decides where the water is visible. Water color, normals, reflection and
+the water interface use that same displaced surface. The shallow-bed mask
+still bounds horizontal FFT chop. The CPU water query mirrors the coastal
+component. Simulator buoyancy and object motion are independent of the effect.
+
+Drained ground retains moisture and stranded foam according to the recent
+height of the coastal train. Terrain and eligible stationary mesh faces shade
+those remnants after the front retreats. The chart worker tracks which mesh
+faces supplied a connected bank and revalidates them as objects change.
+Wet terrain connected to a surveyed native bank uses the recent high water
+in place of a permanent elevation stripe. Unknown terrain and changes of
+water level bound that area. Water-side foam forms under a breaking crest;
+the moving foam texture follows the water excursion before any residue is
+left on the bank. Shoreline foam and wet ground have independent switches.
+
+Personal surf zones live in viewer settings keyed by grid, account and region.
+The editor uses the camera focus or copies the ordinary transform of a selected
+prim once. Each active zone contributes a smooth, oriented footprint to the
+existing shore chart. The profile changes the amplitude and direction of the
+incoming wave and its breaking shape. Eight overlapping zones can be loaded
+for the chart. The simulator receives no scene edits or extra object-property
+requests, and other viewers do not consume this configuration.
+
+The coastal shelf can publish from received spans of a region boundary. Cells
+crossing an unreceived span are withheld until its patches arrive. Connected
+regions reserve their footprints as soon as they are known. The first strips
+and the refined mesh both use the grade measured inland to extend a landmass
+or seabed beyond its boundary. Cell-level exclusions preserve space for
+authored objects. Only geometry that extends beyond the boundary can reserve
+an exterior footprint. Detailed meshes use bounds from spatially grouped
+triangles to preserve open gaps between disconnected pieces. An object that is
+still streaming can reserve its known footprint while other edges publish.
+This is client-rendered terrain. The simulator retains
+authority over collisions. While Graphics preferences are open,
+`scene/coastal_inspection.rs` samples the published triangles 16 m beyond
+the current region edge nearest the camera focus.
+
 `scene/water_effects.rs` selects nearby object footprints and displayed avatar joint contacts with bounded counts. It emits local events from actual displayed motion, rejects teleports, and retains events only through their effect lifetime (at most three seconds). The renderer evaluates droplet/bubble trajectories on GPU; submerged particles enter the refraction source before water, airborne particles follow the water. No simulator commands or forces are generated. Terrain, static and moving object foam, crest foam, ripples/wakes, caustics, geometric waves and physical Fresnel/absorption have separate switches. Coarse object footprints approximate arbitrary meshes; custom mesh/prim water is not inferred as a water volume.
 
 The scene's water tiles share quality-dependent grids near the camera and flat quads at distance; all use the same world-space wave phase. Caustics light receiving opaque surfaces before water fog/refraction. The opaque prepass and its GTAO input remain unchanged. `demo_water.rs` is the offline `AURORA_DEMO_WATER` scenario, using ordinary synthetic object updates.
@@ -5538,3 +5813,33 @@ than disappearing; cards have a dynamically sized instance buffer.
 `build/linking.rs` follows LLSelectMgr::enableLinkObjects / linkObjects: full selection properties and effective rights are checked before sending, with permanent-object, region, owner, RLVa and animated-mesh limits shared by both layouts and the object menu. Scene mesh-header estimates are refreshed before editor input. `aurora-net::build::link_batches` retains the root in every 254-object packet; confirmation accounts for later batches preceding earlier children. OpenRegionInfo supplies the region link limit; SimulatorFeatures supplies the animated-object triangle budget.
 
 `imports/attachments.rs` keeps private texture/material preview bindings on inventory attachment identities across re-rez; child geometry and transforms disambiguate parts independently of arrival order. The saved library order drives the texture picker's newest-first sort.
+
+
+### Low sun and moon over open water
+
+WindLight evaluates atmospheric colour in the sky dome. Near the horizon its
+original reciprocal light path can extinguish the light illuminating the haze,
+while a custom solar texture can still display at its full multiplier. The
+renderer uses a bounded grazing path for the direct disks and a shorter path
+for light scattered into the view. The authored RGB optical depth and light
+colour determine the tint. The forward glow follows each EEP body's actual
+bearing. Twilight blends the two atmospheric illuminants before and after the
+sun sets, including skies with an independently positioned moon.
+
+Cloud coverage attenuates the disk, and lunar compositing retains the airlight
+between the observer and the moon. Disk transmission and the low lunar
+response return to their ordinary paths by 18 degrees. Solar haze and cloud
+glare use the angle from the actual sun and a finite, elevation-dependent
+light path. The concentrated solar glow tracks the disk through 20 degrees,
+then blends into ordinary daylight by 32 degrees. Strong signed EEP powers
+have bounded excess energy. The stock daylight exponent keeps its native
+response. The dimmer low-angle solar source still colors the surrounding haze. The distant enhanced ocean samples the same
+sky colour. Where the FFT ocean reconstructs the reflected solar disk, it uses
+the same transmitted colour and respects reflection occupancy, cloud cover
+and the existing shadow when available. Scene lighting and the EEP asset
+format retain their established paths.
+
+
+### Boat waterline contact and breaking water
+
+The viewer's `scene/water_hulls.rs` retains the moving hull wake and estimates two forward contacts from clipped linkset bounds, speed, heading, immersion and recent entry. It commits swept landing positions to a short world-space history. In the renderer, `water_wake.wgsl` stamps local air beside the hull and at the landing. The FFT-water particle draw raises a sheet above each active contact, follows the displaced water at its base and releases stronger-contact droplets. The desktop graphics setting `vessel_breaker_detail` selects surface (0), sheet (1) or sheet and droplets (2). The latest live comparison uses the same scene and projection for all three renders.

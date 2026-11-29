@@ -177,6 +177,9 @@ pub mod flags {
     pub const PLANAR: u32 = 32;
     /// Terrain records use four shared material record indices for PBR.
     pub const TERRAIN: u32 = 64;
+    /// Terrain-only: rendered geometry never enters GPU picking. Upper bits
+    /// otherwise encode HUD zoom, which terrain records never use.
+    pub const RENDER_ONLY_TERRAIN: u32 = 65536;
     /// Vertex positions are skinned with palette `flags[1]`.
     pub const SKINNED: u32 = 128;
     /// Legacy material (LLMaterial): normal / specular maps with their own
@@ -340,7 +343,7 @@ pub struct DrawRecord {
     /// x: the face's identity for the order-independent transparency
     /// ([`oit_tie`]: the object's full id and the face's index hashed, the
     /// same on every launch; the stochastic masks are seeded by it and the
-    /// triangle, oit_stochastic.rs). y, z, w: spare.
+    /// triangle, oit_stochastic.rs). y: surveyed shoreline receiver (0 or 1). z, w: spare.
     pub identity: [u32; 4],
 }
 
@@ -683,6 +686,8 @@ pub struct DrawLists {
     /// it refracts, writing depth, without glow (POOL_ALPHA_PRE_WATER). A
     /// face crossing the surface is in both lists, clipped to each side.
     pub blend_under_water: Vec<DrawCmd>,
+    /// Range submitted to both alpha pools. A flat or empty range uses the legacy split.
+    pub blend_water_band: [f32; 2],
     /// The first `blend_depth` entries of `blend` are rigged faces (worn
     /// rigged meshes, animesh): drawn before the other blended faces and
     /// writing depth, so that a layer in front (mesh hair) hides what is
@@ -880,6 +885,7 @@ impl DrawLists {
         self.water_exclusion.clone_from(&src.water_exclusion);
         self.blend.clone_from(&src.blend);
         self.blend_under_water.clone_from(&src.blend_under_water);
+        self.blend_water_band = src.blend_water_band;
         self.blend_glow.clone_from(&src.blend_glow);
         self.blend_double_sided.clone_from(&src.blend_double_sided);
         self.blend_under_double_sided.clone_from(&src.blend_under_double_sided);
@@ -944,6 +950,7 @@ impl DrawLists {
         self.water_exclusion.clear();
         self.blend.clear();
         self.blend_under_water.clear();
+        self.blend_water_band = [0.0; 2];
         self.blend_depth = 0;
         self.blend_depth_mode = RiggedBlendDepth::default();
         self.blend_precision = BlendPrecision::default();
@@ -1541,6 +1548,12 @@ pub struct SkyParams {
     /// mMoonDiffuse: the sky's sunlight scaled so its largest component is
     /// at most 1, then clamped; black when neither sun nor moon is up).
     pub object_sunlight: Vec3,
+    /// Direct surface light after atmospheric transmission, in classic shading units.
+    pub surface_sunlight: Vec3,
+    /// Source of the directional surface light and its shadow atlas.
+    pub surface_light_is_sun: bool,
+    /// Visibility of the new primary map during the sun-to-moon handoff.
+    pub surface_shadow_weight: f32,
     /// Sky gamma: Firestorm's legacyGamma on skies without reflection probe
     /// ambiance (post process, 1 = no change).
     pub gamma: f32,
@@ -1557,6 +1570,12 @@ pub struct SkyParams {
     pub cloud_shadow: f32,
     pub cloud_color: Vec3,
     pub cloud_scale: f32,
+    /// Grid origin in periodic cloud UV units, oriented just like the shader.
+    pub cloud_origin_phase: [f32; 2],
+    /// Base altitude of the displayed EEP sky track, including its crossfade.
+    pub cloud_track_base: f32,
+    /// Offline v27 point-sampling control for the frozen cloud-edge fixture.
+    pub cloud_edge_reference: bool,
     pub cloud_variance: f32,
     /// xy: scrolled position, z: density.
     pub cloud_pos_density1: Vec3,
@@ -1605,24 +1624,36 @@ impl Default for SkyParams {
     /// Second Life's default midday sky.
     fn default() -> Self {
         let sun = Vec3::new(0.0, 0.7, 0.7).normalize();
+        let sunlight = Vec3::new(0.7342, 0.7815, 0.8999);
+        let blue_density = Vec3::new(0.2447, 0.4487, 0.7599);
+        let haze_density = 0.6999;
+        let density_multiplier = 0.0001799;
+        let max_y = 1605.0;
+        let attenuation = (blue_density + Vec3::splat(0.25 * haze_density)) * (density_multiplier * max_y);
         SkyParams {
             light_norm: sun,
-            sunlight: Vec3::new(0.7342, 0.7815, 0.8999),
-            object_sunlight: Vec3::new(0.7342, 0.7815, 0.8999),
+            sunlight,
+            object_sunlight: sunlight,
+            surface_sunlight: sunlight * (-attenuation / sun.z).exp(),
+            surface_light_is_sun: true,
+            surface_shadow_weight: 1.0,
             gamma: 1.0,
             ambient: Vec3::new(0.25, 0.25, 0.25),
             blue_horizon: Vec3::new(0.4954, 0.4954, 0.6399),
-            blue_density: Vec3::new(0.2447, 0.4487, 0.7599),
+            blue_density,
             haze_horizon: 0.1899,
-            haze_density: 0.6999,
-            density_multiplier: 0.0001799,
+            haze_density,
+            density_multiplier,
             distance_multiplier: 0.8,
-            max_y: 1605.0,
+            max_y,
             glow: Vec3::new(5.0, 0.001, -0.4799),
             sun_moon_glow_factor: 1.0,
             cloud_shadow: 0.2699,
             cloud_color: Vec3::splat(0.4099),
             cloud_scale: 0.4199,
+            cloud_origin_phase: [0.0; 2],
+            cloud_track_base: 0.0,
+            cloud_edge_reference: false,
             cloud_variance: 0.0,
             cloud_pos_density1: Vec3::new(1.0, 0.526, 1.0),
             cloud_pos_density2: Vec3::new(1.0, 0.526, 1.0),
@@ -1665,10 +1696,20 @@ pub struct WaterParams {
     pub normal_scale: Vec3,
     pub wave1: glam::Vec2,
     pub wave2: glam::Vec2,
+    /// Integrated texture offsets for the enhanced FFT. Ordinary water scrolls the raw EEP vectors.
+    pub fft_normal_scroll: Option<[glam::Vec2; 2]>,
     /// Bindless slot of the wave normal map (0 = analytic waves).
     pub normal_texture: u32,
 }
 
+impl WaterParams {
+    pub(crate) fn normal_scroll(self, time: f32) -> [f32; 4] {
+        let [a, b] = self
+            .fft_normal_scroll
+            .unwrap_or_else(|| [self.wave1 * (time * 0.5), self.wave2 * (time * 0.5)]);
+        [a.x, a.y, b.x, b.y]
+    }
+}
 impl Default for WaterParams {
     fn default() -> Self {
         WaterParams {
@@ -1681,6 +1722,7 @@ impl Default for WaterParams {
             normal_scale: Vec3::splat(2.0),
             wave1: glam::Vec2::new(1.05, -0.42),
             wave2: glam::Vec2::new(1.11, -1.16),
+            fft_normal_scroll: None,
             normal_texture: 0,
         }
     }
@@ -1986,6 +2028,14 @@ pub struct FrameParams {
     /// off (`AURORA_SUN_RAYS` overrides it).
     pub sun_rays: f32,
     pub water_height: f32,
+    /// Immutable local wave snapshot; None keeps time-based defaults.
+    pub water_wave_frame: Option<crate::water_controls::WaveFrame>,
+    /// Offline-demo-only layer isolation; default preserves ordinary rendering.
+    pub water_flicker_diagnostic: crate::water_effects::FlickerDiagnostic,
+    /// Actual offline FFT gate, resolved by the application; numeric-only observer.
+    pub water_visibility_probe: bool,
+    /// Transient isolated offline CPU trace metadata; None allocates no recorder.
+    pub water_state_trace: Option<crate::water_state_trace::Input>,
     pub shadows: bool,
     /// Distance covered by the shadow cascades.
     pub shadow_distance: f32,

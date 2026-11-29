@@ -141,6 +141,7 @@ mod weather;
 mod wide_chars;
 mod window_hold;
 mod window_show;
+mod surf_zones;
 mod world;
 
 /// Hybrid-GPU hints (#894): on a PC with an integrated and a dedicated GPU,

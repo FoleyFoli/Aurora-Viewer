@@ -1895,6 +1895,10 @@ pub struct Settings {
     pub gtao_quality: u8,
     /// Local visual water, independent of simulator physics.
     pub water_effects: WaterEffectsSettings,
+    /// Local shoreline placements. General graphics profiles never copy them.
+    pub surf_zones: Vec<crate::surf_zones::Saved>,
+    /// The water client has applied its one-time coastal terrain default.
+    pub(crate) water_client_coast_initialized: bool,
     /// With GTAO: screen-space indirect light (a visibility bitmask and one
     /// bounce of light from the surfaces around). Aurora's own, off by
     /// default.
@@ -3013,6 +3017,8 @@ impl Default for Settings {
             ao_method: 0,
             gtao_quality: 2,
             water_effects: WaterEffectsSettings::default(),
+            surf_zones: Vec::new(),
+            water_client_coast_initialized: false,
             screen_indirect_light: false,
             screen_indirect_intensity: SCREEN_INDIRECT_INTENSITY,
             water_reflections: 1,
@@ -3169,7 +3175,13 @@ pub fn config_dir() -> PathBuf {
     if let Some(test) = aurora_updater::test_environment() {
         return test.root.join("profile");
     }
-    for_mode(default_config_root())
+    let root = for_mode(default_config_root());
+    if std::env::var_os("AURORA_DEMO").is_some() && std::env::var_os("AURORA_CAPTURE").is_some() && crate::demo::water::record_wake() {
+        // The scripted graphics and camera controls may be saved at exit.
+        // Give these repeatable runs their own profile, including first launch.
+        return root.join("wake-recordings");
+    }
+    root
 }
 
 /// The settings folder before the demo's subfolder.
@@ -3286,7 +3298,17 @@ impl Settings {
     }
 
     pub(crate) fn path() -> PathBuf {
-        config_dir().join("settings.json")
+        config_dir().join("settings-water-client.json")
+    }
+
+    // Inherit the user's existing graphics and login preferences on first launch.
+    // All later reads and all saves use the water client's own settings file.
+    fn startup_path(path: &Path) -> PathBuf {
+        if matches!(path.try_exists(), Ok(false)) {
+            path.with_file_name("settings.json")
+        } else {
+            path.to_path_buf()
+        }
     }
 
     pub fn load() -> Settings {
@@ -3298,13 +3320,13 @@ impl Settings {
     /// any thread): this one field of the file, no log, no thread; false
     /// when the file or the field is missing or unreadable.
     pub fn allow_overlays_at_start() -> bool {
-        allow_overlays_in(std::fs::read(Self::path()).ok().as_deref())
+        allow_overlays_in(std::fs::read(Self::startup_path(&Self::path())).ok().as_deref())
     }
 
     /// One text field of the settings file as saved, read alone (no repair
     /// of the file, no log): empty when the file or the field is missing.
     pub fn saved_text(field: &str) -> String {
-        std::fs::read(Self::path())
+        std::fs::read(Self::startup_path(&Self::path()))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|v| v.get(field).and_then(|c| c.as_str()).map(str::to_owned))
@@ -3316,21 +3338,26 @@ impl Settings {
     /// the file or the field is missing. Also the language file, when its
     /// use is chosen.
     pub fn language_at_start() -> (String, Option<String>) {
-        language_in(std::fs::read(Self::path()).ok().as_deref())
+        language_in(std::fs::read(Self::startup_path(&Self::path())).ok().as_deref())
     }
 
     fn load_from(path: &Path) -> Settings {
         // what the file says of the window: nothing on a first launch
         let mut saved_window = (None, false);
         let mut newer = None;
-        let file = std::fs::read(path).ok();
+        let source = Self::startup_path(path);
+        let first_water_launch = source != path;
+        let backup_path = (!first_water_launch).then_some(path);
+        let file = std::fs::read(&source).ok();
         let new_profile = file.is_none();
         let mut s = file
             .and_then(|b| {
                 let Ok(value) = serde_json::from_slice::<serde_json::Value>(&b) else {
                     // rewritten with the defaults at the next save: keep it
                     log::warn!("settings.json is not readable JSON, defaults used");
-                    crate::tolerant::backup(path);
+                    if let Some(path) = backup_path {
+                        crate::tolerant::backup(path);
+                    }
                     return None;
                 };
                 saved_window = saved_window_state(&value);
@@ -3339,7 +3366,7 @@ impl Settings {
                 let file = language_file_in(&value);
                 crate::language_file::start(file.as_deref());
                 crate::language_file::select(value["language"].as_str().unwrap_or("default"), file.is_some());
-                let (s, from_newer) = Self::read_document(value, path)?;
+                let (s, from_newer) = Self::read_document(value, backup_path)?;
                 newer = from_newer;
                 Some(s)
             })
@@ -3347,15 +3374,42 @@ impl Settings {
         let forced = std::env::var_os("AURORA_CAPTURE").is_some();
         s.window_maximized = window_starts_maximized(saved_window.0, saved_window.1, forced);
         s.new_profile = new_profile;
-        s.finished(newer)
+        let mut s = s.finished(newer);
+        // The first water client saved false even when the user never touched
+        // this control. Apply the new default once in this fork's own profile.
+        if path.file_name().is_some_and(|name| name == "settings-water-client.json")
+            && (first_water_launch || !s.water_client_coast_initialized)
+        {
+            s.water_effects.extend_ocean_terrain = true;
+            s.water_client_coast_initialized = true;
+        }
+        if first_water_launch {
+            let water = &mut s.water_effects;
+            water.enabled = true;
+            water.experimental_ocean = true;
+            water.shoreward_waves = true;
+            water.distant_swell_shading = true;
+            water.waves = true;
+            water.shore_foam = true;
+            water.crest_foam = true;
+            if water.macro_amplitude == 0.0 {
+                water.macro_amplitude = WaterEffectsSettings::default().macro_amplitude;
+            }
+            if water.ocean_choppiness == 0.0 {
+                water.ocean_choppiness = WaterEffectsSettings::default().ocean_choppiness;
+            }
+        }
+        s
     }
 
     /// Reads the parsed file, leaving out only what this build does not
     /// understand; for a newer build's file, also what to keep of it on save.
-    fn read_document(value: serde_json::Value, path: &Path) -> Option<(Settings, Option<(serde_json::Value, Vec<String>)>)> {
+    fn read_document(value: serde_json::Value, backup_path: Option<&Path>) -> Option<(Settings, Option<(serde_json::Value, Vec<String>)>)> {
         let version = value["settings_version"].as_u64().unwrap_or(0);
         let Some(mut read) = crate::tolerant::from_value::<Settings>(value.clone(), "settings.json") else {
-            crate::tolerant::backup(path);
+            if let Some(path) = backup_path {
+                crate::tolerant::backup(path);
+            }
             return None;
         };
         if version <= SETTINGS_VERSION as u64 && value.get("gamepad").is_none() && read.value.joystick.enabled {
@@ -3386,7 +3440,9 @@ impl Settings {
             kept.dedup();
             newer = Some((value, kept));
         }
-        if read.repaired() || newer.is_some() {
+        if (read.repaired() || newer.is_some())
+            && let Some(path) = backup_path
+        {
             crate::tolerant::backup(path);
         }
         Some((read.value, newer))
@@ -3475,6 +3531,7 @@ impl Settings {
         if self.settings_version <= SETTINGS_VERSION {
             self.gamepad.migrate_gamepad_layout();
         }
+        self.water_effects.sanitize();
         if self
             .graphics_saved_active
             .as_ref()
@@ -4346,9 +4403,9 @@ impl Settings {
         self.normal_precision().high(true, traced)
     }
 
-    pub fn render_settings(&self) -> aurora_render::RenderSettings {
+    pub fn render_settings(&self, offline: bool) -> aurora_render::RenderSettings {
         use aurora_render::{AntiAliasing, AoMethod, FsrQuality, Tonemapper};
-        let mut water_effects = self.water_effects.render();
+        let mut water_effects = self.water_effects.for_session(offline).render();
         water_effects.particle_budget = self.max_particles;
         aurora_render::RenderSettings {
             vr_gamma: self.camera.vr.gamma,
@@ -4597,6 +4654,19 @@ impl RayTracingSettings {
 #[serde(default)]
 pub struct WaterEffectsSettings {
     pub enabled: bool,
+    /// Opt-in spectral ocean; existing Aurora waves remain the default.
+    pub experimental_ocean: bool,
+    /// Optical FFT detail beyond the near-water range.
+    pub distant_swell_shading: bool,
+    /// Viewer-local direction mode for waves approaching terrain shorelines.
+    pub shoreward_waves: bool,
+    /// Global viewer-only coast closure, independent of waves and physics.
+    pub extend_ocean_terrain: bool,
+    pub ocean_swell_length: f32,
+    pub ocean_choppiness: f32,
+    /// Local visual multipliers, independent of EEP water and simulator physics.
+    pub macro_amplitude: f32,
+    pub micro_amplitude: f32,
     pub quality: u8,
     pub waves: bool,
     pub absorption: bool,
@@ -4605,6 +4675,9 @@ pub struct WaterEffectsSettings {
     pub shore_foam: bool,
     pub contact_foam: bool,
     pub crest_foam: bool,
+    /// Deposit foam along the trail of a moving FFT hull.
+    pub vessel_foam: bool,
+    pub vessel_breaker_detail: u8,
     pub interactions: bool,
     pub caustics: bool,
     pub splashes: bool,
@@ -4614,6 +4687,14 @@ impl Default for WaterEffectsSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            experimental_ocean: false,
+            distant_swell_shading: false,
+            shoreward_waves: false,
+            extend_ocean_terrain: false,
+            ocean_swell_length: 1.0,
+            ocean_choppiness: 1.0,
+            macro_amplitude: 1.0,
+            micro_amplitude: 1.0,
             quality: 1,
             waves: true,
             absorption: true,
@@ -4622,6 +4703,8 @@ impl Default for WaterEffectsSettings {
             shore_foam: true,
             contact_foam: true,
             crest_foam: true,
+            vessel_foam: true,
+            vessel_breaker_detail: 2,
             interactions: true,
             caustics: true,
             splashes: true,
@@ -4630,9 +4713,54 @@ impl Default for WaterEffectsSettings {
     }
 }
 impl WaterEffectsSettings {
+    /// Offline comparison fixtures can author their own surface. A normal
+    /// session resolves geometry here even when loading an older graphics
+    /// profile. Local display choices and the user's saved values survive.
+    pub fn for_session(&self, offline: bool) -> Self {
+        if offline {
+            return self.clone();
+        }
+        Self {
+            experimental_ocean: true,
+            waves: true,
+            shoreward_waves: true,
+            extend_ocean_terrain: true,
+            macro_amplitude: 2.0,
+            micro_amplitude: 1.0,
+            ocean_swell_length: 1.0,
+            ocean_choppiness: 1.0,
+            ..self.clone()
+        }
+    }
+
+    fn amplitude(value: f32) -> f32 {
+        if value.is_finite() { value.clamp(0.0, 2.0) } else { 1.0 }
+    }
+
+    fn swell_length(value: f32) -> f32 {
+        if value.is_finite() { value.clamp(0.5, 2.0) } else { 1.0 }
+    }
+
+    fn sanitize(&mut self) {
+        self.ocean_swell_length = Self::swell_length(self.ocean_swell_length);
+        self.ocean_choppiness = Self::amplitude(self.ocean_choppiness);
+        self.macro_amplitude = Self::amplitude(self.macro_amplitude);
+        self.micro_amplitude = Self::amplitude(self.micro_amplitude);
+        self.vessel_breaker_detail = self.vessel_breaker_detail.min(2);
+    }
+
     pub fn render(&self) -> aurora_render::WaterEffects {
         aurora_render::WaterEffects {
+            flicker_diagnostic: Default::default(),
             enabled: self.enabled,
+            experimental_ocean: self.experimental_ocean,
+            distant_swell_shading: self.distant_swell_shading,
+            shoreward_waves: self.shoreward_waves,
+            ocean_swell_length: Self::swell_length(self.ocean_swell_length),
+            ocean_choppiness: Self::amplitude(self.ocean_choppiness),
+            macro_amplitude: Self::amplitude(self.macro_amplitude),
+            micro_amplitude: Self::amplitude(self.micro_amplitude),
+            wave_frame: None,
             quality: self.quality.min(3),
             particle_budget: 4096,
             waves: self.waves,
@@ -4642,6 +4770,8 @@ impl WaterEffectsSettings {
             shore_foam: self.shore_foam,
             contact_foam: self.contact_foam,
             crest_foam: self.crest_foam,
+            vessel_foam: self.vessel_foam,
+            vessel_breaker_detail: self.vessel_breaker_detail.min(2),
             interactions: self.interactions,
             caustics: self.caustics,
             splashes: self.splashes,
@@ -4750,6 +4880,45 @@ mod tests {
     }
 
     #[test]
+    fn live_water_shape_ignores_legacy_graphics_profile_values() {
+        let stored: super::WaterEffectsSettings = serde_json::from_str(
+            r#"{
+            "enabled":true,"experimental_ocean":false,"waves":false,"shoreward_waves":false,
+            "extend_ocean_terrain":false,"macro_amplitude":0.0,"micro_amplitude":1.9,
+            "ocean_choppiness":0.0,"ocean_swell_length":0.7,"quality":3,"vessel_foam":false
+        }"#,
+        )
+        .unwrap();
+        let mut s = super::Settings {
+            water_effects: stored.clone(),
+            ..Default::default()
+        };
+        let live = s.render_settings(false).water_effects;
+        assert!(live.enabled && live.experimental_ocean && live.waves && live.shoreward_waves);
+        assert!(s.water_effects.for_session(false).extend_ocean_terrain);
+        assert_eq!(
+            (
+                live.macro_amplitude,
+                live.micro_amplitude,
+                live.ocean_swell_length,
+                live.ocean_choppiness
+            ),
+            (2., 1., 1., 1.)
+        );
+        assert_eq!(live.quality, 3);
+        assert!(!live.vessel_foam);
+        let offline = s.render_settings(true).water_effects;
+        assert!(!offline.experimental_ocean && !offline.waves && !offline.shoreward_waves);
+        assert_eq!(
+            (offline.macro_amplitude, offline.micro_amplitude, offline.ocean_choppiness),
+            (0., 1.9, 0.)
+        );
+        assert_eq!(s.water_effects, stored);
+        s.water_effects.enabled = false;
+        assert!(!s.render_settings(false).water_effects.enabled);
+    }
+
+    #[test]
     fn console_max_lines_defaults_persist_and_sanitize() {
         let old: super::Settings = serde_json::from_str("{}").expect("old synthetic settings");
         assert_eq!(old.chat_console_max_lines, 40);
@@ -4853,14 +5022,14 @@ mod tests {
             let bytes = serde_json::to_vec(&settings).expect("save preferences");
             let restored: Settings = serde_json::from_slice(&bytes).expect("restore preferences");
             assert_eq!(restored.projector_shadow_limit, expected);
-            assert_eq!(restored.render_settings().projector_shadow_limit, expected);
+            assert_eq!(restored.render_settings(false).projector_shadow_limit, expected);
         }
         let disabled = Settings {
             projector_shadows: false,
             projector_shadow_limit: 10,
             ..Settings::default()
         };
-        assert_eq!(disabled.render_settings().projector_shadow_limit, 0);
+        assert_eq!(disabled.render_settings(false).projector_shadow_limit, 0);
     }
 
     #[test]
@@ -4940,12 +5109,12 @@ mod tests {
     fn gi_probes_default_on_keep_a_saved_off_and_reach_the_renderer() {
         use super::Settings;
         assert!(Settings::default().rt_gi_probes);
-        assert!(Settings::default().render_settings().rt_tuning.probes);
+        assert!(Settings::default().render_settings(false).rt_tuning.probes);
         // preferences saved before the setting existed
         let old: Settings = serde_json::from_str("{}").expect("older preferences");
         assert!(old.rt_gi_probes);
         let off: Settings = serde_json::from_str(r#"{"rt_gi_probes":false}"#).expect("preferences");
-        assert!(!off.render_settings().rt_tuning.probes);
+        assert!(!off.render_settings(false).rt_tuning.probes);
     }
 
     #[test]
@@ -4956,7 +5125,7 @@ mod tests {
         // preferences saved before the setting existed
         let old: Settings = serde_json::from_str("{}").expect("older preferences");
         assert_eq!(old.normal_precision, NORMAL_PRECISION_AUTO);
-        assert_eq!(old.render_settings().normal_precision, NormalPrecision::Auto);
+        assert_eq!(old.render_settings(false).normal_precision, NormalPrecision::Auto);
         // (a value no level has is read as Automatic)
         for (saved, drawn) in [
             (NORMAL_PRECISION_AUTO, NormalPrecision::Auto),
@@ -4968,7 +5137,7 @@ mod tests {
                 normal_precision: saved,
                 ..Settings::default()
             };
-            assert_eq!(s.render_settings().normal_precision, drawn, "{saved}");
+            assert_eq!(s.render_settings(false).normal_precision, drawn, "{saved}");
         }
         let unknown = Settings {
             normal_precision: 9,
@@ -5028,7 +5197,7 @@ mod tests {
         // preferences saved before the setting existed keep today's image
         let old: Settings = serde_json::from_str("{}").expect("older preferences");
         assert_eq!(old.rt_quality, RT_QUALITY_HIGH);
-        let t = high.render_settings().rt_tuning;
+        let t = high.render_settings(false).rt_tuning;
         assert_eq!(LampQuality::of(t), LampQuality::HIGH);
         if aurora_render::RtTuning::gi_quality_from_env().is_none() {
             let full = aurora_render::RtTuning::default().with_gi_quality(2);
@@ -5043,7 +5212,7 @@ mod tests {
                 rt_shadow_lamps: 5,
                 ..Settings::default()
             };
-            let t = s.render_settings().rt_tuning;
+            let t = s.render_settings(false).rt_tuning;
             let q = Settings::rt_lamp_quality(level);
             assert_eq!(
                 (t.lamp_candidates, t.lamp_reuse, t.lamp_denoise),
@@ -5073,7 +5242,7 @@ mod tests {
         };
         old.raw_gamepad_preset();
         let document = serde_json::json!({"settings_version":30,"joystick":old});
-        let (loaded, newer) = super::Settings::read_document(document.clone(), &path).expect("legacy preset");
+        let (loaded, newer) = super::Settings::read_document(document.clone(), Some(&path)).expect("legacy preset");
         let loaded = loaded.finished(newer);
         assert!(loaded.gamepad.enabled);
         assert!(!loaded.joystick.enabled);
@@ -5082,7 +5251,7 @@ mod tests {
         assert_eq!(loaded.gamepad.flycam, old.flycam);
         let mut explicit = document;
         explicit["gamepad"] = serde_json::to_value(crate::joystick::Settings::gamepad_defaults()).unwrap();
-        let (loaded, _) = super::Settings::read_document(explicit, &path).expect("existing profile");
+        let (loaded, _) = super::Settings::read_document(explicit, Some(&path)).expect("existing profile");
         assert!(!loaded.gamepad.enabled);
         assert!(loaded.pending_legacy_gamepad.is_none());
     }
@@ -5091,7 +5260,7 @@ mod tests {
     fn legacy_raw_joystick_classification_preserves_the_original_input() {
         let path = scratch_settings_file();
         let document = serde_json::json!({"settings_version":30,"joystick":{"enabled":true,"device":"flight"}});
-        let (loaded, newer) = super::Settings::read_document(document, &path).expect("legacy flight stick");
+        let (loaded, newer) = super::Settings::read_document(document, Some(&path)).expect("legacy flight stick");
         let mut loaded = loaded.finished(newer);
         let snapshot = crate::joystick::Snapshot {
             devices: vec![crate::joystick::Device::new("flight".into(), "Flight stick".into(), 6)],
@@ -5111,7 +5280,7 @@ mod tests {
             r#"{"settings_version":30,"joystick":{"enabled":true,"mapping":[2,1,0,3,5,4,6],"jump_button":1,"flycam_button":0}}"#,
         )
         .expect("write legacy settings");
-        let (loaded, newer) = super::Settings::read_document(read_back(&path), &path).expect("read legacy settings");
+        let (loaded, newer) = super::Settings::read_document(read_back(&path), Some(&path)).expect("read legacy settings");
         let mut loaded = loaded.finished(newer);
         assert_eq!(loaded.gamepad, crate::joystick::Settings::gamepad_defaults());
         assert!(loaded.pending_legacy_gamepad.is_some(), "classification waits for the saved device");
@@ -5188,13 +5357,13 @@ mod tests {
     #[test]
     fn render_scale_defaults_native_and_survives_profile_round_trip() {
         let mut settings = Settings::default();
-        assert_eq!(settings.render_settings().render_scale_percent, 100);
+        assert_eq!(settings.render_settings(false).render_scale_percent, 100);
         settings.render_scale_percent = 67;
         let saved = serde_json::to_vec(&settings).expect("settings JSON");
         let loaded: Settings = serde_json::from_slice(&saved).expect("settings JSON");
-        assert_eq!(loaded.render_settings().render_scale_percent, 67);
+        assert_eq!(loaded.render_settings(false).render_scale_percent, 67);
         settings.render_scale_percent = 0;
-        assert_eq!(settings.sanitized().render_settings().render_scale_percent, 50);
+        assert_eq!(settings.sanitized().render_settings(false).render_scale_percent, 50);
     }
 
     #[test]
@@ -5530,10 +5699,135 @@ mod tests {
         );
     }
     #[test]
+    fn water_coast_toggle_is_global_default_off_and_round_trips() {
+        let old: super::Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.water_effects.extend_ocean_terrain);
+        for enabled in [false, true] {
+            let mut s = old.clone();
+            s.water_effects.extend_ocean_terrain = enabled;
+            let bytes = serde_json::to_vec(&s).unwrap();
+            let restored: super::Settings = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(restored.water_effects.extend_ocean_terrain, enabled);
+            assert_eq!(restored.water_effects.render(), old.water_effects.render());
+        }
+    }
+
+    #[test]
+    fn water_client_inherits_preferences_and_respects_its_next_launch() {
+        let ordinary = scratch_settings_file();
+        let water_file = ordinary.with_file_name("settings-water-client.json");
+        let blank = Settings::load_from(&water_file);
+        assert!(blank.new_profile && blank.water_effects.enabled && blank.water_effects.experimental_ocean);
+        assert!(blank.water_effects.distant_swell_shading && blank.water_effects.shore_foam && blank.water_effects.extend_ocean_terrain);
+        assert!(blank.water_effects.shoreward_waves);
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "settings_version": SETTINGS_VERSION + 1,
+            "draw_distance": 192.0,
+            "water_effects": {
+                "enabled": false, "experimental_ocean": false, "distant_swell_shading": false,
+                "macro_amplitude": 0.0, "waves": false, "shore_foam": false, "micro_amplitude": 0.25,
+                "crest_foam": false, "ocean_choppiness": 0.0
+            }
+        }))
+        .unwrap();
+        std::fs::write(&ordinary, &bytes).unwrap();
+        assert_eq!(Settings::startup_path(&water_file), ordinary);
+        let mut seeded = Settings::load_from(&water_file);
+        assert!(!seeded.new_profile);
+        assert_eq!(seeded.draw_distance, 192.0);
+        assert!(seeded.water_effects.enabled && seeded.water_effects.experimental_ocean && seeded.water_effects.distant_swell_shading);
+        assert!(seeded.water_effects.waves && seeded.water_effects.shore_foam && seeded.water_effects.crest_foam);
+        assert_eq!(seeded.water_effects.ocean_choppiness, 1.0);
+        assert_eq!(seeded.water_effects.macro_amplitude, 1.0);
+        assert_eq!(seeded.water_effects.micro_amplitude, 0.25);
+
+        assert!(seeded.water_effects.extend_ocean_terrain);
+        seeded.water_effects.extend_ocean_terrain = false;
+        seeded.water_effects.distant_swell_shading = false;
+        seeded.water_effects.crest_foam = false;
+        assert!(seeded.water_effects.shoreward_waves);
+        seeded.water_effects.shoreward_waves = false;
+        seeded.water_effects.ocean_choppiness = 0.0;
+        seeded.water_effects.macro_amplitude = 0.0;
+        seeded.save_to(&water_file);
+        assert_eq!(Settings::startup_path(&water_file), water_file);
+        let reopened = Settings::load_from(&water_file);
+        assert!(!reopened.water_effects.distant_swell_shading);
+        assert!(!reopened.water_effects.extend_ocean_terrain);
+        assert!(!reopened.water_effects.crest_foam);
+        assert!(!reopened.water_effects.shoreward_waves);
+        assert_eq!(reopened.water_effects.ocean_choppiness, 0.0);
+        // A client made before the coastal update has no migration marker.
+        std::fs::write(
+            &water_file,
+            br#"{"water_effects":{"extend_ocean_terrain":false,"shore_foam":false}}"#,
+        )
+        .unwrap();
+        let mut upgraded = Settings::load_from(&water_file);
+        assert!(upgraded.water_effects.extend_ocean_terrain && !upgraded.water_effects.shore_foam);
+        upgraded.water_effects.extend_ocean_terrain = false;
+        upgraded.save_to(&water_file);
+        assert!(!Settings::load_from(&water_file).water_effects.extend_ocean_terrain);
+        assert_eq!(reopened.water_effects.macro_amplitude, 0.0);
+        assert_eq!(std::fs::read(&ordinary).unwrap(), bytes);
+        assert!(!crate::tolerant::backup_path(&ordinary).exists());
+    }
+
+    #[test]
+    fn wake_foam_upgrades_old_preferences_and_remembers_a_saved_opt_out() {
+        let old = r#"{"enabled":true,"experimental_ocean":true,"interactions":true,"crest_foam":false,"shore_foam":false}"#;
+        let mut water: super::WaterEffectsSettings = serde_json::from_str(old).unwrap();
+        assert!(water.vessel_foam && water.render().vessel_foam);
+        assert_eq!(water.vessel_breaker_detail, 2);
+        water.vessel_breaker_detail = 255;
+        water.sanitize();
+        assert_eq!(water.render().vessel_breaker_detail, 2);
+        water.vessel_breaker_detail = 0;
+        assert!(!water.crest_foam && !water.shore_foam);
+        water.vessel_foam = false;
+        let saved = serde_json::to_string(&water).unwrap();
+        let loaded: super::WaterEffectsSettings = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.vessel_foam && !loaded.render().vessel_foam);
+        assert_eq!(loaded.render().vessel_breaker_detail, 0);
+        assert!(loaded.enabled && loaded.experimental_ocean && loaded.interactions);
+    }
+
+    #[test]
+    fn water_ocean_options_default_round_trip_and_sanitize() {
+        let old: super::WaterEffectsSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.experimental_ocean && !old.distant_swell_shading && !old.shoreward_waves);
+        assert_eq!((old.ocean_swell_length, old.ocean_choppiness), (1.0, 1.0));
+        for (length, chop, expected) in [
+            (1.5, 0.6, (1.5, 0.6)),
+            (-1.0, 8.0, (0.5, 2.0)),
+            (f32::NAN, f32::INFINITY, (1.0, 1.0)),
+        ] {
+            let mut s = super::WaterEffectsSettings {
+                experimental_ocean: true,
+                distant_swell_shading: true,
+                ocean_swell_length: length,
+                ocean_choppiness: chop,
+                ..Default::default()
+            };
+            let rendered = s.render();
+            assert!(rendered.experimental_ocean && rendered.distant_swell_shading);
+            assert_eq!((rendered.ocean_swell_length, rendered.ocean_choppiness), expected);
+            s.sanitize();
+            assert_eq!((s.ocean_swell_length, s.ocean_choppiness), expected);
+            let loaded: super::WaterEffectsSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(s, loaded);
+            assert_eq!(rendered.flags(), 0, "master switch still controls the renderer");
+        }
+    }
+
+    #[test]
     fn water_choices_round_trip_and_quality_does_not_reset_effects() {
         let mut settings = super::WaterEffectsSettings {
             enabled: true,
             quality: 255,
+            macro_amplitude: 0.35,
+            micro_amplitude: 1.75,
             bubbles: false,
             caustics: false,
             ..Default::default()
@@ -5542,6 +5836,8 @@ mod tests {
         let loaded: super::WaterEffectsSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(settings, loaded);
         assert_eq!(loaded.render().quality, 3);
+        assert_eq!(loaded.render().macro_amplitude, 0.35);
+        assert_eq!(loaded.render().micro_amplitude, 1.75);
         let flags = settings.render().flags();
         settings.quality = 0;
         assert_eq!(settings.render().flags(), flags);
@@ -5552,6 +5848,45 @@ mod tests {
         let old: super::WaterEffectsSettings = serde_json::from_str("{\"enabled\":false}").unwrap();
         assert!(!old.enabled);
         assert!(old.bubbles);
+        assert_eq!(old.macro_amplitude, 1.0);
+        assert_eq!(old.micro_amplitude, 1.0);
+        let older: super::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.water_effects, super::WaterEffectsSettings::default());
+    }
+
+    #[test]
+    fn water_amplitudes_sanitize_limits_and_nonfinite_values() {
+        for (value, expected) in [
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (0.65, 0.65),
+            (1.0, 1.0),
+            (2.0, 2.0),
+            (3.0, 2.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+        ] {
+            let settings = super::Settings {
+                water_effects: super::WaterEffectsSettings {
+                    macro_amplitude: value,
+                    micro_amplitude: value,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // Render conversion is safe even before persisted preferences are sanitized.
+            let rendered = settings.water_effects.render();
+            assert_eq!(rendered.macro_amplitude, expected);
+            assert_eq!(rendered.micro_amplitude, expected);
+            let sanitized = settings.sanitized();
+            assert_eq!(sanitized.water_effects.macro_amplitude, expected);
+            assert_eq!(sanitized.water_effects.micro_amplitude, expected);
+            assert!(!sanitized.water_effects.enabled);
+            let json = serde_json::to_string(&sanitized.water_effects).unwrap();
+            let loaded: super::WaterEffectsSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded, sanitized.water_effects);
+        }
     }
     use super::*;
 
@@ -5869,7 +6204,7 @@ mod tests {
             level(&mut s);
             let mut file = serde_json::to_value(s).expect("synthetic saved settings");
             file.as_object_mut().expect("settings object").remove("ray_tracing");
-            let (s, newer) = Settings::read_document(file, &path).expect("readable settings");
+            let (s, newer) = Settings::read_document(file, Some(&path)).expect("readable settings");
             s.finished(newer)
         };
         let now = without(44, &|s| Preset::High.apply(s));
@@ -6480,9 +6815,9 @@ mod tests {
     fn a_new_profile_starts_with_smaa_and_a_saved_choice_is_kept() {
         use aurora_render::AntiAliasing;
         let fresh: Settings = serde_json::from_str("{}").expect("synthetic empty settings");
-        assert_eq!(fresh.sanitized().render_settings().aa, AntiAliasing::Smaa);
+        assert_eq!(fresh.sanitized().render_settings(false).aa, AntiAliasing::Smaa);
         let saved: Settings = serde_json::from_str(r#"{"antialiasing":3}"#).expect("synthetic saved settings");
-        assert_eq!(saved.sanitized().render_settings().aa, AntiAliasing::Msaa(4));
+        assert_eq!(saved.sanitized().render_settings(false).aa, AntiAliasing::Msaa(4));
     }
 
     #[test]
@@ -6865,13 +7200,13 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(stochastic.clone().sanitized().blend_order, 5);
-        assert!(stochastic.render_settings().oit);
+        assert!(stochastic.render_settings(false).oit);
         assert!((0..=4).all(|order| {
             !Settings {
                 blend_order: order,
                 ..Settings::default()
             }
-            .render_settings()
+            .render_settings(false)
             .oit
         }));
     }
@@ -7017,7 +7352,7 @@ mod tests {
         let path = scratch_settings_file();
         let file = file_from_a_newer_build();
         std::fs::write(&path, serde_json::to_vec(&file).expect("serialize")).expect("write");
-        let (s, newer) = Settings::read_document(file, &path).expect("readable settings");
+        let (s, newer) = Settings::read_document(file, Some(&path)).expect("readable settings");
         let s = s.finished(newer);
         // only what is not understood falls back to its default
         assert_eq!(s.draw_distance, 200.0);
@@ -7050,7 +7385,7 @@ mod tests {
         assert_eq!(written["chat_style"], "Legacy");
         assert_eq!(written["future_option"], serde_json::json!({ "x": 1 }));
         // read again here: the change stays, the newer values are still kept
-        let (again, newer) = Settings::read_document(written, &path).expect("readable settings");
+        let (again, newer) = Settings::read_document(written, Some(&path)).expect("readable settings");
         assert_eq!(again.chat_style, ChatStyle::Legacy);
         assert_eq!(again.draw_distance, 128.0);
         assert!(newer.is_some());
@@ -7067,7 +7402,7 @@ mod tests {
         file["chat_style"] = serde_json::json!(42);
         file["former_key"] = serde_json::json!(true);
         std::fs::write(&path, serde_json::to_vec(&file).expect("serialize")).expect("write");
-        let (s, newer) = Settings::read_document(file, &path).expect("readable settings");
+        let (s, newer) = Settings::read_document(file, Some(&path)).expect("readable settings");
         assert!(newer.is_none(), "same version: nothing to keep on save");
         let s = s.finished(newer);
         assert_eq!(s.draw_distance, 180.0);

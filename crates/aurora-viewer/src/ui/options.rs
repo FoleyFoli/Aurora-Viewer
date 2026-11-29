@@ -472,6 +472,15 @@ pub struct OptionsUi {
     /// Auto calibrate under way (sampled by the app).
     pub game_control_calibration: Option<pages::game_controls::Calibration>,
     pub vr_default_resolution: Option<[u32; 2]>,
+    /// Last scene publication, including uploaded sections and checked offshore surfaces.
+    pub coastal_status: (&'static str, usize, usize),
+    pub coastal_view: (usize, Option<f32>),
+    pub coastal_edge: Option<(usize, crate::scene::EdgeGround)>,
+    /// None until the destination has published its first shore chart.
+    pub shoreward_detection: Option<bool>,
+    pub surf_editor: crate::surf_zones::Editor,
+    pub offline_water: bool,
+    pub wave_authoring: bool,
     pub flycam_active: bool,
     pub anti_spam_blocks: Vec<(crate::world::anti_spam::Queue, uuid::Uuid, String)>,
     pub anti_spam_version: u64,
@@ -1555,10 +1564,19 @@ pub(crate) fn run_ui(ctx: &egui::Context, raw: egui::RawInput, body: impl FnMut(
 /// The reset of a page, outside the window (tests of the settings).
 #[cfg(test)]
 pub(crate) fn reset_page_settings(page: Page, s: &mut Settings) {
+    reset_page_settings_for(page, s, false);
+}
+
+#[cfg(test)]
+fn reset_page_settings_for(page: Page, s: &mut Settings, offline_water: bool) {
     let ctx = egui::Context::default();
     let p = crate::theme::Theme::default().palette();
     let d = Settings::default();
-    let mut st = OptionsUi::default();
+    let mut st = OptionsUi {
+        offline_water,
+        wave_authoring: offline_water,
+        ..Default::default()
+    };
     let mut r = OptionsResult::default();
     run_ui(&ctx, egui::RawInput::default(), |ui| {
         reset_rows(ui, &p, s, &d, &mut st, &mut r, Some(page));

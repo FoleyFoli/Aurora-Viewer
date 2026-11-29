@@ -26,7 +26,7 @@ use super::eep_push::PushLayer;
 use super::env_select::{SettingsKind, Shown as ListShown};
 use aurora_llsd::Llsd;
 use aurora_net::RegionHandle;
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -332,6 +332,7 @@ struct Shown {
     /// layer).
     target_source: Source,
     track: usize,
+    cloud_track_base: f32,
     sky: SkyFrame,
     water: WaterFrame,
     /// The selected environment without the crossfade (what Firestorm's
@@ -348,6 +349,7 @@ struct Shown {
 
 #[derive(Debug, Clone, Copy)]
 struct Fade {
+    cloud_track_base: f32,
     sky: SkyFrame,
     water: WaterFrame,
     start: f64,
@@ -1415,9 +1417,21 @@ impl EnvSelector {
         (Source::Legacy, None)
     }
 
+    // Visual transitions may keep the previous region's sky until the new answer
+    // arrives. Two clients arriving from different regions need a common water
+    // fallback during that interval, and personal/photo slots cannot steer it.
+    fn shared_wave_slot(&self, region: RegionHandle) -> Option<&Slot> {
+        self.parcel.as_ref().filter(|s| s.handle == region).or_else(|| self.region.as_ref().filter(|s| s.handle == region))
+    }
+
     /// Source of the environment shown last (tests, sky log).
     pub fn shown_source(&self) -> Option<Source> {
         self.shown.map(|s| s.source)
+    }
+
+    /// World-space reference altitude of the currently displayed cloud layer.
+    pub fn cloud_track_base(&self) -> f32 {
+        self.shown.map_or(0.0, |s| s.cloud_track_base)
     }
 
     /// Sky and water for this frame, crossfading when the source or the
@@ -1509,6 +1523,7 @@ impl EnvSelector {
                 prev.track
             );
             self.fade = (duration > 0.0).then_some(Fade {
+                cloud_track_base: prev.cloud_track_base,
                 sky: prev.sky,
                 water: prev.water,
                 start: input.now,
@@ -1516,22 +1531,28 @@ impl EnvSelector {
             });
         }
         let photo_sky = sky;
-        let (sky, water) = match self.fade {
+        let track_base = self.altitudes.get(track).copied().unwrap_or_default().max(0.0);
+        let (sky, water, cloud_track_base) = match self.fade {
             Some(f) => {
                 let t = ((input.now - f.start) as f32 / f.duration).clamp(0.0, 1.0);
                 if t >= 1.0 {
                     self.fade = None;
-                    (sky, water)
+                    (sky, water, track_base)
                 } else {
-                    (f.sky.lerp(&sky, t), f.water.lerp(&water, t))
+                    (
+                        f.sky.lerp(&sky, t),
+                        f.water.lerp(&water, t),
+                        f.cloud_track_base + (track_base - f.cloud_track_base) * t,
+                    )
                 }
             }
-            None => (sky, water),
+            None => (sky, water, track_base),
         };
         self.shown = Some(Shown {
             source,
             target_source,
             track,
+            cloud_track_base,
             sky,
             water,
             target_sky,
@@ -1613,6 +1634,33 @@ fn saved_of(l: &LocalEnv) -> Option<Llsd> {
 }
 
 impl super::World {
+    fn shared_wave_slot(&self) -> Option<&Slot> {
+        let handle = self.main_region?;
+        let region = self.regions.get(&handle)?;
+        if !region.caps.is_empty() && !region.caps.contains_key("ExtEnvironment") {
+            return None;
+        }
+        self.eep.shared_wave_slot(handle)
+    }
+
+    /// Local cache key and period for the authoritative parcel/region water track.
+    pub fn shared_wave_schedule(&self) -> (u64, f64) {
+        self.shared_wave_slot().map_or((0, eep::DEFAULT_DAY_LENGTH), |s| (s.generation, s.length))
+    }
+
+    /// A UTC representative of each authored water key, used when building the shared phase table.
+    pub fn shared_wave_keys_utc(&self) -> Vec<f64> {
+        self.shared_wave_slot().map_or_else(Vec::new, |s| {
+            s.day.water.iter().map(|(key, _)| f64::from(*key) * s.length - s.offset).collect()
+        })
+    }
+
+    /// Canonical geometry uses the shared water vectors even under personal lighting.
+    pub fn shared_wave_directions_at(&self, unix_secs: f64) -> (Vec2, Vec2) {
+        let water = self.shared_wave_slot().map_or_else(WaterFrame::default, |s| s.day.water_at(s.position(unix_secs)));
+        (water.wave1, water.wave2)
+    }
+
     /// Sky and water to render this frame (`time_of_day`: the local preset,
     /// 0 for the shared environment; reset when another local choice
     /// replaced the preset's sky).
@@ -1690,6 +1738,27 @@ pub(super) mod tests {
 
     fn gamma(sel: &mut EnvSelector, now: f64) -> f32 {
         sel.frame(&input(now)).0.gamma
+    }
+
+    #[test]
+    fn shared_wave_track_ignores_personal_water_and_a_stale_region() {
+        let mut selector = EnvSelector::default();
+        selector.on_answer(REGION, -1, answer(-1, Some(0.7)), ctx(None));
+        let region_generation = selector.shared_wave_slot(REGION).unwrap().generation;
+        selector.on_answer(REGION, 5, answer(5, Some(1.9)), ctx(Some(5)));
+        let parcel = selector.shared_wave_slot(REGION).unwrap();
+        let parcel_generation = parcel.generation;
+        assert_ne!(region_generation, parcel_generation);
+        let water = parcel.day.water_at(parcel.position(1351.0));
+        let local = WaterFrame { wave1: Vec2::ZERO, wave2: Vec2::ZERO, ..water };
+        selector.apply_local_water(local, SourceRights::Unknown);
+        assert_eq!(selector.frame(&input(0.)).1.wave1, Vec2::ZERO);
+        let slot = selector.shared_wave_slot(REGION).unwrap();
+        assert_eq!(slot.generation, parcel_generation);
+        assert_ne!(slot.day.water_at(slot.position(1351.)).wave1, local.wave1);
+        assert!(selector.shared_wave_slot(REGION + 1).is_none());
+        selector.on_answer(REGION, 5, answer(5, None), ctx(Some(5)));
+        assert_eq!(selector.shared_wave_slot(REGION).unwrap().generation, region_generation);
     }
 
     #[test]
@@ -1879,8 +1948,11 @@ pub(super) mod tests {
             ..input(now)
         };
         assert!((sel.frame(&high(1.0)).0.gamma - 1.0).abs() < 1e-6);
+        assert_eq!(sel.cloud_track_base(), 0.0);
         assert!((sel.frame(&high(3.5)).0.gamma - 1.5).abs() < 1e-5);
+        assert_eq!(sel.cloud_track_base(), 500.0);
         assert!((sel.frame(&high(6.0)).0.gamma - 2.0).abs() < 1e-6);
+        assert_eq!(sel.cloud_track_base(), 1000.0);
     }
 
     #[test]

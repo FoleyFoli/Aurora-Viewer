@@ -412,6 +412,19 @@ fn sky_full(dir: vec3<f32>) -> vec3<f32> {
     return sky_full_at(dir, foot);
 }
 
+fn ocean_sun_radius() -> f32 {
+    return select(0.0274, 0.025 * max(frame.sky_sun.w, 0.0), frame.tex_slots.y != 0u);
+}
+
+fn ocean_uses_filtered_sun() -> bool {
+    let mode = water_fx.ocean_compare.x;
+    let radius = ocean_sun_radius();
+    // The planar and FFT passes transfer ownership only once the reflected
+    // solar disk's visible area reaches zero.
+    let above = frame.sky_sun.z >= 0.0 || (frame.sky_sun.w > 0.0 && frame.sky_sun.z > -radius);
+    return water_fx_on(2048u) && water_fx_on(1u) && above && mode != 3.0 && mode != 5.0;
+}
+
 fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
     let d = normalize(dir);
     if (frame.studio_aurora[0].w > 0.0) {
@@ -419,54 +432,45 @@ fn sky_full_at(dir: vec3<f32>, foot: SkyFootprint) -> vec3<f32> {
         return c + sky_stars(d, c, foot) * smoothstep(0.01, 0.08, d.z);
     }
     let a = atmos_eval(d, false);
-    // skyF.glsl: added to the haze color before its x 2, under the clouds
-    let haze = a.color + sky_rainbow(a.light_dot) + sky_halo(a.light_dot);
-    var c = clamp(haze * 2.0, vec3<f32>(0.0), vec3<f32>(5.0));
-    // Sun then moon over the haze, under the clouds, like
-    // LLDrawPoolWLSky::renderHeavenlyBodies (lldrawpoolwlsky.cpp): plain alpha
-    // blending (BT_ALPHA) of the texel as stored, in the same space as the
-    // haze, so softenLightF's srgb_to_linear x sky_hdr_scale below applies to
-    // both. sunDiscF.glsl draws the texel as it is; moonF.glsl scales its rgb
-    // by the moon brightness, fades its alpha near the horizon and discards
-    // alpha <= 2/255. Premultiplying in linear and adding the sun x 6 (moon at
-    // 90 % opacity) blew soft halos out to a white disc with stepped rings and
-    // a visible quad (#2782).
+    let haze = clamp(a.color*2.0, vec3f(0.0), vec3f(5.0));
+    let clear = clamp((a.color + sky_rainbow(a.light_dot) + sky_halo(a.light_dot))*2.0, vec3f(0.0), vec3f(5.0));
+    var background = clear;
+    var low_light = vec3f(0.0);
     var hidden = 0.0;
-    let sd = normalize(frame.sky_sun.xyz);
-    if (frame.tex_slots.y != 0u) {
-        let s = body_disc(d, sd, 0.5, frame.sky_sun.w, frame.tex_slots.y);
-        c = mix(c, s.rgb, s.a);
-        // the Legacy Viewer's sun quad writes depth and hides every star
-        // behind it, even where it is clear: here only as much as it covers
-        hidden = s.a;
+    let sun=normalize(frame.sky_sun.xyz);
+    let limb=smoothstep(-0.001,0.001,d.z);
+    let include_sun=!(frame.misc.w==3.0 && ocean_uses_filtered_sun());
+    if (include_sun && frame.tex_slots.y!=0u && frame.sky_sun.w>0.0) {
+        let s=body_disc(d,sun,0.5,frame.sky_sun.w,frame.tex_slots.y);
+        let low=horizon_body_weight(sun.z);
+        background=mix(background,s.rgb,s.a*(1.0-low));
+        low_light+=s.rgb*horizon_sun_source(vec3f(1.0))*(6.0*s.a*limb*low);
+        hidden=s.a;
     }
-    if (frame.tex_slots.z != 0u) {
-        let md = normalize(frame.sky_moon.xyz);
-        let m = body_disc(d, md, 0.45, frame.sky_moon.w, frame.tex_slots.z);
-        if (m.a > 2.0 / 255.0) {
-            let fade = select(1.0, clamp(md.z * md.z * 4.0, 0.0, 1.0), md.z > 0.0);
-            c = mix(c, m.rgb * frame.sky_misc.z, m.a * fade);
-            // SL-14113: the moon's kept texels write depth, the stars behind
-            // them are hidden
-            hidden = 1.0;
+    if(frame.tex_slots.z!=0u && frame.sky_moon.w>0.0){
+        let moon=normalize(frame.sky_moon.xyz);
+        let m=body_disc(d,moon,0.45,frame.sky_moon.w,frame.tex_slots.z);
+        if (m.a>2.0/255.0) {
+            let low=horizon_body_weight(moon.z);
+            let fade=select(1.0,clamp(moon.z*moon.z*4.0,0.0,1.0),moon.z>0.0);
+            background=mix(background,m.rgb*frame.sky_misc.z,m.a*fade*(1.0-low));
+            low_light+=m.rgb*horizon_disc_source(moon.z)*(frame.sky_misc.z*2.0*limb*low);
+            hidden=1.0;
         }
     }
-    // (frame.features.w: the main view's clouds are composited over the sky
-    // by the volumetric layer, clouds.rs; the Legacy layer is skipped)
-    var clouds = vec4<f32>(0.0);
-    if (frame.features.w == 0u) {
-        clouds = sky_clouds(d);
-    }
-    c = mix(c, clouds.rgb, clouds.a);
-    var col = srgb_to_linear(c) * frame.sky_cloud_pd2.w;
-    let cover = 1.0 - clouds.a;
-    // stars and Milky Way (above) behind the clouds and the sun and moon; the
-    // aurora, in the atmosphere, behind the clouds only
-    col += (sky_stars(d, col, foot) * (1.0 - hidden) + aurora_sky(d)) * cover;
-    if (frame.tex_slots.y == 0u) {
-        let mu = dot(d, sd);
-        let disk = smoothstep(0.99955, 0.9997, mu) * clamp(sd.z * 10.0 + 1.0, 0.0, 1.0);
-        col += frame.sun_color.rgb * disk * 6.0 * cover;
+    // A cloud at the horizon may approach the colour of the haze while it
+    // still hides the disk completely. Keep the foreground colour independent
+    // of the fraction of celestial light transmitted. Volumetric clouds are
+    // composited in their own pass.
+    var layer: SkyCloudLayer;
+    layer.transmission=1.0;
+    if(frame.features.w==0u){layer=sky_cloud_layer_at(frame.camera_pos.xyz,d,foot.across,foot.down);}
+    let c=mix(haze,layer.color,layer.opacity)+(background-haze)*layer.transmission;
+    var col=srgb_to_linear(max(c,vec3f(0.0)))*frame.sky_cloud_pd2.w;
+    col+=(sky_stars(d,col,foot)*(1.0-hidden)+aurora_sky(d)+low_light)*layer.transmission;
+    if(include_sun && frame.tex_slots.y==0u && frame.sky_sun.w>0.0) {
+        let disk=smoothstep(0.99955,0.9997,dot(d,sun));
+        col+=horizon_sun_source(frame.sun_color.rgb)*(disk*6.0*limb*layer.transmission);
     }
     return col;
 }
@@ -492,8 +496,8 @@ fn fs_cloud_weather(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     let uv = pos.xy / CLOUD_WEATHER_SIZE;
     let pd2 = frame.sky_cloud_pd2.xyz;
     let density = 2.0 * (frame.sky_sunlight.w - 0.25);
-    let n1 = cloud_noise(uv) - 0.5;
-    let detail = cloud_noise(uv * 8.0);
+    let n1 = cloud_noise(uv,0.0) - 0.5;
+    let detail = cloud_noise(uv * 8.0,0.0);
     let fine = n1 + (detail - 0.5) * pd2.z * 0.35;
     let wc0 = smoothstep(-0.05, 0.45, fine + density);
     // Two coverage channels (Haggstrom 2018): separate heaps from `wc0`, and
@@ -802,9 +806,22 @@ fn terrain_mix_weights(in: TerrainPbrOut, dx: vec3<f32>, dy: vec3<f32>, blend_dx
         // remainder. No height/noise threshold is applied to a paintmap.
         let slot = rec.flags.z;
         let loc = tex_loc.values[slot];
-        // Clamp each mip level at region edges; detail maps use repeat.
-        let uv = in.region_pos.xy / rec.mat_uv.xy;
-        var other = max(textureSampleGrad(tex_pages[texture_page_index(loc)], clamp_sampler, uv, loc & 0xffffu, dx.xy / rec.mat_uv.xy, dy.xy / rec.mat_uv.xy).rgb, vec3<f32>(0.0));
+        // Real terrain keeps clamped paint edges. Synthetic coast mirrors only
+        // outside axes: repeat would join unrelated opposite edges at the seam.
+        var uv = in.region_pos.xy / rec.mat_uv.xy;
+        var gx = dx.xy / rec.mat_uv.xy;
+        var gy = dy.xy / rec.mat_uv.xy;
+        if ((rec.flags.x & FLAG_RENDER_ONLY_TERRAIN) != 0u) {
+            let outside = vec2<bool>(uv.x < 0.0 || uv.x > 1.0, uv.y < 0.0 || uv.y > 1.0);
+            let period = uv - 2.0 * floor(uv * 0.5);
+            let reflected = 1.0 - abs(1.0 - period);
+            let direction = select(vec2<f32>(1.0), select(vec2<f32>(1.0), vec2<f32>(-1.0), period > vec2<f32>(1.0)), outside);
+            uv = select(uv, reflected, outside);
+            // Analytic gradients, not derivatives across the periodic fold.
+            gx *= direction;
+            gy *= direction;
+        }
+        var other = max(textureSampleGrad(tex_pages[texture_page_index(loc)], clamp_sampler, uv, loc & 0xffffu, gx, gy).rgb, vec3<f32>(0.0));
         other /= max(1.0, dot(other, vec3<f32>(1.0)));
         return vec4<f32>(max(0.0, 1.0 - dot(other, vec3<f32>(1.0))), other);
     }
@@ -940,38 +957,47 @@ fn terrain_color(in: TerrainOut) -> vec3<f32> {
         let p3 = vec3<f32>(0.42, 0.42, 0.44);
         albedo = srgb_to_linear(p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3) * 1.6;
     }
+    let n = normalize(in.normal);
+    let dx=dpdx(in.world_pos);let dy=dpdy(in.world_pos);
+    var receiving:f32;
+    // Terrain vertices already carry the continuous heightfield normal. Using
+    // a triangle derivative here makes the wet footprint jump at its diagonal.
+    let wash=shore_surface_sample(in.world_pos,n,&receiving);
     var wet=0.0;
-    if(water_fx_on(1024u)) {
+    if(water_fx_on(1024u) && receiving<1.0) {
+        // Preserve the original wet material underwater and outside a surveyed
+        // swash zone. On a live beach recent high water controls drying.
         let level=water_fx_bed(in.world_pos.xy).y;
-        wet=(1.0-smoothstep(0.05,0.45,in.world_pos.z-level))*smoothstep(-2.0,-0.1,in.world_pos.z-level);
+        wet=(1.0-receiving)*(1.0-smoothstep(0.05,0.45,in.world_pos.z-level))*smoothstep(-2.0,-0.1,in.world_pos.z-level);
         albedo*=1.0-wet*0.32;
     }
-    let n = normalize(in.normal);
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     let dist = distance(in.world_pos, frame.camera_pos.xyz);
     let sh = sun_shadow(in.world_pos, n, dist, in.clip.xy);
+    let cloud = cloud_direct_visibility(in.world_pos, frame.sun_dir.xyz);
     var wet_light=vec3<f32>(0.0);
     if(wet>0.0) {
         let l=normalize(frame.sun_dir.xyz);let half_vec=normalize(l+v);
         let nv=max(dot(n,v),0.001);let nl=max(dot(n,l),0.0);
         let fresnel=0.02037+0.97963*pow(1.0-nv,5.0);
         let glint=d_ggx(max(dot(n,half_vec),0.0),0.08)*v_smith(nv,nl,0.08)*nl*0.02;
-        wet_light=(sky_color(reflect(-v,n))*fresnel*0.25+frame.sun_color.rgb*sun_glass*min(glint,2.0)*select(sh, shadow_lift(sh), is_classic_sky()))*wet;
+        wet_light=(sky_color(reflect(-v,n))*fresnel*0.25+frame.sun_color.rgb*sun_glass*cloud*min(glint,2.0)*select(sh, shadow_lift(sh), is_classic_sky()))*wet;
     }
     if (is_classic_sky()) {
-        let a = ll_atmos(in.world_pos - frame.camera_pos.xyz);
+        let a = ll_surface_atmos(in.world_pos - frame.camera_pos.xyz);
         // (ll_classic_diffuse, its local lights kept aside for water_scene_lit;
         // a classic sky's `sh` is not lifted: `sun_shadow` leaves that to
         // `classic_shadowed`, so the caustics lift it here)
         let local = ll_local_diffuse(albedo, n, in.world_pos, in.clip.xy);
-        let hazed = ll_haze(ll_classic_sun_ambient(albedo, n, sh, in.clip.xy, a) * ll_final_scale() + local + wet_light + albedo*water_caustic_light(in.world_pos,n)*shadow_lift(sh), a);
+        let lit = ll_classic_sun_ambient(albedo, n, sh, cloud, in.clip.xy, a) * ll_final_scale() + local + wet_light + albedo*water_caustic_light(in.world_pos,n)*shadow_lift(sh)*cloud;
+        let hazed=ll_haze(shore_surface_color(lit,in.world_pos,n,v,sh*cloud,wash,dx,dy),a);
         var color=water_scene_lit(hazed,local*a.atten,in.world_pos);
-        if(water_fogs_source(in.world_pos)){color=apply_fog(color,in.world_pos);}
-        else{color=weather_fog(color,in.world_pos);}
+        color=apply_receiver_fog(color,in.world_pos,true);
         return light_tiles_checked(debug_view(color, in.world_pos, n, dist, in.clip.xy), in.world_pos, in.clip.xy);
     }
-    let col = shade_pbr(albedo, 0.0, mix(0.92,0.4,wet), 1.0, n, v, in.world_pos, sh, in.clip.xy, true) + wet_light + albedo*water_caustic_light(in.world_pos,n)*sh;
-    return light_tiles_checked(debug_view(apply_fog(water_scene_lit(col, shade_pbr_local, in.world_pos), in.world_pos), in.world_pos, n, dist, in.clip.xy), in.world_pos, in.clip.xy);
+    let col = shade_pbr(albedo, 0.0, mix(0.92,0.4,wet), 1.0, n, v, in.world_pos, sh, cloud, in.clip.xy, true) + wet_light + albedo*water_caustic_light(in.world_pos,n)*sh*cloud;
+    let washed=shore_surface_color(col,in.world_pos,n,v,sh*cloud,wash,dx,dy);
+    return light_tiles_checked(debug_view(apply_fog(water_scene_lit(washed, shade_pbr_local, in.world_pos), in.world_pos), in.world_pos, n, dist, in.clip.xy), in.world_pos, in.clip.xy);
 }
 
 fn terrain_pbr_shaded(in: TerrainPbrOut) -> Shaded {
@@ -980,6 +1006,8 @@ fn terrain_pbr_shaded(in: TerrainPbrOut) -> Shaded {
     let blend_dx = dpdx(vec2<f32>(in.comp, in.blend_noise));
     let blend_dy = dpdy(vec2<f32>(in.comp, in.blend_noise));
     let geo = normalize(in.normal);
+    let surface_dx=dpdx(in.world_pos);let surface_dy=dpdy(in.world_pos);
+    let wash=shore_surface_wash(in.world_pos,geo);
     let material = terrain_material(in, dx, dy, blend_dx, blend_dy, false, lin_clamp);
     surface_occlusion = normal_map_occlusion(geo, material.normal, in.world_pos, 1.0 / in.clip.w);
     screen_share = 1.0;
@@ -992,6 +1020,7 @@ fn terrain_pbr_shaded(in: TerrainPbrOut) -> Shaded {
         let v = normalize(frame.camera_pos.xyz - in.world_pos);
         let dist = distance(in.world_pos, frame.camera_pos.xyz);
         let sh = sun_shadow(in.world_pos, geo, dist, in.clip.xy);
+        let cloud=cloud_direct_visibility(in.world_pos,frame.sun_dir.xyz);
         let metal = clamp(material.orm.b, 0.0, 1.0);
         // pbrterrainF.glsl writes the material's ORM unchanged. Broadening its
         // roughness from normal derivatives washes out terrain relief.
@@ -1001,21 +1030,19 @@ fn terrain_pbr_shaded(in: TerrainPbrOut) -> Shaded {
         let emissive = select(material.emissive, vec3<f32>(0.0), deferred_emissive_off());
         var color: vec3<f32>;
         if (is_classic_sky()) {
-            let a = ll_atmos(in.world_pos - frame.camera_pos.xyz);
+            let a = ll_surface_atmos(in.world_pos - frame.camera_pos.xyz);
             let local = ll_classic_pbr_local(material.color.rgb, metal, rough, n, v, in.world_pos, in.clip.xy);
-            color = (ll_classic_pbr(material.color.rgb, metal, rough, ao, n, v, in.world_pos, sh, in.clip.xy, a)
+            color = (ll_classic_pbr(material.color.rgb, metal, rough, ao, n, v, in.world_pos, sh, cloud, in.clip.xy, a)
                 + emissive) * ll_final_scale() + local;
             // (the caustics lift the classic sky's shadow themselves, as above)
-            color = ll_haze(color + material.color.rgb * water_caustic_light(in.world_pos, n) * shadow_lift(sh), a);
-            if (water_fogs_source(in.world_pos)) {
-                color = apply_fog(water_scene_lit(color, (local + emissive * ll_final_scale()) * a.atten, in.world_pos), in.world_pos);
-            } else {
-                color = weather_fog(color, in.world_pos);
-            }
+            color += material.color.rgb * water_caustic_light(in.world_pos,n)*shadow_lift(sh)*cloud;
+            color = ll_haze(shore_surface_color(color,in.world_pos,geo,v,sh*cloud,wash,surface_dx,surface_dy),a);
+            color = apply_receiver_fog(water_scene_lit(color,(local+emissive*ll_final_scale())*a.atten,in.world_pos),in.world_pos,true);
         } else {
-            color = shade_pbr(material.color.rgb, metal, rough, ao, n, v, in.world_pos, sh, in.clip.xy, false) + emissive;
+            color = shade_pbr(material.color.rgb, metal, rough, ao, n, v, in.world_pos, sh, cloud, in.clip.xy, false) + emissive;
             let own = shade_pbr_local + emissive;
-            color += material.color.rgb * water_caustic_light(in.world_pos, n) * sh;
+            color += material.color.rgb * water_caustic_light(in.world_pos, n) * sh*cloud;
+            color=shore_surface_color(color,in.world_pos,geo,v,sh*cloud,wash,surface_dx,surface_dy);
             color = apply_fog(water_scene_lit(color, own, in.world_pos), in.world_pos);
         }
         color = debug_view(color, in.world_pos, n, dist, in.clip.xy);
@@ -1024,6 +1051,209 @@ fn terrain_pbr_shaded(in: TerrainPbrOut) -> Shaded {
         discard;
     }
     return out;
+}
+
+fn shore_face_normal(dx:vec3<f32>,dy:vec3<f32>,reference:vec3<f32>)->vec3<f32> {
+    let face=cross(dx,dy);
+    let n=face*inverseSqrt(max(dot(face,face),1e-20));
+    return select(-n,n,dot(n,reference)>=0.0);
+}
+
+struct ShoreResidue {
+    rock_foam:f32,
+    foam:f32, wetness:f32, sheen:f32, high_distance:f32, high_age:f32, art_width:f32, drainage_length:f32, offshore:vec2f,
+    art_beat:vec2f,
+}
+
+fn shore_surface_wash(pos:vec3<f32>,geo:vec3<f32>)->ShoreResidue {
+    var receiving:f32;
+    return shore_surface_sample(pos,geo,&receiving);
+}
+
+// Land-material ownership is stored per survey post. Interpolate the flag
+// on this plane so a partially surveyed terrace cannot expose a square
+// boundary in the underlying wet-ground darkening.
+fn shore_terrace_cover(q:vec2f,level:f32,side:i32)->f32 {
+    let pos=clamp(q-0.5,vec2f(0.0),vec2f(f32(side-1)));
+    let first=vec2i(floor(pos));let f=fract(pos);
+    var cover=0.0;var eligible=0.0;
+    for(var y=0i;y<2;y++){for(var x=0i;x<2;x++){
+        let c=min(first+vec2i(x,y),vec2i(side-1));
+        let post=textureLoad(water_ground,c+vec2i(0,65),0);
+        let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+        // A higher inland post has no legacy wet material above 45 cm.
+        // It cannot make the last part of a surveyed dry terrace wet again.
+        if(post.y==level && post.x-level>0.45){continue;}
+        eligible+=w;
+        if(post.y==level && (u32(post.w)&SHORE_NATIVE_DRY)!=0u){
+            let edge=f32(min(min(c.x,c.y),side-1-max(c.x,c.y)));
+            cover+=w*smoothstep(0.0,3.0,edge);
+        }
+    }}
+    return clamp(cover/max(eligible,1e-8),0.0,1.0);
+}
+
+// A rigid shore receiver can have a vertical side even when its top and
+// adjacent triangles seeded the chart. Reuse the incoming height history,
+// then require a newly exposed point on a face looking into the water.
+fn shore_rock_retention(coast:ShorewardWave,height:f32,slope:f32,face:vec3f)->vec3f {
+    let steep=smoothstep(0.34,0.75,slope);
+    let gradient=coast.distance_gradient;
+    let toward_sea=gradient/max(length(gradient),0.001);
+    // Connected waterline geometry provides the outward direction on a side
+    // face even where the broad bank normal is ninety degrees away.
+    let normal=mix(toward_sea,coast.corner.yz,coast.corner.x);
+    let facing=dot(face.xy,normal)/max(length(face.xy)*length(normal),0.0001);
+    let measured=smoothstep(0.30,0.86,coast.corner.x);
+    let terrain_range=1.0-smoothstep(0.8,3.0,abs(coast.distance));
+    let wall_range=1.0-smoothstep(6.0,8.0,abs(coast.distance));
+    let support=steep*max(smoothstep(0.12,0.55,length(gradient)),coast.corner.x)
+        *smoothstep(0.22,0.74,facing)*mix(terrain_range,wall_range,measured);
+    if(support<=0.0 || coast.weight.x<=0.0){return vec3f(0.0);}
+    // A measured wall intercepts the local wave at the rock itself. Move
+    // only the beach-domain test to the actual contact; phase, amplitude and
+    // attenuated water height still come from this point on the drawn wave.
+    var contact=coast;
+    contact.distance=mix(coast.distance,0.0,measured);
+    let history=shore_runup(contact,height,0.34);
+    let rms=0.0615*coast.strength*coast.weight.x*coast.transmission.x;
+    let reached=smoothstep(-0.001,0.005,history.high_mark-height);
+    let alive=(1.0-smoothstep(0.5,5.5,history.high_age))*smoothstep(0.0005,0.004,rms);
+    let recent=support*reached*alive*history.wetness*(1.0-history.coverage);
+    let above_sheet=height-coast.surface.x*coast.weight.x;
+    let rim=smoothstep(-0.002,0.012,above_sheet)*(1.0-smoothstep(0.020,0.095,above_sheet));
+    let bubbles=recent*rim*smoothstep(0.012,0.080,history.high_mark)*smoothstep(0.003,0.018,rms);
+    return vec3f(0.80*recent,recent,bubbles);
+}
+
+fn shore_surface_sample(pos:vec3<f32>,geo:vec3<f32>,receiving:ptr<function,f32>)->ShoreResidue {
+    var dry:ShoreResidue;
+    *receiving=0.0;
+    if(!water_fx_on(16384u) || dot(geo,geo)<0.50 || geo.z< -0.20){return dry;}
+    // The probe and planar captures keep a stable ground material. They
+    // must not bake the transient foam or consult the main-view cutout.
+    if(in_reflection_pass()){return dry;}
+    let area=textureLoad(water_ground,vec2<i32>(0,64),0);
+    let local=pos.xy-area.xy;
+    if(area.w<=0.0 || area.z<=0.0 || any(local<vec2<f32>(0.0)) || any(local>=vec2<f32>(area.z))){return dry;}
+    // Use the plane key of this region, including beyond the smaller contact
+    // bed. Never interpolate the water heights of neighbouring simulators.
+    let side=i32(textureDimensions(water_ground).x);
+    let q=local*(f32(side)/area.z);
+    let cell=vec2i(floor(q));
+    let local_cell=textureLoad(water_ground,cell+vec2<i32>(0,65),0);
+    let level=local_cell.y;
+    let height_above=pos.z-level;
+    let family=water_fx.wave_frame.macro_wave;
+    if(height_above<=-0.22 || height_above>max(0.45,0.72*family.state.y) || family.state.y<=0.0){return dry;}
+    if(water_excluded(pos)){return dry;}
+    let packed=u32(local_cell.w)&~SHORE_NATIVE_DRY;
+    let slope=length(geo.xy)/max(geo.z,0.005);
+    let land=smoothstep(-0.22,-0.025,height_above);
+    if(water_fx_on(1024u)){
+        *receiving=land*area.w*shore_terrace_cover(q,level,side)*(1.0-smoothstep(0.34,0.75,slope));
+    }
+    // A surveyed dry terrace can own the legacy wet band far beyond the
+    // 3x3 wave filter. It receives a water film only if a crest reaches it.
+    let nearest=64.0-f32(packed>>8u)/128.0;
+    // A missing nearest post can still have supported neighbors in the
+    // quadratic shore chart; let its continuous confidence determine residue.
+    if((packed&255u)>0u && (nearest>12.0 || nearest< -16.0)){return dry;}
+    let coast=shoreward_directed_chart(water_ground,area,pos.xy,level,family.state.xy,water_fx.caustic_center.z,shore_approach(family.rotations,family.state));
+    *receiving=max(*receiving,land*shore_wash_domain(coast,slope));
+    if(!water_fx_on(2u) && !water_fx_on(1024u)){return dry;}
+    let wash=shore_runup(coast,height_above,slope);
+    let rms=0.0615*coast.strength*coast.weight.x*coast.transmission.x;
+    let exposed=land*(1.0-wash.coverage);
+    let reached=smoothstep(-0.002,0.004,wash.high_mark-height_above);
+    let recent=reached*(1.0-smoothstep(1.0,6.0,wash.high_age))*wash.wetness;
+    var result:ShoreResidue;
+    result.wetness=land*wash.wetness;
+    if(family.state.x<0.0 && family.state.w>=1.0){return result;}
+    result.sheen=exposed*recent*smoothstep(0.00035,0.0026,rms);
+    result.foam=max(land*wash.foam,0.30*result.sheen);
+    result.high_distance=(wash.high_mark-height_above)/max(slope,0.022);
+    result.art_width=clamp(0.095+0.12*smoothstep(0.0015,0.019,rms)+0.42*rms/max(slope,0.032),0.095,0.52);
+    result.high_age=wash.high_age;
+    result.art_beat=shore_art_phase(coast.phase,wash.high_age);
+    // A broad, gentle beach holds ribbons along the last swash excursion.
+    // Its length comes from the previous measured crest above still water.
+    result.drainage_length=(1.0-smoothstep(0.035,0.105,slope))*
+        min(max(wash.high_mark,0.0)/max(slope,0.022),3.5);
+    result.offshore=coast.distance_gradient/max(length(coast.distance_gradient),0.001);
+    // The ocean has sole ownership of live water color, depth, normals and
+    // reflections. Opaque terrain and meshes contribute stranded residue only.
+    if(slope>0.34){
+        let rock=land*shore_rock_retention(coast,height_above,slope,geo);
+        if(water_fx_on(1024u)){
+            result.wetness=max(result.wetness,rock.x);
+            result.sheen=max(result.sheen,rock.y);
+        }
+        if(water_fx_on(2u)){result.rock_foam=rock.z;}
+    }
+    return result;
+}
+
+// Project small surviving pieces of the gathered lip at the previous turn.
+// The UV chart is glued to the bank while the water-side return pulls away.
+fn shore_deposit_coverage(pos:vec3f,wash:ShoreResidue,dx:vec2f,dy:vec2f)->f32 {
+    if(wash.foam<=0.001){return 0.0;}
+    // Fresh fragments keep their cores after run-up. The stored lifetime
+    // breaks them apart while the bank drains through the existing run-up history.
+    let age=0.32+0.45*smoothstep(0.0,5.5,wash.high_age);
+    let pieces=shore_stamped_film(pos.xy,wash.offshore,wash.high_distance,wash.art_width,age,false,dx,dy,wash.art_beat);
+    var cover=0.82*pieces;
+    if(wash.drainage_length>0.30){
+        // Only ground that was recently inundated can own these remnants.
+        // Keep their UVs on the bank while the active return moves downhill.
+        let drain_age=0.15+0.34*smoothstep(0.0,5.5,wash.high_age);
+        let ribbons=shore_stamped_film(pos.xy,wash.offshore,wash.high_distance-0.10*wash.art_width,
+            wash.art_width+wash.drainage_length,drain_age,true,dx,dy,wash.art_beat);
+        cover=max(cover,ribbons*smoothstep(0.30,1.0,wash.drainage_length));
+    }
+    return cover*sqrt(clamp(wash.foam,0.0,1.0));
+}
+
+// Drained sand retains its own lighting and material. Darken wet grains;
+// a spent strand stays on the ground after moving surface foam has left.
+fn shore_surface_color(base:vec3<f32>,pos:vec3<f32>,geo:vec3<f32>,view:vec3<f32>,shadow:f32,wash:ShoreResidue,dx:vec3<f32>,dy:vec3<f32>)->vec3<f32> {
+    let moisture=select(0.0,wash.wetness,water_fx_on(1024u));
+    var retained=moisture;
+    var sheen=wash.sheen;
+    var detail=vec4f(0.0);
+    if((moisture>0.001 && sheen>0.001) || wash.rock_foam>0.001){
+        let rock=1.0-smoothstep(0.80,0.95,geo.z);
+        if(rock<1.0){detail=(1.0-rock)*shore_film_detail(pos.xy,wash.offshore,dx.xy,dy.xy);}
+        if(rock>0.0){
+            // On a cliff the cross-shore texture coordinate follows gravity.
+            // Two fixed vertical charts avoid a seam at corners and keep
+            // islands of wet grains attached to the same point on the rock.
+            let across=smoothstep(-0.17,0.17,abs(geo.x)-abs(geo.y));
+            if(across<1.0){detail+=rock*(1.0-across)*shore_film_axis(pos.xz,dx.xz,dy.xz);}
+            if(across>0.0){detail+=rock*across*shore_film_axis(pos.yz,dx.yz,dy.yz);}
+        }
+        // The broad wet footprint comes from the past crest. Narrow drainage
+        // channels retain a little more liquid as the exposed rock or sand dries.
+        let drain=smoothstep(0.05,0.65,detail.g);
+        retained*=mix(1.0,0.63+0.59*detail.r+0.27*drain,sheen);
+        // Residual drops catch the sky along their menisci on draining ground.
+        let beads=smoothstep(0.04,0.65,detail.b);
+        sheen*=0.48+0.89*detail.r+0.72*drain+0.46*beads;
+    }
+    var damp=base*(1.0-0.24*retained);
+    if(water_fx_on(1024u) && sheen>0.001){
+        let nv=clamp(dot(geo,view),0.0,1.0);
+        let fresnel=0.0204+0.9796*pow(1.0-nv,5.0);
+        let sky=sky_color(reflect(-view,geo));
+        damp=mix(damp,sky,0.38*fresnel*sheen);
+    }
+    if(!water_fx_on(2u)){return damp;}
+    // Foam clings briefly in grain and rivulets on the vertical face.
+    // Its sampled detail stays on the rock while the actual crest withdraws.
+    let pockets=smoothstep(0.10,0.62,max(detail.g,0.80*detail.b))*mix(0.55,1.0,detail.r);
+    let lace=max(shore_deposit_coverage(pos,wash,dx.xy,dy.xy),0.78*wash.rock_foam*pockets);
+    if(lace<=0.0){return damp;}
+    return mix(damp,ocean_film_light(geo,0.0,view,shadow),lace);
 }
 
 @fragment
@@ -1044,7 +1274,8 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
 fn fs_terrain_g(in: TerrainOut) -> GOut {
     var o: GOut;
     o.color = vec4<f32>(terrain_color(in), 1.0);
-    o.gbuf = vec4<f32>(oct_encode(normalize(in.normal)), 1.0, 0.0);
+    let n=normalize(in.normal);
+    o.gbuf=vec4<f32>(oct_encode(n),1.0,0.0);
     return o;
 }
 
@@ -1151,38 +1382,94 @@ fn fs_terrain_depth_normal(in: TerrainPbrOut, @builtin(front_facing) front: bool
 // vertex uv holds the composition): classic and opaque PBR terrain.
 @fragment
 fn fs_terrain_pick(in: TerrainOut) -> @location(0) vec4<u32> {
+    if ((records[in.record].flags.x & FLAG_RENDER_ONLY_TERRAIN) != 0u) { discard; }
     return vec4<u32>(in.record + 1u, bitcast<u32>(in.clip.z), bitcast<u32>(in.uv.x), bitcast<u32>(in.uv.y));
 }
 
 // Masked PBR terrain: its holes are no targets.
 @fragment
 fn fs_terrain_pick_mask(in: TerrainPbrOut) -> @location(0) vec4<u32> {
+    if ((records[in.record].flags.x & FLAG_RENDER_ONLY_TERRAIN) != 0u) { discard; }
     terrain_depth_mask(in);
     return vec4<u32>(in.record + 1u, bitcast<u32>(in.clip.z), bitcast<u32>(in.uv.x), bitcast<u32>(in.uv.y));
 }
 
 // ----------------------------------------------------------------- water
 
+// Enabled only by the matching hardware/sample1 water pipeline. Portable,
+// classic and multisampled rendering retain the established derivative guard.
+override MATCHED_WATER_INTERFACE: bool = false;
+
 struct WaterOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
-    @location(1) level: f32,
+    // All vertices share one draw-plane height. Preserve its exact identity
+    // for conservative FFT influence selection; perspective interpolation can round.
+    @location(1) @interpolate(flat) level: f32,
+    @location(2) ocean_source_xy: vec3<f32>,
 };
+
+// Refined neighbors evaluate a shared edge at the lesser of their two tile
+// detail levels. Using the physical edge midpoint and its half-tile extent
+// gives both owners the same arithmetic as the camera crosses a cell face.
+// Edges against the ordinary grid always use the original coarse chord.
+fn ocean_refined_vertex(local:vec2f,parent:vec2f,tile:vec3f,eye:vec3f,edges:u32)->vec2f {
+    var d=abs(tile+vec3f(4.0,4.0,0.0)-eye);
+    if(local.x==0.0 || local.x==8.0){
+        if((edges & select(1u,2u,local.x==8.0))==0u){return parent;}
+        d.x=abs((tile.x+local.x)-eye.x)+4.0;
+    }
+    if(local.y==0.0 || local.y==8.0){
+        if((edges & select(4u,8u,local.y==8.0))==0u){return parent;}
+        d.y=abs((tile.y+local.y)-eye.y)+4.0;
+    }
+    return mix(parent,local,1.0-smoothstep(4.0,12.0,max(d.x,max(d.y,d.z))));
+}
 
 fn water_vertex(in: VsIn) -> WaterOut {
     let rec = records[in.instance];
+    let emergency_flat = (rec.flags.w & 262144u)!=0u;
     var wp = rec.model * vec4<f32>(in.pos, 1.0);
+    var source_xy = (rec.model * vec4<f32>(in.pos,1.0)).xy;
+    if(water_fx_on(2048u) && (rec.flags.w & 524288u)!=0u){
+        // Only an interior refined FFT tile carries this tag. Its model is
+        // translation-only and there is no exterior seam to remap.
+        let tile=rec.model[3].xyz;
+        source_xy=tile.xy+ocean_refined_vertex(in.pos.xy,in.uv,tile,frame.camera_pos.xyz,rec.flags.w>>20u);
+        wp=vec4<f32>(source_xy,wp.zw);
+    } else if(!emergency_flat && water_fx_on(2048u) && rec.flags.w!=0u){
+        if((rec.flags.w & 131072u)!=0u){
+            source_xy=reusable_outer_source(in.pos.xy,rec.mat_uv,rec.legacy.x);
+        } else if((rec.flags.w & 65536u)!=0u){
+            source_xy=reusable_near_source(source_xy,in.uv,rec.flags.w & 15u,rec.mat_uv,rec.legacy.x);
+        } else {
+            source_xy=ocean_seam_source(source_xy,in.uv,rec.flags.w & 15u);
+        }
+        wp=vec4<f32>(source_xy,wp.zw);
+    }
     var wave = vec3<f32>(0.0);
-    if(water_fx_on(1u) || water_fx_on(16u)){wave=water_fx_wave(wp.xy,wp.z);}
+    if(!water_fx_on(2048u) && (water_fx_on(1u) || water_fx_on(16u))){wave=water_fx_wave(wp.xy,wp.z);}
     // Huge void tiles cannot resolve waves. Fade their geometry to avoid aliasing.
     let tile = max(length(rec.model[0].xyz),length(rec.model[1].xyz));
     let geometry = 1.0-smoothstep(70.0,140.0,tile);
-    let near = 1.0-smoothstep(80.0,160.0,distance(wp.xyz,frame.camera_pos.xyz));
-    wp = vec4<f32>(wp.xyz+wave*geometry*near,1.0);
+    let near = select(1.0-smoothstep(80.0,160.0,distance(wp.xyz,frame.camera_pos.xyz)),1.0,water_fx_on(2048u));
+    if(emergency_flat){
+        // Diagnostic current-source coverage only: no FFT OR traditional geometry waves.
+    } else if(water_fx_on(2048u)){
+        let native_level=wp.z;
+        wp = vec4<f32>(wp.xyz+ocean_visible_displacement(wp.xy,native_level),1.0);
+        wp.z+=vessel_wave(wp.xy,native_level).z;
+        if((water_fx.counts.z & 3145728u)!=0u){
+            wp.z+=fft_local_wave(wp.xy,native_level,water_wake_sample(wp.xy,native_level),false).z;
+        }
+    } else {
+        wp = vec4<f32>(wp.xyz+wave*geometry*near,1.0);
+    }
     var out: WaterOut;
     out.clip = world_clip(wp.xyz);
     out.world_pos = wp.xyz;
     out.level = (rec.model * vec4<f32>(in.pos,1.0)).z;
+    out.ocean_source_xy=vec3<f32>(source_xy,geometry);
     return out;
 }
 
@@ -1212,11 +1499,24 @@ fn analytic_wave(p: vec2<f32>, t: f32) -> vec3<f32> {
     return normalize(vec3<f32>(-g.x, -g.y, 1.0));
 }
 
+// Atmospheric perspective over the FFT ocean. Each channel approaches one
+// EEP air-light radiance along a sightline as its transmittance falls.
+// Blending two different fog sources as a function of extinction created a
+// dark band at intermediate densities. The world-space transmission is
+// already computed for the surface lighting and is independent of camera roll/pitch.
+fn ocean_air_haze(surface: vec3<f32>, view_dir: vec3<f32>, transmission: vec3<f32>) -> vec3<f32> {
+    if (all(transmission == vec3<f32>(1.0))) { return surface; }
+    return mix(sky_color(view_dir), surface, transmission);
+}
+
 // Reuse opaque depth/color: no second scene render or GPU/CPU synchronization.
 // The water fog a point of the scene copy already holds (apply_fog).
 fn water_source_fog(source:vec3<f32>)->WaterFog {
-    if(!water_fogs_source(source)){return WaterFog(vec3<f32>(0.0),vec3<f32>(1.0));}
-    return water_fog_view(source-frame.camera_pos.xyz,water_source_density());
+    if(!water_fogs_source(source) && (!water_fx_on(2048u) || frame.curvature.w>0.5)){return WaterFog(vec3<f32>(0.0),vec3<f32>(1.0));}
+    let column=water_receiver_column(source);
+    var previous=WaterFog(vec3f(0.0),vec3f(1.0));
+    if(column.y<1.0){previous=water_fog_view(source-frame.camera_pos.xyz,water_source_density());}
+    return water_receiver_fog(source,frame.water_normal.w,column,previous,is_classic_sky());
 }
 
 // Rays cover the same 200 m at every quality, with finer steps at high quality.
@@ -1324,6 +1624,46 @@ fn water_exterior(surface:vec3<f32>,direction:vec3<f32>)->vec4<f32> {
     return vec4<f32>(textureSampleLevel(water_air_color,lin_clamp,uv,0.0).rgb,smoothstep(0.0,0.025,edge));
 }
 
+// Air entrained below a breaker scatters incident light back through water.
+// Tint it with the region water and light it from the local sky and sun.
+fn ocean_plume_light(shadow:f32)->vec3<f32>{
+    let fog_color=max(frame.water_fog.rgb,vec3<f32>(0.0));
+    let peak=max(0.1,max(fog_color.r,max(fog_color.g,fog_color.b)));
+    let tint=mix(vec3<f32>(0.74,0.92,0.94),fog_color/peak,0.32);
+    return tint*(frame.sky_horizon.rgb*0.52+frame.sun_color.rgb*max(frame.sun_dir.z,0.0)*shadow*0.24);
+}
+
+fn ocean_film_light(normal:vec3<f32>,relief:f32,view:vec3<f32>,shadow:f32)->vec3<f32>{
+    let light=frame.sun_dir.xyz;
+    // The finite difference of the authored film adds relief along the
+    // incident light. A broad lobe replaces the narrow clear-water highlight.
+    let diffuse=clamp(dot(normal,light)+relief,0.0,1.0);
+    let halfway=view+light;
+    let nh=clamp(dot(normal,halfway)*inverseSqrt(max(dot(halfway,halfway),0.0001)),0.0,1.0);
+    let sheen=pow(nh,12.0)*0.14*max(light.z,0.0);
+    if(is_classic_sky()){
+        let lit=(frame.sky_horizon.rgb*0.42+frame.sun_color.rgb*(0.65*diffuse+sheen)*shadow)*0.90;
+        let peak=max(lit.r,max(lit.g,lit.b));
+        return lit/max(1.0,peak/1.15);
+    }
+    return (frame.sky_horizon.rgb*0.40+frame.sun_color.rgb*(diffuse/PI+sheen)*shadow)*0.90;
+}
+
+// Fresh vessel foam scatters light from the sky dome as well as from the
+// shadowed directional source. The wet bubble caps have a broad, weak sheen.
+fn vessel_film_light(normal:vec3<f32>,relief:f32,view:vec3<f32>,shadow:f32)->vec3<f32>{
+    let light=frame.sun_dir.xyz;
+    let dome=mix(frame.sky_horizon.rgb,frame.sky_zenith.rgb,0.68*clamp(normal.z,0.0,1.0));
+    let incidence=clamp(dot(normal,light)+relief,0.0,1.0);
+    let halfway=view+light;
+    let nh=clamp(dot(normal,halfway)*inverseSqrt(max(dot(halfway,halfway),0.0001)),0.0,1.0);
+    let sheen=0.035*pow(nh,10.0)*max(light.z,0.0);
+    let direct=incidence*select(1.0/PI,0.65,is_classic_sky())+sheen;
+    let lit=0.75*(dome+frame.sun_color.rgb*(direct*shadow));
+    if(is_classic_sky()){return lit/max(1.0,max(lit.r,max(lit.g,lit.b))/1.15);}
+    return lit;
+}
+
 fn water_dielectric(cos_i:f32)->f32 {
     let eta=1.333;
     let sin_t2=eta*eta*(1.0-cos_i*cos_i);
@@ -1334,8 +1674,16 @@ fn water_dielectric(cos_i:f32)->f32 {
     return (rs*rs+rp*rp)*0.5;
 }
 
-fn water_underside(surface:vec3<f32>,level:f32,incident:vec3<f32>,normal:vec3<f32>)->vec3<f32> {
+fn water_underside(surface:vec3<f32>,level:f32,incident:vec3<f32>,normal:vec3<f32>,breaker:vec3<f32>,cloud:f32)->vec3<f32> {
     let fog=water_fog_segment(surface-frame.camera_pos.xyz,frame.water_normal.w,max(camera_water_level()-frame.camera_pos.z,0.0),0.0);
+    // From below, both film and entrained air lie between the eye and the
+    // sky window. Composite at the interface, then apply the eye-to-water fog.
+    let obscured=1.0-(1.0-0.70*breaker.x)*(1.0-breaker.y);
+    let whitewater=ocean_plume_light(0.65*cloud);
+    var reflected=frame.water_fog.rgb;
+    var reflectance=0.0;
+    var sky_ray_dir=incident;
+    var air_hit=vec4<f32>(0.0);
     if(!water_fx_on(512u)) {
         // The disabled/master-off path keeps inexpensive baseline transparency.
         let clip=world_clip(surface);
@@ -1344,35 +1692,37 @@ fn water_underside(surface:vec3<f32>,level:f32,incident:vec3<f32>,normal:vec3<f3
         var distorted=clamp(uv+normal.xy*0.008,vec2<f32>(0.001),vec2<f32>(0.999));
         var depth=scene_depth_at(distorted);
         if(depth>0.0 && world_from_depth(distorted,depth).z<level-0.04){distorted=uv;depth=scene_depth_at(uv);}
-        var color=sky_full(incident);
         if(depth>0.0) {
             let source=world_from_depth(distorted,depth);
             let source_fog=water_source_fog(source);
             let sampled=textureSampleLevel(scene_tex,lin_clamp,distorted,0.0).rgb;
-            color=max(sampled-source_fog.color,vec3<f32>(0.0))/max(source_fog.transmission,vec3<f32>(0.05));
+            air_hit=vec4<f32>(max(sampled-source_fog.color,vec3<f32>(0.0))/max(source_fog.transmission,vec3<f32>(0.05)),1.0);
         }
-        return color*fog.transmission+fog.color;
+    } else {
+        reflectance=water_dielectric(clamp(dot(-normal,-incident),0.0,1.0));
+        if(reflectance<1.0) {
+            sky_ray_dir=refract(incident,-normal,1.333);
+            if(frame.water_air.x>0.5){air_hit=water_exterior(surface,sky_ray_dir);}
+            else {air_hit=water_scene_ray(surface+sky_ray_dir*0.025,sky_ray_dir,level,true);}
+        }
+        if(reflectance>0.04) {
+            let direction=reflect(incident,normal);
+            reflected=water_bottom_reflection(surface,direction,level);
+            let hit=water_scene_ray(surface+direction*0.025,direction,level,false);
+            reflected=mix(reflected,hit.rgb,hit.a);
+        }
     }
-    let eta=1.333;
-    let cos_i=clamp(dot(-normal,-incident),0.0,1.0);
-    var reflected=frame.water_fog.rgb;
-    var transmitted=vec3<f32>(0.0);
-    let reflectance=water_dielectric(cos_i);
-    if(reflectance<1.0) {
-        let direction=refract(incident,-normal,eta);
-        transmitted=sky_full(direction);
-        var hit=vec4<f32>(0.0);
-        if(frame.water_air.x>0.5){hit=water_exterior(surface,direction);}
-        else {hit=water_scene_ray(surface+direction*0.025,direction,level,true);}
-        transmitted=mix(transmitted,hit.rgb,hit.a);
-    }
-    if(reflectance>0.04) {
-        let direction=reflect(incident,normal);
-        reflected=water_bottom_reflection(surface,direction,level);
-        let hit=water_scene_ray(surface+direction*0.025,direction,level,false);
-        reflected=mix(reflected,hit.rgb,hit.a);
-    }
-    return mix(transmitted,reflected,reflectance)*fog.transmission+fog.color;
+    // Both optical paths see the same sky through the interface. Evaluate the
+    // cloud layer once, only for the portion outside the above-water capture.
+    var transmitted=air_hit.rgb;
+    if(reflectance<1.0 && air_hit.a<1.0) { transmitted=mix(sky_full(sky_ray_dir),air_hit.rgb,air_hit.a); }
+    return mix(mix(transmitted,reflected,reflectance),whitewater,obscured)*fog.transmission+fog.color;
+}
+
+fn ocean_overlay_sample(slot:u32,uv:vec2f,scale:vec2f,dx:vec2f,dy:vec2f)->vec3f {
+    let loc=tex_loc.values[slot];
+    let sample=textureSampleGrad(tex_pages[texture_page_index(loc)],tex_sampler,uv,loc & 0xffffu,dx*scale,dy*scale);
+    return sample.xyz*2.0-1.0;
 }
 
 // A unit vector, or straight up when `v` has no length: a normal scale of
@@ -1382,6 +1732,292 @@ fn water_unit(v: vec3<f32>) -> vec3<f32> {
     let l = length(v);
     if (!(l > 1e-6)) { return vec3<f32>(0.0, 0.0, 1.0); }
     return v / l;
+}
+
+// Reproject a short reflected ray into the planar capture to resolve nearby
+// opaque geometry. A miss leaves the original filtered reflection intact.
+fn ocean_planar_project(clip: vec4<f32>) -> vec3<f32> {
+    if (!(clip.w > 0.001)) {
+        return vec3<f32>(0.0, 0.0, -1.0);
+    }
+    return vec3<f32>(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, clip.z / clip.w);
+}
+
+fn ocean_planar_inside(point: vec3<f32>) -> bool {
+    return all(point >= vec3<f32>(0.0)) && all(point <= vec3<f32>(1.0));
+}
+
+fn ocean_planar_unproject(inverse_vp: mat4x4<f32>, uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let point = inverse_vp * vec4<f32>(ndc, depth, 1.0);
+    return point.xyz / max(point.w, 1e-8);
+}
+
+fn ocean_planar_depth_at(depth: texture_depth_2d, uv: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(depth));
+    let pixel = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
+    return textureLoad(depth, pixel, 0);
+}
+
+// A depth discontinuity is evidence of a blocker only if the light ray from
+// this water point reaches the measured surface. Solve for travel at a real
+// depth, then verify that surface at the reprojected intersection. This works
+// for either camera and rejects reeds between the camera and the receiver.
+fn ocean_light_blocker(depth: texture_depth_2d, linear: sampler, start: vec4<f32>,
+                       delta: vec4<f32>, seed: f32) -> f32 {
+    let sample_clip = start + seed * delta;
+    let sample_point = ocean_planar_project(sample_clip);
+    if (!ocean_planar_inside(sample_point)) { return 0.0; }
+    let seeds = textureGather(depth, linear, sample_point.xy);
+    if (all(seeds == vec4<f32>(0.0))) { return 0.0; }
+    let rate = delta.z - seeds * delta.w;
+    let t = (seeds * start.w - start.z) / select(vec4<f32>(1.0), rate, abs(rate) > vec4<f32>(1e-11));
+    let valid = (seeds > vec4<f32>(0.0)) & (abs(rate) > vec4<f32>(1e-11)) & (t > vec4<f32>(0.03));
+    if (!any(valid)) { return 0.0; }
+    let candidates = select(vec4<f32>(1e20), t, valid);
+    let travel = min(min(candidates.x, candidates.y), min(candidates.z, candidates.w));
+    let hit_clip = start + travel * delta;
+    let hit = ocean_planar_project(hit_clip);
+    if (!ocean_planar_inside(hit)) { return 0.0; }
+    let depths = textureGather(depth, linear, hit.xy).wzxy;
+    let same_face = select(vec4<f32>(0.0), vec4<f32>(1.0),
+                           (depths > vec4<f32>(0.0)) & (abs(depths - hit.z) <= vec4<f32>(max(1e-9, 0.001 * hit.z))));
+    let frac = fract(hit.xy * vec2<f32>(textureDimensions(depth)) - 0.5);
+    let coverage = mix(mix(same_face.x, same_face.y, frac.x), mix(same_face.z, same_face.w, frac.x), frac.y);
+    if (coverage > 0.0) { return coverage; }
+
+    // A sloping roof has different measured depths at the seed and candidate.
+    // Fit their projected plane along this ray and verify the actual face;
+    // disjoint silhouettes or an empty texel do not support an intersection.
+    let second = ocean_planar_depth_at(depth, hit.xy);
+    if (second <= 0.0) { return 0.0; }
+    let stored = hit_clip.z / hit_clip.w;
+    let residual0 = stored * sample_clip.w - sample_clip.z;
+    let residual1 = second * hit_clip.w - hit_clip.z;
+    if (abs(residual1 - residual0) < 1e-8) { return 0.0; }
+    let crossing = seed - (travel - seed) * residual0 / (residual1 - residual0);
+    if (crossing <= 0.03) { return 0.0; }
+    let point = ocean_planar_project(start + crossing * delta);
+    if (!ocean_planar_inside(point)) { return 0.0; }
+    let plane_hit = ocean_planar_surface_hit(depth, start, delta, point.xy, ocean_planar_depth_at(depth, point.xy));
+    return select(0.0, 1.0, plane_hit.w > 0.0);
+}
+
+// Open sky takes four depth gathers. A confirmed opaque hit terminates early.
+// A shadow map supplies visibility beyond the capture and between samples.
+fn ocean_light_visibility(depth: texture_depth_2d, linear: sampler, vp: mat4x4<f32>,
+                          origin: vec3<f32>, direction: vec3<f32>) -> f32 {
+    let start = vp * vec4<f32>(origin, 1.0);
+    let delta = vp * vec4<f32>(direction, 0.0);
+    let span = max(32.0, abs(start.w));
+    let taps = array<f32, 4>(0.25, 8.0, span, max(4096.0, 16.0 * span));
+    var blocked = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        blocked = max(blocked, ocean_light_blocker(depth, linear, start, delta, taps[i]));
+        if (blocked >= 1.0) { break; }
+    }
+    return 1.0 - blocked;
+}
+
+// Weight the four real surfaces at the footprint. Interpolating the depths
+// themselves would invent a surface across a silhouette. The two candidate
+// footprints limit the search to water with a plausible nearby reflector.
+fn ocean_planar_candidate(depth: texture_depth_2d, linear: sampler, inverse_vp: mat4x4<f32>,
+                          uv: vec2<f32>, origin: vec3<f32>) -> f32 {
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return 0.0;
+    }
+    // Swizzle gather order to row-major: top left, top right, bottom left, bottom right.
+    let depths = textureGather(depth, linear, uv).wzxy;
+    if (all(depths == vec4<f32>(0.0))) {
+        return 0.0;
+    }
+    let size = vec2<i32>(textureDimensions(depth));
+    let texel = uv * vec2<f32>(size) - 0.5;
+    let base = vec2<i32>(floor(texel));
+    let fraction = fract(texel);
+    var coverage = 0.0;
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let pixel = base + vec2<i32>(x, y);
+            let stored = depths[2 * y + x];
+            if (stored <= 0.0 || any(pixel < vec2<i32>(0)) || any(pixel >= size)) {
+                continue;
+            }
+            let center = (vec2<f32>(pixel) + 0.5) / vec2<f32>(size);
+            let hit = ocean_planar_unproject(inverse_vp, center, stored);
+            let weights = select(1.0 - fraction, fraction, vec2<bool>(x == 1, y == 1));
+            coverage += weights.x * weights.y * (1.0 - smoothstep(24.0, 32.0, distance(hit, origin)));
+        }
+    }
+    return coverage;
+}
+
+// At grazing incidence the constant depth of one texel can move a crossing
+// to the texel edge. A triangle's projected depth is affine in screen XY.
+// Fit that plane only if both sides of both axes support the same gradient.
+// This runs only on ambiguous crossings, after point depth fails its residual.
+fn ocean_planar_surface_hit(depth: texture_depth_2d, start: vec4<f32>, delta: vec4<f32>,
+                            uv: vec2<f32>, center_depth: f32) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(depth));
+    let pixel = vec2<i32>(uv * vec2<f32>(size));
+    if (any(pixel <= vec2<i32>(0)) || any(pixel >= size - 1) || center_depth <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let x = vec2<i32>(1, 0);
+    let y = vec2<i32>(0, 1);
+    let negative = vec2<f32>(textureLoad(depth, pixel - x, 0), textureLoad(depth, pixel - y, 0));
+    let positive = vec2<f32>(textureLoad(depth, pixel + x, 0), textureLoad(depth, pixel + y, 0));
+    let left_slope = center_depth - negative;
+    let right_slope = positive - center_depth;
+    let epsilon = max(1e-10, center_depth * 8e-6);
+    let max_error = epsilon + 0.02 * max(abs(left_slope), abs(right_slope));
+    if (any(min(negative, positive) <= vec2<f32>(0.0)) || any(abs(left_slope - right_slope) > max_error)) {
+        return vec4<f32>(0.0);
+    }
+
+    let slope = 0.5 * (positive - negative);
+    let slope_uv = slope * vec2<f32>(size);
+    let center = (vec2<f32>(pixel) + 0.5) / vec2<f32>(size);
+    let intercept = center_depth + dot(slope_uv, 0.5 - center);
+    // depth = clip.z / clip.w. Multiplying the affine raster equation by w
+    // gives a plane in homogeneous coordinates; its front has positive sign.
+    let plane = vec4<f32>(-0.5 * slope_uv.x, 0.5 * slope_uv.y, 1.0, -intercept);
+    let rate = dot(plane, delta);
+    if (rate >= -1e-10) {
+        return vec4<f32>(0.0);
+    }
+    let travel = -dot(plane, start) / rate;
+    if (travel < 0.03 || travel >= 32.0) {
+        return vec4<f32>(0.0);
+    }
+
+    let projected = ocean_planar_project(start + delta * travel);
+    let offset = (projected.xy - center) * vec2<f32>(size);
+    if (!ocean_planar_inside(projected) || any(abs(offset) > vec2<f32>(1.5))) {
+        return vec4<f32>(0.0);
+    }
+    // The intersection can move into an adjacent or diagonal texel. Verify
+    // that this texel's measured center also belongs to the fitted surface.
+    let hit_texel = clamp(vec2<i32>(projected.xy * vec2<f32>(size)), vec2<i32>(0), size - 1);
+    let stored = textureLoad(depth, hit_texel, 0);
+    let expected = center_depth + dot(slope, vec2<f32>(hit_texel - pixel));
+    if (stored <= 0.0 || abs(stored - expected) > epsilon + 0.02 * abs(expected - center_depth)) {
+        return vec4<f32>(0.0);
+    }
+    let target_center = (vec2<f32>(hit_texel) + 0.5) / vec2<f32>(size);
+    let surface_depth = stored + dot(slope_uv, projected.xy - target_center);
+    return vec4<f32>(projected.xy, surface_depth, travel);
+}
+
+// Return the hit UV, its confidence, and the finite-distance angular footprint scale.
+fn ocean_planar_local_hit(depth: texture_depth_2d, linear: sampler, vp: mat4x4<f32>, inverse_vp: mat4x4<f32>,
+                          origin: vec3<f32>, direction: vec3<f32>, bent_uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(depth));
+    let start = vp * vec4<f32>(origin, 1.0);
+    let delta = vp * vec4<f32>(direction, 0.0);
+    let flat = ocean_planar_project(start);
+    if (any(size <= vec2<f32>(1.0)) || !ocean_planar_inside(flat)) {
+        return vec4<f32>(0.0);
+    }
+    var admission = ocean_planar_candidate(depth, linear, inverse_vp, flat.xy, origin);
+    if (admission < 1.0 && any(bent_uv != flat.xy)) {
+        admission = max(admission, ocean_planar_candidate(depth, linear, inverse_vp, bent_uv, origin));
+    }
+    if (admission <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+
+    var previous = 0.03;
+    let first = ocean_planar_project(start + delta * previous);
+    if (!ocean_planar_inside(first)) {
+        return vec4<f32>(0.0);
+    }
+    var was_in_front = ocean_planar_depth_at(depth, first.xy) <= first.z;
+    // Quadratic spacing devotes most samples to nearby rock faces and hulls.
+    for (var step = 1u; step <= 14u; step++) {
+        let fraction = f32(step) / 14.0;
+        let travel = 0.03 + 31.97 * fraction * fraction;
+        let projected = ocean_planar_project(start + delta * travel);
+        if (!ocean_planar_inside(projected)) {
+            break;
+        }
+        let crossed = ocean_planar_depth_at(depth, projected.xy) > projected.z;
+        if (crossed && was_in_front) {
+            var near_t = previous;
+            var far_t = travel;
+            for (var refine = 0u; refine < 6u; refine++) {
+                let mid = 0.5 * (near_t + far_t);
+                let point = ocean_planar_project(start + delta * mid);
+                if (ocean_planar_depth_at(depth, point.xy) > point.z) {
+                    far_t = mid;
+                } else {
+                    near_t = mid;
+                }
+            }
+            var point = ocean_planar_project(start + delta * far_t);
+            let far_depth = ocean_planar_depth_at(depth, point.xy);
+            // Intersect the last texel's projected depth within the bracket.
+            // A fixed step alone can miss a real surface at high resolution.
+            let denominator = far_depth * delta.w - delta.z;
+            if (abs(denominator) > 1e-10) {
+                far_t = clamp((start.z - far_depth * start.w) / denominator, near_t, far_t);
+                point = ocean_planar_project(start + delta * far_t);
+            }
+            let hit_depth = ocean_planar_depth_at(depth, point.xy);
+            if (hit_depth > 0.0) {
+                var hit = ocean_planar_unproject(inverse_vp, point.xy, hit_depth);
+                let pixel_x = ocean_planar_unproject(inverse_vp, point.xy + vec2<f32>(1.0 / size.x, 0.0), hit_depth);
+                let pixel_y = ocean_planar_unproject(inverse_vp, point.xy + vec2<f32>(0.0, 1.0 / size.y), hit_depth);
+                // An abrupt jump at a silhouette is not a ray/face intersection.
+                // Accept a residual of up to two capture pixels, bounded in metres.
+                let tolerance = clamp(2.0 * max(distance(hit, pixel_x), distance(hit, pixel_y)), 0.015, 0.18);
+                var residual = distance(hit, origin + direction * far_t);
+                if (residual > 0.5 * tolerance) {
+                    let refined = ocean_planar_surface_hit(depth, start, delta, point.xy, hit_depth);
+                    if (refined.w > 0.0) {
+                        point = refined.xyz;
+                        far_t = refined.w;
+                        hit = ocean_planar_unproject(inverse_vp, point.xy, point.z);
+                        residual = distance(hit, origin + direction * far_t);
+                    }
+                }
+                let edge = min(point.xy, 1.0 - point.xy) * size;
+                let confidence = admission * (1.0 - smoothstep(24.0, 32.0, far_t))
+                    * (1.0 - smoothstep(0.5 * tolerance, tolerance, residual))
+                    * smoothstep(0.0, 2.0, min(edge.x, edge.y));
+                if (confidence > 0.0) {
+                    // The cone starts at the reflecting wave, so a nearby wall
+                    // spreads across fewer capture pixels than distant sky.
+                    let cone_scale = clamp(abs(far_t * delta.w) / (start.w + far_t * delta.w), 0.0, 1.0);
+                    return vec4<f32>(point.xy, confidence, cone_scale);
+                }
+            }
+        }
+        previous = travel;
+        was_in_front = !crossed;
+    }
+    return vec4<f32>(0.0);
+}
+
+fn ocean_planar_resolve(surface: vec3<f32>, level: f32, ray: vec3<f32>, bent_uv: vec2<f32>) -> vec4<f32> {
+    // The capture belongs to one nominal plane. A neighbouring region may
+    // have chosen a different water level.
+    if (abs(level - frame.params.y) > 0.001) {
+        return vec4<f32>(0.0);
+    }
+    return ocean_planar_local_hit(water_refl_depth, lin_clamp, frame.water_refl_vp, frame.water_refl_inv_vp, surface, ray, bent_uv);
+}
+
+// Fraction of this bilinear footprint actually covered by reflected geometry.
+// Cleared reverse depth is sky. Never interpolate the depths themselves.
+fn ocean_reflector_coverage(uv:vec2<f32>,level:f32)->f32 {
+    let size=vec2<f32>(textureDimensions(water_refl_depth));
+    if(any(size<=vec2<f32>(1.0)) || abs(level-frame.params.y)>0.001){return 0.0;}
+    let depths=textureGather(water_refl_depth,lin_clamp,uv).wzxy;
+    let mask=select(vec4<f32>(0.0),vec4<f32>(1.0),depths>vec4<f32>(0.0));
+    let f=fract(uv*size-0.5);
+    return mix(mix(mask.x,mask.y,f.x),mix(mask.z,mask.w,f.x),f.y);
 }
 
 // pbrPunctual (deferredUtil.glsl) for the water: metallic 1, so no diffuse;
@@ -1403,11 +2039,447 @@ fn legacy_water_punctual(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f3
     return clamp(nl * (f * g * d / (4.0 * nl * nv)), vec3<f32>(0.0), vec3<f32>(10.0));
 }
 
-// The sun glint under which its shadow is not looked up (water_pixel):
-// 1 / 255 / 1000 of the white the surface is capped at.
-const WATER_GLINT_FLOOR: f32 = 0.0000039;
+// Refraction distance at the sampled screen ray. A dry face may be farther
+// from the camera than the original water pixel and still be in front of the
+// interface on its own ray. Account for the local wave height at the receiver.
+fn ocean_refraction_path(surface:vec3<f32>, source:vec3<f32>, eye:vec3<f32>, interface_key:f32, clip_w:f32)->f32 {
+    let delta=source-eye;
+    let length_ray=length(delta);
+    if(interface_key>0.0 && clip_w>0.001){
+        // The interface stores 1/(1+clip.w), independently of reverse-Z.
+        return (clip_w-(1.0/interface_key-1.0))*(length_ray/clip_w);
+    }
+    let descent=-delta.z/max(length_ray,1e-6);
+    if(descent>0.02){return (surface.z-source.z)/descent;}
+    // Near the horizon, intersecting a horizontal plane is ill-conditioned.
+    // Keep the original range guard for rays through steep visible wave faces.
+    return length_ray-distance(surface,eye);
+}
+fn ocean_refraction_receiver_path(uv:vec2<f32>,surface:vec3<f32>,source:vec3<f32>)->f32 {
+    // Only the single-sample matched prepass uses the same displaced
+    // geometry as this water draw. MSAA, exclusions and missing interfaces
+    // use the local receiver height. No geometry is rendered again.
+    if(MATCHED_WATER_INTERFACE){
+        let size=vec2<i32>(textureDimensions(water_interface));
+        let pixel=clamp(vec2<i32>(uv*vec2<f32>(size)),vec2<i32>(0),size-1);
+        let interface_key=textureLoad(water_interface,pixel,0);
+        if(interface_key>0.0 && textureLoad(water_exclusion_mask,pixel,0).r>=0.5){
+            let clip_w=world_clip(source).w;
+            return ocean_refraction_path(surface,source,frame.camera_pos.xyz,interface_key,clip_w);
+        }
+    }
+    return ocean_refraction_path(surface,source,frame.camera_pos.xyz,0.0,0.0);
+}
+fn ocean_refraction_warp(path:f32)->f32 {
+    let wet=max(path,0.0);
+    return min(wet*0.018,0.16)*min(wet,1.0);
+}
+
+// Match the color footprint to the point depth used to reconstruct the
+// refracted receiver. A hardware bilinear lookup alone includes the dry hull
+// or distant bed across a silhouette and applies the centre depth's fog to it.
+fn ocean_refraction_color(uv:vec2<f32>,depth:f32)->vec3<f32> {
+    let depths=textureGather(depth_tex,lin_clamp,uv).wzxy;
+    let tol=max(1e-7,0.025*depth);
+    let same=abs(depths-vec4<f32>(depth))<=vec4<f32>(tol);
+    if(all(same)){return textureSampleLevel(scene_tex,lin_clamp,uv,0.0).rgb;}
+    let size=vec2<i32>(textureDimensions(scene_tex));
+    let pixel=uv*vec2<f32>(size)-0.5;
+    let cell=vec2<i32>(floor(pixel));
+    let f=fract(pixel);
+    let w=vec4<f32>((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y);
+    let valid=select(vec4<f32>(0.0),w,same);
+    let hi=size-1;
+    let offsets=array<vec2<i32>,4>(vec2<i32>(0,0),vec2<i32>(1,0),vec2<i32>(0,1),vec2<i32>(1,1));
+    var sum=vec3<f32>(0.0);
+    for(var i=0u;i<4u;i++){
+        if(valid[i]>0.0){sum+=textureLoad(scene_tex,clamp(cell+offsets[i],vec2<i32>(0),hi),0).rgb*valid[i];}
+    }
+    return sum/max(dot(valid,vec4<f32>(1.0)),1e-6);
+}
+
+// Vertical metres to the undistorted depth sample, not coarse bathymetry or
+// distorted depth across a foreground silhouette. Legacy water is unchanged.
+fn water_planar_shore_weight(depth:f32,enhanced:bool)->f32 {
+    return select(1.0,smoothstep(0.02,0.60,depth),enhanced);
+}
+// Limited offline glint experiment, not a complete ocean variance BRDF.
+// Cubic-reconstructed short/long micro traces, amplitude1, settled endpoints.
+// The correlated full/subset fields are counted once. Isotropic trace omits chop
+// coupling and anisotropy; k=.004 is a bounded numerical fit, not energy conservation.
+fn ocean_compare_glint_params(mode:f32,source_fp:f32,amplitude:f32,blend:f32,eep_blur:f32)->vec2<f32> {
+    if((mode!=3.0 && mode!=5.0) || !(source_fp>=0.0) || !(amplitude>0.0 && amplitude<=2.0)
+        || (blend!=0.0 && blend!=1.0) || !(eep_blur>=0.0 && eep_blur<=1.0)){return vec2<f32>(0.0);}
+    let a=1.0-smoothstep(0.225,0.45,source_fp);
+    let b=a+(1.0-a)*(1.0-smoothstep(0.5,1.0,source_fp));
+    let missing=ocean_missing_micro_trace(amplitude, a, b);
+    // Continuous identity at zero amplitude/omitted variance, including k=0 control.
+    let weight=clamp(missing/(MICRO_SLOPE_TRACE.x+MICRO_SLOPE_TRACE.y),0.0,1.0);
+    let r0=clamp(clamp(eep_blur,0.02,1.0)*0.65,0.035,0.25);
+    let k=select(0.004,0.0,mode==5.0);
+    return vec2<f32>(clamp(sqrt(sqrt(r0*r0*r0*r0+k*missing)),0.035,0.25),weight);
+}
+// Ensemble estimate for the cubic-reconstructed short and long micro bands
+// at unit amplitude. The long wave subset is present in both sampled fields.
+const MICRO_SLOPE_TRACE = vec2<f32>(1.1619777086e-5, 2.4108897131e-5);
+fn ocean_missing_micro_trace(amplitude: f32, short_weight: f32, long_weight: f32) -> f32 {
+    let retained = vec2<f32>(short_weight, long_weight);
+    return max(amplitude * amplitude * dot(1.0 - retained * retained, MICRO_SLOPE_TRACE), 0.0);
+}
+// These diagnostic helpers do not alter beauty-mode arithmetic or geometry.
+fn ocean_compare_triangle_normal(dx:vec3<f32>,dy:vec3<f32>)->vec3<f32> {
+    let c=cross(dx,dy);
+    // Degenerate derivatives must not introduce NaNs, even in an unused mode.
+    let q=dot(c,c);
+    if(q<=1e-20){return vec3<f32>(0.0,0.0,1.0);}
+    return c*inverseSqrt(q)*select(-1.0,1.0,c.z>=0.0);
+}
+fn ocean_compare_material(color:vec3<f32>,mode:f32,weight:f32,geometry:vec3<f32>,optical:vec3<f32>)->vec3<f32> {
+    if((mode!=1.0 && mode!=2.0) || weight<=0.0){return color;}
+    let value=select(geometry,optical,mode==2.0);
+    return mix(color,vec3<f32>(0.5)+0.5*value,clamp(weight,0.0,1.0));
+}
+// The lighting trials use the same 128--256 m transfer as the optical
+// field. No pixel-footprint or LOD threshold changes a material at an edge.
+fn ocean_swell_light_weights(comparison:vec4<f32>, camera_delta:vec2<f32>)->vec3<f32> {
+    if(comparison.x!=7.0 || comparison.y!=1.0 || all(comparison.zw==vec2<f32>(0.0))){
+        return vec3<f32>(0.0);
+    }
+    let sky=select(0.0,1.0,comparison.w==1.0 || comparison.w==3.0);
+    let contrast=select(0.0,1.0,comparison.w==2.0 || comparison.w==3.0);
+    return vec3<f32>(comparison.z,sky,contrast)*smoothstep(128.0,256.0,length(camera_delta));
+}
+
+// Apply the same angular response to unresolved slopes as to the centre ray.
+const OCEAN_REFLECTION_TILT: f32 = 0.6;
+// EEP's blur control selects one intrinsic material for every reflection
+// source. This bounded artistic calibration keeps a clear calm-water image
+// at the low end and a water-like lobe at the high end. It is not a measured
+// sea-state fit: at the default b=0.04, r=0.08 and the slope trace is 4.096e-5.
+// Wave energy filtered out below is additional to this material baseline.
+fn ocean_material_variance(blur: f32) -> f32 {
+    let roughness = 0.04 + 0.20 * sqrt(clamp(blur, 0.0, 1.0));
+    let alpha = roughness * roughness;
+    return alpha * alpha;
+}
+
+// EEP scroll offsets are constant across a pixel. Apply the derivative of
+// the authored XY warp to the FFT mean-sheet footprint before scaling each
+// layer. Only the sample coordinates follow the displaced mesh.
+fn ocean_overlay_warp_axis(p:vec2f)->vec2f {
+    return vec2f(1.0-0.48*sin(p.x*0.08),0.12*cos(p.y*0.02));
+}
+
+// A unit normal's box-filtered mean loses length as unresolved directions
+// cancel (Toksvig, "Mipmapping Normal Maps"). The atlas preserves that length
+// in its ordinary channel-averaged mips. This conservative estimate uses the
+// existing three samples, not another texture or pass. A 1.5% length margin
+// rejects 8-bit quantization; admission over 1--4 source texels prevents a
+// non-unit authored normal at native resolution from becoming roughness.
+// With unknown directional covariance, split the lost energy equally across
+// x/y before applying the actual restrained overlay gains. Its upper bound
+// is the overlay's own possible slope energy; it cannot add broad swell.
+fn ocean_overlay_variance(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>,
+                          texels: vec3<f32>, gain: vec2<f32>) -> f32 {
+    let lost = clamp(vec3<f32>(0.985 * 0.985) - vec3<f32>(dot(a,a), dot(b,b), dot(c,c)),
+                     vec3<f32>(0.0), vec3<f32>(1.0));
+    let admission = smoothstep(vec3<f32>(1.0), vec3<f32>(4.0), texels);
+    // wavef = .5*a + .2*b + .3*c; independent variances use squared weights.
+    return dot(lost * admission, vec3<f32>(0.25, 0.04, 0.09)) * 0.5 * dot(gain,gain);
+}
+
+fn ocean_overlay_footprint(dx: vec2<f32>, dy: vec2<f32>, lod_bias: f32) -> f32 {
+    // Major singular value of the source-texel Jacobian. The larger screen
+    // derivative alone changes with camera roll even for the same footprint.
+    let xx=dx.x*dx.x+dy.x*dy.x;
+    let yy=dx.y*dx.y+dy.y*dy.y;
+    let xy=dx.x*dx.y+dy.x*dy.y;
+    let major=sqrt(0.5*(xx+yy+length(vec2<f32>(xx-yy,2.0*xy))));
+    return major * exp2(clamp(lod_bias, -4.0, 4.0));
+}
+
+fn ocean_reflection_variance(surface_variance: f32, restoration: f32) -> f32 {
+    let gain = mix(OCEAN_REFLECTION_TILT, 1.0, restoration);
+    return surface_variance * gain * gain;
+}
+// Restore the filtered ocean's omitted slope to environment reflections. The
+// normal-map overlay retains its old contribution. SSR keeps its own ray.
+fn ocean_swell_sky_ray(view:vec3<f32>, surface:vec3<f32>, ocean:vec3<f32>, weight:f32)->vec3<f32> {
+    let up=vec3<f32>(0.0,0.0,1.0);
+    let normal=mix(up,surface,OCEAN_REFLECTION_TILT)+((1.0-OCEAN_REFLECTION_TILT)*weight)*(ocean-up);
+    let ray=reflect(view,water_unit(normal));
+    return vec3<f32>(ray.xy,abs(ray.z));
+}
+
+// Perspective footprint of a source-space pixel on the mean sheet. At
+// water level the exact plane is singular. Regularize grazing incidence
+// on near-level views so neighboring water triangles still sample the
+// same ripple/roughness spectrum. The mesh is only an off-camera fallback.
+fn ocean_optical_footprint(source:vec3<f32>,clip_w:f32,ray_dx:vec3<f32>,ray_dy:vec3<f32>,mesh:mat2x2<f32>)->mat2x2<f32>{
+    if(clip_w<=0.0){return mesh;}
+    let horizontal=length(source.xy);
+    // A 0.7 degree floor near the eye; the 60 cm cap preserves the exact
+    // ordinary projection at every distance once the eye is a metre up.
+    let floor_z=clamp(0.012*horizontal,0.015,0.6);
+    // A smooth maximum agrees exactly with the ordinary plane projection
+    // outside this narrow band and has zero derivative at the lower bound.
+    let blend=clamp((abs(source.z)-floor_z)/(0.5*floor_z),0.0,1.0);
+    let magnitude=mix(floor_z,abs(source.z),blend*blend*(3.0-2.0*blend));
+    let height=select(-magnitude,magnitude,source.z>0.0);
+    let slope=source.xy/height;
+    return mat2x2<f32>(clip_w*(ray_dx.xy-slope*ray_dx.z),
+                       clip_w*(ray_dy.xy-slope*ray_dy.z));
+}
+
+// Mirror the sky ray through the water plane into the unjittered main
+// projection. A pair of directions has no floating-origin translation.
+// Subtracting the flat endpoint makes a level surface exactly stationary.
+fn ocean_planar_bend(projection:mat4x4<f32>,view:vec3<f32>,sky:vec3<f32>,depth:f32,shore:f32)->vec2<f32>{
+    let flat=projection*vec4<f32>(view,0.0);
+    let bent=projection*vec4<f32>(sky.xy,-sky.z,0.0);
+    if(view.z>=0.0 || flat.w<=0.001 || bent.w<=0.001){return vec2<f32>(0.0);}
+    let offset=vec2<f32>(0.5,-0.5)*(bent.xy/bent.w-flat.xy/flat.w);
+    let aperture=shore;
+    // A single color sample cannot reconstruct parallax at a silhouette.
+    // Limit the displacement smoothly, most tightly at the shoreline.
+    let bound=mix(0.008,0.070,smoothstep(0.0,5.0,depth));
+    return offset*(aperture*bound*inverseSqrt(dot(offset,offset)+bound*bound));
+}
+
+// UV Jacobian of a direction through the unjittered reflected camera.
+// At grazing incidence, an elevation slope still spreads the reflected ray
+// by twice its tilt. An azimuth slope contributes in proportion to N·V.
+fn ocean_ray_uv_derivative(projection:mat4x4<f32>, ray:vec4<f32>, tangent:vec3<f32>)->vec2<f32> {
+    let d=projection*vec4<f32>(tangent,0.0);
+    return vec2<f32>(0.5,-0.5)*(d.xy-ray.xy*(d.w/ray.w))/ray.w;
+}
+
+// lin_clamp uses nearest-mip filtering elsewhere. Blend the two chosen
+// levels explicitly so a moving camera crosses integer LODs continuously.
+fn ocean_planar_mip(capture:texture_2d<f32>,linear:sampler,uv:vec2<f32>,lod:f32)->vec3<f32>{
+    let low=floor(lod);
+    let a=textureSampleLevel(capture,linear,uv,low).rgb;
+    if(lod==low){return a;}
+    return mix(a,textureSampleLevel(capture,linear,uv,low+1.0).rgb,lod-low);
+}
+
+fn ocean_planar_radiance(capture:texture_2d<f32>,linear:sampler,uv:vec2<f32>,projection:mat4x4<f32>,view:vec3<f32>,variance:f32,aperture:f32)->vec3<f32>{
+    let ray=projection*vec4<f32>(view,0.0);
+    if(variance<=0.0 || aperture<=0.0 || ray.w<=0.001 || textureNumLevels(capture)<=1u){
+        return textureSampleLevel(capture,linear,uv,0.0).rgb;
+    }
+    var azimuth=vec3<f32>(1.0,0.0,0.0);
+    if(dot(view.xy,view.xy)>1e-8){azimuth=normalize(vec3<f32>(-view.y,view.x,0.0));}
+    let elevation=cross(azimuth,view);
+    let size=vec2<f32>(textureDimensions(capture));
+    let sigma=sqrt(2.0*variance)*aperture;
+    let a=ocean_ray_uv_derivative(projection,ray,elevation)*size*sigma;
+    let b=ocean_ray_uv_derivative(projection,ray,azimuth)*size*(sigma*abs(view.z));
+    // Diagonalize the projected covariance: camera roll and perspective
+    // can turn the principal axes away from screen rows and columns.
+    let xx=a.x*a.x+b.x*b.x;let yy=a.y*a.y+b.y*b.y;let xy=a.x*a.y+b.x*b.y;
+    let gap=sqrt(max((xx-yy)*(xx-yy)+4.0*xy*xy,0.0));
+    let major=max(0.5*(xx+yy+gap),0.0);
+    let minor=max(0.5*(xx+yy-gap),0.0);
+    // The capture pixel already integrates 1/12 texel². A box mip of
+    // width 2^lod and four evenly spaced taps match the desired variance.
+    let max_lod=f32(textureNumLevels(capture)-1u);
+    let lod=min(0.5*log2(1.0+12.0*max(minor,major/16.0)),max_lod);
+    let residual=max(major-(exp2(2.0*lod)-1.0)/12.0,0.0);
+    if(residual<0.01){return ocean_planar_mip(capture,linear,uv,lod);}
+    let axis=select(vec2<f32>(xy,0.5*(yy-xx+gap)),vec2<f32>(0.5*(xx-yy+gap),xy),xx>=yy);
+    let step=axis*inverseSqrt(max(dot(axis,axis),1e-20))*sqrt(0.8*residual)/size;
+    return 0.25*(ocean_planar_mip(capture,linear,uv-1.5*step,lod)+ocean_planar_mip(capture,linear,uv-0.5*step,lod)
+                +ocean_planar_mip(capture,linear,uv+0.5*step,lod)+ocean_planar_mip(capture,linear,uv+1.5*step,lod));
+}
+
+// The analytic sky has no mip pyramid. Two symmetric reflected directions
+// integrate its smooth elevation gradient and fold the lower ray over the
+// horizon with the same convention as the resolved surface normal.
+fn ocean_sky_cone_ray(ray:vec3<f32>,spread:f32)->vec3<f32>{
+    let up=vec3<f32>(0.0,0.0,1.0);
+    let shifted=normalize(ray+spread*(up-ray*ray.z));
+    return vec3<f32>(shifted.xy,abs(shifted.z));
+}
+
+// Projected area favours wave facets tilted toward the eye. For Gaussian
+// slopes at grazing, the mean visible cosine is sigma * sqrt(pi/2).
+// Match that endpoint and the resolved normal smoothly before Schlick.
+fn ocean_filtered_fresnel(cosine:f32,variance:f32,aperture:f32)->f32{
+    let c=clamp(cosine,0.0,1.0);
+    let central=0.02037+0.97963*pow(1.0-c,5.0);
+    if(variance<=0.0 || aperture<=0.0){return central;}
+    let projected=0.5*variance*(1.0-c*c);
+    let visible=clamp(sqrt(c*c+1.5707963*projected),0.0,1.0);
+    return mix(central,0.02037+0.97963*pow(1.0-visible,5.0),aperture);
+}
+
+fn ocean_swell_lit_crest(near_height:f32, raster_height:f32, weight:f32)->f32 {
+    if(weight<=0.0){return max(near_height,0.0);}
+    if(weight>=1.0){return max(raster_height,0.0);}
+    return max(mix(near_height,raster_height,weight),0.0);
+}
+
+// At grazing incidence a little height contrast helps distant crests stay visible.
+// A high camera also sees the horizon at grazing incidence. Fade the height
+// cue with altitude in swell-scale metres so it cannot reappear farther out.
+// From above the horizontal light direction picks out opposing wave faces.
+fn ocean_swell_indirect_scale(ocean:vec4<f32>, view_z:f32, scaled_altitude:f32, light_xy:vec2<f32>, weight:f32)->f32 {
+    let height=ocean.w*inverseSqrt(ocean.w*ocean.w+0.08*0.08);
+    let exposure=dot(ocean.xy,light_xy);
+    let face=exposure*inverseSqrt(exposure*exposure+0.020*0.020);
+    let grazing=(1.0-smoothstep(0.05,0.22,view_z))*(1.0-smoothstep(8.0,48.0,scaled_altitude));
+    return 1.0+weight*mix(0.105*face,0.16*height,grazing);
+}
+
+// Bruneton et al. (2010, section 5.1) transfer unresolved wave slopes to the
+// sun BRDF. Here a Gaussian solar image has the same angular integral and
+// peak radiance as the uniform disc. Filtering it in the reflected ray's
+// tangent plane preserves that integral even as the pixel footprint grows.
+fn ocean_sun_response(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, ray: vec3<f32>,
+                      ray_dx: vec3<f32>, ray_dy: vec3<f32>, radius: f32, slope_variance: f32) -> f32 {
+    let nv = dot(n, v);
+    if (nv <= 0.0 || dot(ray, l) <= 0.0 || radius <= 0.0) { return 0.0; }
+    // Reflection maps a small normal tilt to 2x that angle in the plane
+    // of incidence and 2*cos(theta) in the transverse direction.
+    var lateral = cross(n, v);
+    if (dot(lateral, lateral) < 1e-8) {
+        let axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(ray.x) > 0.8);
+        lateral = cross(axis, ray);
+    }
+    lateral = normalize(lateral);
+    let longitudinal = cross(ray, lateral);
+    let offset = vec2<f32>(dot(l, lateral), dot(l, longitudinal));
+    let dx = vec2<f32>(dot(ray_dx, lateral), dot(ray_dx, longitudinal));
+    let dy = vec2<f32>(dot(ray_dy, lateral), dot(ray_dy, longitudinal));
+    let sun_variance = max(0.5 * radius * radius, 1e-8);
+    let base = vec2<f32>(sun_variance) + 4.0 * slope_variance * vec2<f32>(nv * nv, 1.0);
+    // Covariance of a uniform pixel projected through the reflection ray.
+    let pixel_variance = (dx * dx + dy * dy) / 12.0;
+    let pixel_area = (dx.x * dy.y - dx.y * dy.x) / 12.0;
+    let determinant = base.x * base.y + dot(base.yx, pixel_variance) + pixel_area * pixel_area;
+    let perp = vec2<f32>(offset.y, -offset.x);
+    let projected = vec2<f32>(dot(dx, perp), dot(dy, perp));
+    let exponent = dot(perp * perp, base) + dot(projected, projected) / 12.0;
+    let coverage = sun_variance * inverseSqrt(determinant) * exp(-0.5 * exponent / determinant);
+    let fresnel = 0.02037 + 0.97963 * pow(1.0 - clamp(nv, 0.0, 1.0), 5.0);
+    return fresnel * coverage;
+}
+
+// Require a visible opaque surface within the foam band of the displaced
+// waterline. A flat bottom just beneath the surface has no intersection.
+fn ocean_object_contact(delta:vec3<f32>,face_normal:vec3<f32>,candidate:f32)->f32 {
+    let horizontal=length(face_normal.xy);
+    let tilt=horizontal*inverseSqrt(max(dot(face_normal,face_normal),1e-24));
+    let shore_distance=abs(delta.z)*abs(face_normal.z)/max(horizontal,1e-12);
+    return clamp(candidate,0.0,1.0)*smoothstep(0.04,0.18,tilt)
+        *(1.0-smoothstep(0.05,0.30,shore_distance))
+        *(1.0-smoothstep(0.08,0.48,length(delta)))*smoothstep(-0.05,0.0,delta.z);
+}
+// Jacobian from the FFT material chart to the ripples carried by the hull
+// wave. Screen derivatives only recover local stretching; no view-space
+// coordinates enter the pattern. Keep the identity at a projected singularity.
+fn vessel_ripple_jacobian(mesh_dx:vec2<f32>,mesh_dy:vec2<f32>,shift_dx:vec2<f32>,shift_dy:vec2<f32>)->mat2x2<f32> {
+    let identity=mat2x2<f32>(vec2<f32>(1.0,0.0),vec2<f32>(0.0,1.0));
+    let det=mesh_dx.x*mesh_dy.y-mesh_dx.y*mesh_dy.x;
+    if(det*det<=max(1e-8*dot(mesh_dx,mesh_dx)*dot(mesh_dy,mesh_dy),1e-24)){return identity;}
+    let dx=(shift_dx*mesh_dy.y-shift_dy*mesh_dx.y)/det;
+    let dy=(shift_dy*mesh_dx.x-shift_dx*mesh_dy.x)/det;
+    // A silhouette quad can straddle unrelated facets. Bound only extreme
+    // strain so an ill-conditioned footprint cannot fold or amplify the grain.
+    let scale=inverseSqrt(max(1.0,(dot(dx,dx)+dot(dy,dy))/0.81));
+    return identity+mat2x2<f32>(dx,dy)*scale;
+}
+// The last sheet of swash covers progressively less of the rough bank. Measure
+// water-to-receiver separation perpendicular to the actual opaque bank face:
+// eye-ray distance alone makes the band collapse at grazing view angles. Return
+// the resulting water cover and the confidence that replaces the old ray fade.
+fn ocean_bank_contact_coverage(to_water:vec3<f32>,receiver_cross:vec3<f32>,bed_depth:f32,
+                               water_dx:vec3<f32>,water_dy:vec3<f32>)->vec2<f32> {
+    let n2=dot(receiver_cross,receiver_cross);
+    if(n2<=1e-16 || bed_depth>=0.75){return vec2<f32>(1.0,0.0);}
+    let raw=receiver_cross*inverseSqrt(n2);
+    let n=select(-raw,raw,raw.z>=0.0);
+    let separation=dot(n,to_water);
+    // Do not turn vertical walls, distant silhouettes or deep decks transparent.
+    let bank=smoothstep(0.45,0.76,n.z)*(1.0-smoothstep(0.40,0.75,bed_depth));
+    let near=1.0-smoothstep(2.0,4.0,length(to_water));
+    // A derivative quad can tilt the reconstructed plane away from the water
+    // at a silhouette. Fade its reliability across the signed error interval.
+    let confidence=bank*near*smoothstep(-0.030,-0.004,separation);
+    if(confidence<=0.0){return vec2<f32>(1.0,0.0);}
+    let footprint=abs(dot(n,water_dx))+abs(dot(n,water_dy));
+    let width=clamp(0.085+0.5*footprint,0.085,0.16);
+    return vec2<f32>(1.0-confidence*(1.0-smoothstep(0.0,width,separation)),confidence);
+}
+
+// Refine the depth only when a nearby opaque slope faces the same wet side
+// as the surveyed coastline. Extrapolate its tangent plane to the water XY:
+// eye-ray length would make this depth depend on how low the camera is.
+fn ocean_bank_depth_candidate(to_water:vec3f,receiver_cross:vec3f)->bool {
+    let n2=dot(receiver_cross,receiver_cross);
+    return dot(to_water,to_water)<12.25 && n2>1e-16 &&
+        receiver_cross.z*receiver_cross.z>0.26*0.26*n2 && dot(receiver_cross.xy,receiver_cross.xy)>0.09*0.09*n2;
+}
+
+fn ocean_receiver_bank_depth(depth:f32,crest:f32,to_water:vec3f,receiver_cross:vec3f,
+                             offshore:vec2f,distance_m:f32,trust:f32)->f32 {
+    let n2=dot(receiver_cross,receiver_cross);
+    if(n2<=1e-16){return depth;}
+    let n=receiver_cross*select(-1.0,1.0,receiver_cross.z>=0.0)*inverseSqrt(n2);
+    let h=length(n.xy);
+    let g=length(offshore);
+    let alignment=dot(n.xy,offshore)/max(h*g,1e-6);
+    let face=smoothstep(0.26,0.55,n.z)*smoothstep(0.09,0.25,h);
+    let contour=smoothstep(0.30,0.76,alignment)*smoothstep(0.12,0.55,g)
+               *(1.0-smoothstep(2.0,7.0,abs(distance_m)));
+    let gap=dot(n,to_water)/max(n.z,0.1);
+    let close=smoothstep(-0.025,0.0,gap)*(1.0-smoothstep(0.24,0.55,gap))
+             *(1.0-smoothstep(1.5,3.5,length(to_water)));
+    let measured=max(gap-crest,0.0);
+    return mix(depth,min(depth,measured),trust*face*contour*close);
+}
+
+// Geometric evidence for the terminal water sheet, independent of swash
+// activity, chart coverage or foam. The same-position scene depth is a
+// refraction receiver: thin layers can terminate against a cliff as well as
+// a beach. In uncharted water a horizontal deck does not establish a bank.
+fn shore_visible_contact(to_water:vec3f,receiver_cross:vec3f,receiver_span:f32,
+                         ray_gap:f32,bed_depth:f32,water_dx:vec3f,water_dy:vec3f)->vec3f {
+    let ray=length(to_water);
+    let n2=dot(receiver_cross,receiver_cross);
+    if(ray>=1.6 || ray_gap< -0.005 || n2<=1e-16){return vec3f(1.0,0.0,0.0);}
+    let n=receiver_cross*inverseSqrt(n2);
+    let slope=length(n.xy);
+    let grade=smoothstep(0.012,0.07,slope);
+    let known=1.0-smoothstep(0.40,0.75,bed_depth);
+    let steep=smoothstep(0.48,0.96,slope);
+    // A derivative quad straddling disconnected silhouettes can manufacture
+    // any tangent plane. Limit confidence to a locally coherent footprint.
+    let footprint=max(length(water_dx),length(water_dy));
+    let reliability=1.0-smoothstep(0.12+2.0*footprint,0.44+3.0*footprint,receiver_span);
+    let weight=max(grade,known)*reliability*(1.0-smoothstep(0.55,1.6,ray));
+    let separation=abs(dot(to_water,n));
+    let projected=abs(dot(n,water_dx))+abs(dot(n,water_dy));
+    let width=mix(0.105,0.035,steep)+clamp(0.45*projected,0.0,0.035);
+    return vec3f(separation/width,weight,steep);
+}
+
+// The nearest intersection of a continuous water height field is entered
+// from the medium at the eye. A coarse face can turn away at a grazing
+// crest; its winding cannot change which medium the viewer occupies.
+// Independent water levels retain their local two-sided classification.
+fn ocean_interface_below(eye_delta:vec3f,dx:vec3f,dy:vec3f,shared_plane:bool,eye_submerged:bool)->bool {
+    if(shared_plane){return eye_submerged;}
+    let face=cross(dx,dy);
+    let up=select(-face,face,face.z>=0.0);
+    return dot(eye_delta,up)<0.0;
+}
 
 fn water_pixel(in: WaterOut) -> vec4<f32> {
+    // Actual raster triangle normal, evaluated before divergent discard paths.
+    let water_dx=dpdx(in.world_pos);let water_dy=dpdy(in.world_pos);
+    let compare_normal=ocean_compare_triangle_normal(water_dx,water_dy);
     if(water_excluded(in.world_pos)){discard;}
     if(water_fx_on(1u) || water_fx_on(16u)) {
         let depth=water_interface_depth(in.clip.w);
@@ -1415,54 +2487,321 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         let tolerance=0.6*(abs(dpdx(depth))+abs(dpdy(depth)))+0.000001;
         let first=textureLoad(water_interface,vec2<i32>(in.clip.xy),0);
         if(depth+tolerance<first){discard;}
+        // The original guard above remains verbatim, including MSAA edges.
+        // Tight admission is earned only with a matched vertex/clip prepass.
+        if(MATCHED_WATER_INTERFACE && water_fx_on(2048u) && depth+max(depth,first)*0.0000005<first){discard;}
     }
     let uv = screen_uv(in.clip.xy);
     let t = frame.camera_pos.w * 0.5;
     let rel = in.world_pos - frame.camera_pos.xyz;
     let dist = length(rel);
     let view_vec = rel / max(dist, 1e-4);
+    let horizon_aperture=smoothstep(0.0,max(1.5*fwidth(view_vec.z),1e-6),-view_vec.z);
+
+    let world_dx=dpdx(in.world_pos.xy);
+    let world_dy=dpdy(in.world_pos.xy);
+    let footprint=max(length(world_dx),length(world_dy));
+    let mesh_dx=dpdx(in.ocean_source_xy.xy);let mesh_dy=dpdy(in.ocean_source_xy.xy);
+    let ocean_footprint=ocean_film_footprint(mesh_dx,mesh_dy);
+    var optics=mat2x2<f32>(mesh_dx,mesh_dy);
+    if(water_fx_on(2048u) && water_fx_on(1u)){
+        let source=vec3<f32>(in.ocean_source_xy.xy,in.level)-frame.camera_pos.xyz;
+        let clip_w=(frame.motion_vp*vec4<f32>(source,0.0)).w;
+        let ray_dx=frame.inv_view_proj_rot[0].xyz*(2.0*frame.screen.z);
+        let ray_dy=frame.inv_view_proj_rot[1].xyz*(-2.0*frame.screen.w);
+        optics=ocean_optical_footprint(source,clip_w,ray_dx,ray_dy,optics);
+    }
+    let ocean_dx=optics[0];let ocean_dy=optics[1];
 
     // SL wave layers (big wave + two little waves) from the normal map
     var v = in.world_pos.xy;
     v.x += (cos(v.x * 0.08) + sin(v.y * 0.02)) * 6.0;
     let w1d = frame.water_waves.xy;
     let w2d = frame.water_waves.zw;
-    let big = v * 0.04 + w1d * t * 0.055;
-    let little1 = v * vec2<f32>(0.45, 0.9) + w2d * t * 0.13;
-    let little2 = v * vec2<f32>(0.1, 0.2) + w1d * t * 0.1;
+    let broad=vec2f(0.04);
+    let first=vec2f(0.45,0.9);
+    let second=vec2f(0.1,0.2);
+    let big = v * broad + w1d * 0.055;
+    let little1 = v * first + w2d * 0.13;
+    let little2 = v * second + w1d * 0.1;
     let slot = frame.tex_slots.w;
-    var wave1 = sample_tex(slot, big).xyz * 2.0 - vec3<f32>(1.0);
-    var wave2 = sample_tex(slot, little1).xyz * 2.0 - vec3<f32>(1.0);
-    var wave3 = sample_tex(slot, little2).xyz * 2.0 - vec3<f32>(1.0);
+    var wave1:vec3f;
+    var wave2:vec3f;
+    var wave3:vec3f;
+    var overlay_texels=vec3f(0.0);
     if (slot == 0u) {
         wave1 = analytic_wave(in.world_pos.xy, t * 2.0);
         wave2 = wave1;
         wave3 = wave1;
+    } else if (water_fx_on(2048u) && water_fx_on(1u)) {
+        let warp=ocean_overlay_warp_axis(in.world_pos.xy);
+        let bias=exp2(frame.tex_lod.x);
+        let dx=vec2f(dot(warp,ocean_dx),ocean_dx.y)*bias;
+        let dy=vec2f(dot(warp,ocean_dy),ocean_dy.y)*bias;
+        wave1=ocean_overlay_sample(slot,big,broad,dx,dy);
+        wave2=ocean_overlay_sample(slot,little1,first,dx,dy);
+        wave3=ocean_overlay_sample(slot,little2,second,dx,dy);
+        let loc=tex_loc.values[slot];
+        let size=vec2f(textureDimensions(tex_pages[texture_page_index(loc)]));
+        let tx=dx*size;
+        let ty=dy*size;
+        overlay_texels=vec3f(ocean_overlay_footprint(tx*broad,ty*broad,0.0),
+                             ocean_overlay_footprint(tx*first,ty*first,0.0),
+                             ocean_overlay_footprint(tx*second,ty*second,0.0));
+    } else {
+        wave1=sample_tex(slot,big).xyz*2.0-1.0;
+        wave2=sample_tex(slot,little1).xyz*2.0-1.0;
+        wave3=sample_tex(slot,little2).xyz*2.0-1.0;
     }
     var wavef = (wave1 + wave2 * 0.4 + wave3 * 0.6) * 0.5;
-    // rain prototype: the puddles' rings in the waves themselves, so they
-    // bend the reflection and the refraction and ride the waves
-    let rain_footprint = max(length(dpdx(in.world_pos.xy)), length(dpdy(in.world_pos.xy)));
-    let rain = rain_on_water(in.world_pos, rain_footprint, view_vec.z);
-    wavef = vec3<f32>(wavef.xy + rain.xy, wavef.z);
+    let rain=rain_on_water(in.world_pos,footprint,view_vec.z);
+    wavef=vec3f(wavef.xy+rain.xy,wavef.z);
     var n = wavef * frame.water_normal.xyz;
     n.z *= 2.0;
-    let footprint=max(length(dpdx(in.world_pos.xy)),length(dpdy(in.world_pos.xy)));
-    // The terrain and the water's own level under this point, and the swell
-    // at it: read once, for the wake, the normal and the foam below.
-    var bed=vec2<f32>(0.0);
-    if((water_fx.counts.z&31u)!=0u){bed=water_fx_bed(in.world_pos.xy);}
-    var swell=WaterSwell(vec3<f32>(0.0),vec2<f32>(0.0),0.0);
-    if((water_fx.counts.z&9u)!=0u){swell=water_swell(in.world_pos.xy,frame.camera_pos.w,water_fx.counts.w);}
-    let wake=water_wake_at(in.world_pos.xy,in.level,bed.y);
+    let ocean_wave_footprint=max(length(ocean_dx+ocean_dy),length(ocean_dx-ocean_dy));
+    let wake=water_surface_sample(in.world_pos.xy,in.level);
     let furrow=1.0-smoothstep(0.003,0.035,-wake.z)*0.7;
-    if(water_fx_on(1u)) {
-        let micro=water_micro(in.world_pos.xy,frame.camera_pos.w,water_fx.counts.w,footprint);
+    var vessel=vec4<f32>(0.0);
+    if(water_fx_on(2048u) && water_fx_on(65536u)){
+        vessel=vessel_sample(in.world_pos.xy,in.level,in.ocean_source_xy.xy-in.world_pos.xy);
+    }
+    let vessel_slope=vessel.xy;
+    let vessel_height=vessel.z;
+    let vessel_mass=vessel.w;
+    // Inverse of the horizontal orbital displacement: for a cosine height
+    // crest, minus its gradient compresses the sampled detail at the crest.
+    // A 0.48 m inverse wavenumber represents the short hull shoulders. Bound
+    // excursion to 24 cm when multiple steep hull packets overlap.
+    let orbital_shift=-0.48*vessel_slope*inverseSqrt(1.0+4.0*dot(vessel_slope,vessel_slope));
+    let film_chart=in.ocean_source_xy.xy+orbital_shift;
+    let shift_dx=dpdx(orbital_shift);let shift_dy=dpdy(orbital_shift);
+    let chart_dx=mesh_dx+shift_dx;let chart_dy=mesh_dy+shift_dy;
+    var optical_bed=vec2<f32>(1.0,12.0);
+    if(water_fx_on(2048u) && water_fx_on(1u)){
+        optical_bed=ocean_optical_bed(in.ocean_source_xy.xy,in.level);
+    }
+    let eye_submerged=camera_underwater();
+    let fft_sheet=(water_fx.counts.z&2049u)==2049u;
+    let eye_datum=frame.params.y+frame.water_air.w;
+    let same_sheet=fft_sheet && abs(in.level-eye_datum)<0.001;
+    let below=ocean_interface_below(-rel,water_dx,water_dy,same_sheet,eye_submerged);
+    let bank_view=fft_sheet && !eye_submerged;
+    var d0=0.0;
+    if(!below || bank_view){d0=scene_depth_at(uv);}
+    let surf_dist=dist;
+    let no_hit_dist=select(1e5,max(1e5,2.0*surf_dist),water_fx_on(2048u));
+    var refr_dist=no_hit_dist;
+    var opaque_hit=frame.camera_pos.xyz+view_vec*no_hit_dist;
+    if(d0>0.0){
+        opaque_hit=world_from_depth(uv,d0);
+        refr_dist=distance(opaque_hit,frame.camera_pos.xyz);
+    }
+    var contact_normal=vec3<f32>(0.0);
+    var receiver_span=0.0;
+    if(water_fx_on(2048u) && (water_fx_on(1u) || water_fx_on(4u))){
+        let hit_dx=dpdx(opaque_hit);
+        let hit_dy=dpdy(opaque_hit);
+        contact_normal=cross(hit_dx,hit_dy);
+        receiver_span=max(length(hit_dx),length(hit_dy));
+    }
+    var tip_cover=1.0;
+    var film_relief=0.0;
+    if(bank_view && d0>0.0){
+        let tip=shore_visible_contact(in.world_pos-opaque_hit,contact_normal,receiver_span,
+            refr_dist-surf_dist,optical_bed.y,water_dx,water_dy);
+        if(tip.y>0.0 && tip.x<1.6){
+            let material=shore_film_detail(in.world_pos.xy,contact_normal.xy,world_dx,world_dy);
+            // Texture changes the local thickness over which clear sheet
+            // breaks into capillary fingers. The exact meeting point stays
+            // pinned to the receiver even in the deepest drainage channel.
+            let reach=0.75+0.55*material.r+0.26*material.g;
+            let sheet=smoothstep(0.0,reach,tip.x);
+            tip_cover=mix(1.0,sheet,tip.y);
+            film_relief=(material.a-0.5)*2.0*tip.y*4.0*sheet*(1.0-sheet);
+        }
+    }
+    var bank_contact=vec2<f32>(1.0,0.0);
+    if(!below && !camera_underwater() && water_fx_on(2048u) && water_fx_on(1u) && d0>0.0){
+        bank_contact=ocean_bank_contact_coverage(in.world_pos-opaque_hit,contact_normal,optical_bed.y,water_dx,water_dy);
+    }
+
+    // Resolve the patch once. Pore coverage, the underlying reflection and
+    // subsurface light all use the same advancing front on the surveyed bed.
+    let other_foam=(water_fx.counts.z & 14u)!=0u;
+    var foam_bed=vec2f(0.0);
+    var foam_mass=0.0;
+    var shore_weight=0.0;
+    var shore_density=0.0;
+    var shore_coverage=0.0;
+    var shore_disturbance=0.0;
+    var shore_lap=0.0;
+    var shore_sheet=0.0;
+    var shore_art=vec2f(0.0);
+    var front_band=0.0;
+    var shore_offset=vec2f(0.0);
+    if(other_foam && !below){
+        foam_bed=water_fx_bed(in.world_pos.xy);
+        foam_mass=water_fx_foam(in.world_pos.xy);
+        // Every consumer of local shore history, including unsteered water,
+        // must reach zero before its texture abruptly ends.
+        if(water_fx_on(2048u) && water_fx_on(2u)){foam_mass*=ocean_bed_coverage(in.world_pos.xy).x;}
+    }
+    var shore_depth=optical_bed.y;
+    let state=water_fx.wave_frame.macro_wave.state;
+    let to_water=in.world_pos-opaque_hit;
+    if(!below && (water_fx.counts.z & 18433u)==18433u && state.y>0.0 &&
+       (shore_depth<3.0*state.y || (d0>0.0 && !camera_underwater() && ocean_bank_depth_candidate(to_water,contact_normal)))){
+        let coast=ocean_shoreward_wave(in.ocean_source_xy.xy,in.level);
+        shore_weight=clamp(coast.weight.x/0.82,0.0,1.0);
+        if(shore_weight>0.0){
+            let crest=in.world_pos.z-in.level;
+            if(d0>0.0 && !camera_underwater()){
+                let refined=ocean_receiver_bank_depth(shore_depth,crest,to_water,
+                    contact_normal,coast.distance_gradient,coast.distance,shore_weight);
+                if(refined<shore_depth){
+                    shore_depth=refined;
+                    bank_contact=ocean_bank_contact_coverage(to_water,contact_normal,
+                        shore_depth,water_dx,water_dy);
+                }
+            }
+            let shallow=1.0-smoothstep(2.5*state.y,3.0*state.y,shore_depth);
+            shore_weight*=shallow;
+            let actual_path=select(max(crest+shore_depth,0.0),max(refr_dist-surf_dist,0.0),d0>0.0);
+            shore_coverage=smoothstep(0.002,0.028,actual_path);
+            if(!camera_underwater()){shore_lap=shallow*shore_lap_activity(coast,crest,shore_depth,state);}
+            let normal_length=length(coast.distance_gradient);
+            let offshore=coast.distance_gradient/max(normal_length,0.001);
+            let rms=0.0615*coast.strength*coast.weight.x*coast.transmission.x;
+            if(!camera_underwater() && !(state.x<0.0 && state.w>=1.0) && normal_length>0.08 && rms>0.00035){
+                // Vertical clearance from the opaque tangent plane follows
+                // the actual drawn bank, including dry ground above datum.
+                // Unrelated depth hits fall back to the surveyed shoreline.
+                var slope=clamp(shore_depth/max(coast.distance,0.5),0.025,0.75);
+                var cross_m=coast.distance+crest/slope;
+                if(d0>0.0 && dot(contact_normal,contact_normal)>1e-16 && dot(to_water,to_water)<12.25){
+                    let face=normalize(contact_normal)*select(-1.0,1.0,contact_normal.z>=0.0);
+                    let h=length(face.xy);
+                    let alignment=dot(face.xy,offshore)/max(h,0.001);
+                    let face_trust=smoothstep(0.35,0.57,face.z)*smoothstep(0.003,0.024,h)
+                        *smoothstep(0.32,0.78,alignment)*(1.0-smoothstep(2.0,3.5,length(to_water)));
+                    slope=mix(slope,clamp(h/max(face.z,0.1),0.022,1.8),face_trust);
+                    cross_m=mix(cross_m,dot(face,to_water)/max(h,0.022),face_trust);
+                }
+                let coast_gate=smoothstep(0.08,0.50,normal_length)*shore_weight
+                    *(1.0-smoothstep(2.0,7.0,abs(coast.distance)))*smoothstep(0.00035,0.0026,rms);
+                let transport=shore_transport(coast);
+                let head=coast.surface.x*coast.weight.x/max(rms,0.002);
+                let lap_supply=coast_gate*smoothstep(-1.45,-0.15,head+0.45*abs(transport));
+                let advancing=smoothstep(-0.35,0.42,transport);
+                let drain=smoothstep(0.04,0.71,-transport);
+                let width=clamp(0.095+0.12*smoothstep(0.0015,0.019,rms)+0.42*rms/max(slope,0.032),0.095,0.52);
+                // Return rafts lag a receding front and stretch seaward.
+                // Direction and stretch come from the signed wave velocity.
+                let return_width=width*(1.20+1.15*drain);
+                front_band=coast_gate*(1.0-smoothstep(0.48,1.35,cross_m));
+                shore_sheet=lap_supply*(1.0-smoothstep(0.20,0.72,cross_m));
+                if(water_fx_on(2u) && lap_supply>0.001 && cross_m < 1.5*return_width){
+                    let beat=shore_art_phase(coast.phase,0.0);
+                    var lip=0.0;var ebb=0.0;
+                    if(advancing>0.0){
+                        lip=shore_stamped_film(in.world_pos.xy,offshore,cross_m,width,
+                            0.08+0.22*(1.0-smoothstep(0.001,0.015,rms))+0.38*drain,false,world_dx,world_dy,beat);
+                    }
+                    if(advancing<1.0){
+                        ebb=shore_stamped_film(in.world_pos.xy,offshore,cross_m-0.10*drain,return_width,
+                            0.10+0.40*(1.0-smoothstep(-1.30,0.10,head)),true,world_dx,world_dy,beat);
+                    }
+                    // On the turn a disappearing broken skirt overlaps
+                    // returning strands. Larger laps can carry denser lips.
+                    let supply=0.58+0.40*smoothstep(0.005,0.065,rms);
+                    shore_art=lap_supply*supply*shore_coverage*vec2f(
+                        lip*advancing,ebb*(1.0-advancing));
+                }
+            }
+            if(water_fx_on(2u)){
+                // The local history belongs to its own plane and window.
+                // Incident swash still reaches surveyed water beyond that map.
+                let mass=select(0.0,foam_mass,abs(foam_bed.y-in.level)<=0.001);
+                let activity=shore_breaking_foam(coast,crest,shore_depth);
+                let uprush=shore_uprush_film(coast,crest,shore_depth,mass,bank_contact,state);
+                shore_density=shore_weight*max(uprush,max(activity,0.34*mass));
+                let toe=1.0-smoothstep(0.035,0.15,shore_depth);
+                shore_density=max(shore_density,0.16*shore_lap*toe);
+                shore_offset=shore_foam_coordinates(in.world_pos.xy,coast)-in.world_pos.xy;
+                if(!camera_underwater() && shore_depth>0.0){
+                    shore_disturbance=shallow*shore_break_disturbance(coast,crest,shore_depth,state)*shore_coverage;
+                }
+            } else {
+                shore_weight=0.0;
+            }
+        }
+    }
+    // Differentiate the advected chart before branching on its coverage.
+    let shore_dx=world_dx+dpdx(shore_offset);let shore_dy=world_dy+dpdy(shore_offset);
+    var shore_film=0.0;
+    if(shore_density>0.001 && shore_coverage>0.0){
+        shore_film=shore_coverage*shore_wash_foam_pattern(in.world_pos.xy+shore_offset,shore_density,shore_dx,shore_dy);
+    }
+    // Keep the spectral foam in the deeper breaker zone. In the swash,
+    // allocate most white coverage to the lip and return silhouettes.
+    // Foam can be opaque over a millimetre-thin layer. Weight its actual
+    // wet contact once; a second multiplication by the soft transparent
+    // bank edge would erase the bright cores precisely where they collect.
+    let sheet_cover=min(bank_contact.x,tip_cover);
+    let foam_contact=mix(1.0,smoothstep(0.0,0.045,sheet_cover),max(bank_contact.y,1.0-tip_cover));
+    shore_art*=foam_contact;
+    let patch_cover=max(shore_art.x,shore_art.y);
+    let bank_cover=sheet_cover+(1.0-sheet_cover)*patch_cover;
+    shore_film=max(shore_film*(1.0-0.84*front_band),patch_cover/max(bank_cover,0.0001));
+    let exposed_break=max(shore_disturbance,0.46*shore_lap*shore_coverage)*(1.0-shore_film);
+    var wind:OceanWind;
+    if(water_fx_on(2048u) && water_fx_on(1u)){
+        wind=ocean_wind_pixel(in.ocean_source_xy.xy,ocean_dx,ocean_dy,optical_bed.x);
+        var jac=mat2x2<f32>(vec2<f32>(1.0,0.0),vec2<f32>(0.0,1.0));
+        if(water_fx_on(65536u) && (any(shift_dx!=vec2<f32>(0.0)) || any(shift_dy!=vec2<f32>(0.0)))){
+            jac=vessel_ripple_jacobian(mesh_dx,mesh_dy,shift_dx,shift_dy);
+        }
+        // Use the existing fine spectrum, in the same deformed chart as the
+        // foam. Forward-transform the pixel footprint for its filter, then
+        // pull the slope back to the FFT material chart by the chain rule.
+        // Only the fine band recovers on the open parts of a breaking patch.
+        // Its filtered slope moments use precisely the same gain as its normal.
+        let fine_wet=mix(optical_bed.x,1.0,0.78*exposed_break);
+        let fine=ocean_fine_pixel(film_chart,jac*ocean_dx,jac*ocean_dy,fine_wet);
+        let slope=vec2<f32>(fine.tangents[0].z,fine.tangents[1].z);
+        wind.tangents=mat2x3<f32>(wind.tangents[0]+vec3<f32>(0.0,0.0,dot(jac[0],slope)),
+                                  wind.tangents[1]+vec3<f32>(0.0,0.0,dot(jac[1],slope)));
+        // Only the trace is available for unresolved ripple slopes. Assuming
+        // isotropic subpixel covariance, its pullback scales by ||J||²/2.
+        wind.variance+=fine.variance*0.5*(dot(jac[0],jac[0])+dot(jac[1],jac[1]));
+    }
+    var broad_slope_variance=0.0;
+    var overlay_variance=0.0;
+    var filtered_ocean=vec4<f32>(0.0,0.0,1.0,0.0);
+    if(water_fx_on(2048u)) {
+        filtered_ocean=ocean_spectral_surface(in.ocean_source_xy.xy,in.level,ocean_wave_footprint,ocean_dx,ocean_dy,wind.tangents,&broad_slope_variance);
+        n=normalize(filtered_ocean.xyz+vec3f(rain.xy*0.3,0.0));
+        if(water_fx_on(65536u) || (water_fx.counts.z & 3145728u)!=0u){
+            let local=fft_local_wave(in.world_pos.xy,in.level,wake,true);
+            n=normalize(vec3<f32>(n.xy-n.z*(vessel_slope+local.xy),n.z));
+        }
+        // Only actual EEP normal assets overlay restrained optical grain.
+        if(slot!=0u && water_fx_on(1u)){
+            let gain=frame.water_normal.xy*0.025;
+            n=normalize(n+vec3<f32>(wavef.xy*gain,0.0));
+            overlay_variance=ocean_overlay_variance(wave1,wave2,wave3,overlay_texels,gain);
+        }
+    } else if(water_fx_on(1u)) {
+        let micro=water_micro_controlled(in.world_pos.xy,water_fx.counts.w,footprint,water_fx.wave_frame.micro_wave);
         let detail=clamp(length(frame.water_normal.xy)*0.35,0.5,1.5);
-        // the rain's slope keeps its own strength: scaled with the waves
-        // (x 0.18), a downpour hardly showed on enhanced water
-        n=normalize(vec3<f32>((n.xy*0.18-micro.xy*detail)*furrow+rain.xy*0.3,1.0)+water_fx_normal(in.world_pos.xy,in.level,wake.xy,swell.gradient,bed.x));
-    } else { n=water_unit(n+water_fx_normal(in.world_pos.xy,in.level,wake.xy,swell.gradient,bed.x)); }
+        let swell=water_swell_controlled(in.world_pos.xy,water_fx.counts.w,water_fx.wave_frame.macro_wave);
+        n=normalize(vec3<f32>((n.xy*0.18-micro.xy*detail)*furrow+rain.xy*0.3,1.0)+water_fx_normal(in.world_pos.xy,in.level,wake.xy,swell.gradient,water_fx_bed(in.world_pos.xy).x));
+    } else { n=water_unit(n+water_fx_normal(in.world_pos.xy,in.level,wake.xy,vec2f(0.0),0.0)); }
+    if(film_relief!=0.0){
+        let lateral=contact_normal.xy*select(-1.0,1.0,contact_normal.z>=0.0);
+        let bank_dir=lateral/max(length(lateral),0.00001);
+        n=water_unit(n+vec3f(0.055*film_relief*bank_dir,0.0));
+    }
     // waterF.glsl: the reflection follows the waves scaled by the EEP normal
     // scale (wave_ibl), the sun glint the unscaled waves flattened with
     // distance (enhanced water off). With a normal scale of 0, wave_ibl is
@@ -1485,67 +2824,80 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         legacy_glint_n = water_unit(water_unit(wavef) + vec3<f32>(0.0, 0.0, up_bias));
     }
 
+    // Derivatives of the resolved wave and camera ray for direct-sun filtering.
+    // Evaluate before individual lanes return the underwater material.
+    let sun_ray = reflect(view_vec, n);
+    let sun_ray_dx = dpdx(sun_ray);
+    let sun_ray_dy = dpdy(sun_ray);
+    // The ray Jacobian below already integrates the locally resolved tilt
+    // across a pixel. Only add spectral energy beyond that linear slope.
+    let slope_dx=dpdx(filtered_ocean.xy);
+    let slope_dy=dpdy(filtered_ocean.xy);
+    let resolved_slope_variance=(dot(slope_dx,slope_dx)+dot(slope_dy,slope_dy))/12.0;
+
     // Below water, transmit the world through the moving Snell window and
     // reflect the submerged scene at grazing angles. The sky itself is unchanged.
-    let geometric=cross(dpdx(in.world_pos),dpdy(in.world_pos));
-    let up=geometric*select(-1.0,1.0,geometric.z>=0.0);
-    let below=dot(frame.camera_pos.xyz-in.world_pos,up)<0.0;
-    if(below) {
-        return vec4<f32>(water_underside(in.world_pos,in.level,view_vec,n),1.0);
+    let water_ray=select(refract(view_vec,n,1.0/1.333),-view_vec,below);
+    var breaker=ocean_crest_material(in.ocean_source_xy.xy,in.level,ocean_footprint,water_ray,in.world_pos.z-in.level-vessel_height);
+    var vessel_film=0.0;
+    var vessel_variance=0.0;
+    let ambient_film=breaker.x;
+    if (vessel_mass>0.003 && water_fx_on(131072u)) {
+        // The film rides the same material coordinates as the displaced sea.
+        // Conserve projected coverage as a passing swell compresses or
+        // stretches that patch. Keep degenerate silhouettes bounded.
+        let source_area=abs(chart_dx.x*chart_dy.y-chart_dx.y*chart_dy.x);
+        let drawn_area=abs(world_dx.x*world_dy.y-world_dx.y*world_dy.x);
+        let compression=clamp((source_area+0.000001)/(drawn_area+0.000001),0.70,1.35);
+        let density=1.0-exp(-vessel_mass*compression);
+        let aeration=vessel_foam_material(film_chart,chart_dx,chart_dy,density);
+        vessel_film=aeration.film;
+        vessel_variance=aeration.slope_variance;
+        breaker.x=max(breaker.x,vessel_film);
+        breaker.y=max(breaker.y,aeration.plume);
     }
-
-    let d0 = scene_depth_at(uv);
-    // The foam of enhanced water, how much of it: here, while the terrain
-    // and the swell it shares with the normal are at hand (kept any longer,
-    // they weigh on the whole shader, the plain water included), and before
-    // the sun's shadow, looked up only where the glint or the foam shows it.
-    var foam = 0.0;
-    if((water_fx.counts.z &14u)!=0u) {
-        let p=in.world_pos.xy;let depth=max(in.level-bed.x,0.0);
-        // Shore depth always comes from terrain, never an avatar or submerged
-        // mesh in the opaque depth. Contact refinement is masked below.
-        foam=smoothstep(0.3,0.95,water_fx_foam(p))*0.55;
-        if(water_fx_on(2u) && depth<2.0) {
-            // Travel along the depth gradient: the front approaches every coast orientation.
-            let phase=depth*3.4+frame.camera_pos.w*1.25+water_fx_noise(p*0.32)*1.1;
-            let breaker=pow(max(sin(phase),0.0),4.0);
-            let runup=0.12+0.28*sin(frame.camera_pos.w*0.6+water_fx_noise(p*0.15));
-            let front=exp(-pow((depth-0.18-runup)*5.0,2.0));
-            foam=max(foam,front*breaker*0.95);
-            foam=max(foam,breaker*exp(-pow((depth-0.7)*2.8,2.0))*0.65);
+    // Recover the directional derivative of the filtered film in metres.
+    // Evaluate screen derivatives before the underwater control-flow split.
+    let film_dx=dpdx(vec2f(vessel_film,shore_film));let film_dy=dpdy(vec2f(vessel_film,shore_film));
+    let det=world_dx.x*world_dy.y-world_dx.y*world_dy.x;
+    var vessel_relief=0.0;
+    var shore_relief=0.0;
+    if(max(vessel_film,shore_film)>0.0 && abs(det)>0.000001) {
+        let gradient_x=(film_dx*world_dy.y-film_dy*world_dx.y)/det;
+        let gradient_y=(film_dy*world_dx.x-film_dx*world_dy.x)/det;
+        let along_light=gradient_x*frame.sun_dir.x+gradient_y*frame.sun_dir.y;
+        let resolved=1.0-smoothstep(0.09,0.38,footprint);
+        vessel_relief=clamp(-0.012*along_light.x,-0.18,0.18)*resolved;
+        shore_relief=clamp(-0.007*along_light.y,-0.12,0.12)*resolved;
+    }
+    // Water's legacy atmosphere follows the body whose centre is up. During
+    // the last solar limb it can already describe an independently aimed moon.
+    let legacy_solar = frame.sky_sun.z >= 0.0;
+    let legacy_dir = normalize(frame.sky_light.xyz);
+    let legacy_lit = legacy_solar || (frame.sky_moon.z >= 0.0 && frame.sky_misc.z > 0.0);
+    let legacy_owns_map = frame.sun_color.w == select(0.0, 1.0, legacy_solar);
+    // The lunar glint already exists while the solar atlas is in use. Its
+    // shadow acquires the new atlas over the surface light's lunar handoff.
+    let legacy_map_weight = select(0.0, frame.sky_optics.w, legacy_owns_map);
+    // In the short overlap an independently placed moon illuminates its own
+    // part of the water while the primary atlas still belongs to the sun.
+    let filtered_sun = ocean_uses_filtered_sun();
+    let radius = ocean_sun_radius();
+    let solar_owns_map = frame.sun_color.w == 1.0;
+    let secondary_legacy = legacy_lit && !legacy_owns_map;
+    let secondary_solar = filtered_sun && !solar_owns_map && frame.sky_sun.z > -radius;
+    var body_cloud = vec2<f32>(1.0);
+    if (!below || max(breaker.x, breaker.y) > 0.0) {
+        body_cloud = water_cloud_visibilities(in.world_pos, !below && (secondary_legacy || secondary_solar), !secondary_legacy || legacy_solar);
+    }
+    let cloud = body_cloud.x;
+    if(below) {
+        if(tip_cover<1.0){
+            let receiver=textureLoad(scene_tex,vec2i(in.clip.xy),0).rgb;
+            let underside=water_underside(in.world_pos,in.level,view_vec,n,breaker,cloud);
+            return vec4f(mix(receiver,underside,tip_cover),1.0);
         }
-        if(water_fx_on(4u) && d0>0.0) {
-            // the obstacles' field is read only where something stands
-            // behind the surface
-            let contact=water_fx_sample(p).w;
-            if(contact>0.02) {
-                let hit=world_from_depth(uv,d0);
-                let ground=water_fx_bed(hit.xy).x;
-                let clearance=in.level-hit.z;
-                // The visible intersection refines the proxy to the actual mesh silhouette.
-                let obstacle=smoothstep(0.18,0.55,hit.z-ground);
-                foam+=obstacle*(1.0-smoothstep(0.03,0.42,clearance))*smoothstep(-0.08,0.03,clearance)*0.45*contact;
-            }
-        }
-        // crests: the wind patches are worked out only where the swell
-        // folds enough to whiten (the first smoothstep is 0 under 0.08)
-        if(water_fx_on(8u) && swell.compression>0.08) {
-            let windpatch=water_fx_noise(p*0.22-frame.camera_pos.w*0.04);
-            foam+=smoothstep(0.08,0.2,swell.compression)*smoothstep(0.45,0.8,windpatch)*0.6;
-        }
-        // Fine breaking filaments already have a narrow, resolved footprint.
-        // Applying the coarse accumulation threshold twice erased slow swimmers.
-        // The torn pattern is the costly part: one for both, and none where
-        // neither the field (under 0.08) nor a wake has foam to tear.
-        var wake_foam=0.0;
-        if(water_fx_on(4u)){wake_foam=smoothstep(0.018,0.18,wake.w);}
-        if(foam>=0.08 || wake_foam>0.0) {
-            let pattern=water_foam_pattern(p,footprint);
-            foam=water_foam_coverage(foam,pattern)+wake_foam*water_foam_coverage(1.0,pattern)*0.55;
-        } else {
-            foam=0.0;
-        }
-        foam=clamp(foam,0.0,1.0)*smoothstep(0.0,0.06,depth);
+        return vec4<f32>(water_underside(in.world_pos,in.level,view_vec,n,breaker,cloud),1.0);
     }
 
     // fresnel (calculateFresnelFactors)
@@ -1561,13 +2913,8 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
     let waver = wavef * 3.0;
     let ref_scale = 0.018;
     var distortion=waver.xy*ref_scale/max(dmod,1.0)*2.0;
-    if(water_fx_on(1u) || water_fx_on(16u)){distortion=n.xy*0.08/max(dmod,1.0);}
+    if(water_fx_on(1u) || water_fx_on(16u) || water_fx_on(65536u)){distortion=n.xy*0.08/max(dmod,1.0);}
     var distort2=clamp(uv+distortion,vec2<f32>(0.0),vec2<f32>(0.999));
-    let surf_dist = dist;
-    var refr_dist = 1e5;
-    if (d0 > 0.0) {
-        refr_dist = distance(world_from_depth(uv, d0), frame.camera_pos.xyz);
-    }
     // shoreline: no distortion where the water is shallow
     let fade = clamp((refr_dist - surf_dist) / 10.0, 0.0, 1.0);
     if(water_fx_on(1u) || water_fx_on(16u)) {
@@ -1576,160 +2923,469 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
     }
     distort2 = mix(uv, distort2, min(1.0, fade * 10.0));
     var d1 = scene_depth_at(distort2);
-    var ref_pos = frame.camera_pos.xyz + view_vec * 1e5;
+    var ref_pos = frame.camera_pos.xyz + view_vec * no_hit_dist;
     if (d1 > 0.0) {
         ref_pos = world_from_depth(distort2, d1);
     }
-    if (distance(ref_pos, frame.camera_pos.xyz) < surf_dist - 0.05) {
-        // the distorted sample is in front of the water: don't refract it.
-        // The depth goes back to the pixel's own with it: kept, the depth of
-        // what stands in front (a leaf, a cliff's edge) left the void behind
-        // deep water without its fog below, and the bare sky showed as white
-        // ripples along everything standing over the sea.
-        distort2 = uv;
-        d1 = d0;
-        ref_pos = frame.camera_pos.xyz + view_vec * refr_dist;
+    let fft_refraction=water_fx_on(2048u) && (water_fx_on(1u) || water_fx_on(16u));
+    if(fft_refraction && d1>d0+max(1e-7,0.025*d1)) {
+        // The deep bed supplies a first estimate of the distorted UV. If it
+        // lands on a much nearer submerged object, bend only over the actual
+        // short water path. A dry hit returns to the undistorted receiver.
+        let path=ocean_refraction_receiver_path(distort2,in.world_pos,ref_pos);
+        let ratio=clamp(ocean_refraction_warp(path)/max(ocean_refraction_warp(refr_dist-surf_dist),1e-6),0.0,1.0);
+        let redo=(1.0-ratio)*(distort2-uv)*frame.screen.xy;
+        if(path<0.0 || dot(redo,redo)>0.25){
+            distort2=mix(uv,distort2,ratio);
+            d1=scene_depth_at(distort2);
+            ref_pos=frame.camera_pos.xyz+view_vec*no_hit_dist;
+            if(d1>0.0){ref_pos=world_from_depth(distort2,d1);}
+        }
     }
-    var fb = textureSampleLevel(scene_tex, lin_clamp, distort2, 0.0).rgb;
+    var in_front=distance(ref_pos,frame.camera_pos.xyz)<surf_dist-0.05;
+    if(fft_refraction && d1>0.0 && (in_front || ref_pos.z>max(in.level,in.world_pos.z)+0.05)){
+        in_front=ocean_refraction_receiver_path(distort2,in.world_pos,ref_pos) < -0.05;
+    }
+    if(in_front){
+        distort2 = uv;
+        ref_pos = opaque_hit;
+        d1 = d0;
+    }
+    var fb:vec3<f32>;
+    if(fft_refraction && (d0>0.0 || d1>0.0)){
+        fb=ocean_refraction_color(distort2,d1);
+    }else{
+        fb=textureSampleLevel(scene_tex,lin_clamp,distort2,0.0).rgb;
+    }
     // Fog of the water volume between the surface and the refracted point.
     if (water_fx_on(256u)) {
         let source_fog=water_source_fog(ref_pos);
         fb=max(fb-source_fog.color,vec3<f32>(0.0))/max(source_fog.transmission,vec3<f32>(0.05));
         let volume=water_fog_segment(ref_pos-in.world_pos,frame.water_normal.w,0.0,max(in.level-ref_pos.z,0.0));
         fb=fb*volume.transmission+volume.color;
-    } else if (d1 <= 0.0) {
-        // Legacy fog: what lies under the water holds its own already, each
-        // layer by its own depth (water_fogs_source; waterF.glsl adds none
-        // to its screen copy). Only where nothing was drawn behind the
-        // surface (the void, the sky under the horizon) does the water take
-        // its fog here, to its far end.
-        let wf = water_fog_view(ref_pos - frame.camera_pos.xyz, frame.water_fog.w);
-        fb = fb * wf.transmission + wf.color;
+    } else if(d1<=0.0) {
+        // Opaque and blended receivers already carry legacy fog at their individual depths.
+        let wf=water_fog_view(ref_pos-frame.camera_pos.xyz,frame.water_fog.w);
+        fb=fb*wf.transmission+wf.color;
     }
 
     // reflection: planar texture, screen-space rays, or the sky
-    var r = reflect(view_vec, normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n, 0.6)));
+    var r = reflect(view_vec, normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n, OCEAN_REFLECTION_TILT)));
     // the direction the sky and the probes are read along: kept above the
     // horizon for Aurora's softened normal; along wave_ibl's ray as it is,
     // as doProbeSample reads it. A steep facet then reflects the probe's
     // lower half, not the sky flipped up, which put a second sun on the
     // water beside the glint (the Legacy Viewer shows one)
+    let swell_light=ocean_swell_light_weights(water_fx.ocean_compare,in.ocean_source_xy.xy-frame.camera_pos.xy);
     var sky_dir = vec3<f32>(r.x, r.y, abs(r.z));
+    if(swell_light.y>0.0) {
+        sky_dir=ocean_swell_sky_ray(view_vec,n,filtered_ocean.xyz,swell_light.y);
+    }
     if (legacy_water && legacy_reflects) {
         r = reflect(view_vec, normalize(wave_ibl));
         sky_dir = r;
     }
-    var radiance = vec3<f32>(0.0);
-    if (frame.misc.z > 0.5) {
-        // the planar reflection stands for the sky and the probes: neither
-        // is read under it
-        let ruv = clamp(uv + n.xy * 0.035 / max(dmod * 0.25, 1.0), vec2<f32>(0.001), vec2<f32>(0.999));
-        radiance = textureSampleLevel(water_refl_tex, lin_clamp, ruv, 0.0).rgb;
-    } else {
-        radiance = sky_color(vec3<f32>(sky_dir.x, sky_dir.y, abs(sky_dir.z)));
-        if (probes_on()) {
-            // without a planar reflection the water reflects its probes
-            // as blurred as the EEP asks (doProbeSample: lod = (1 - gloss) x
-            // max lod, gloss = 1 - blur_multiplier): a sharp sun disc and haze
-            // at lod 0 whitened the surface
-            let lod = clamp(frame.water_params.w, 0.0, 1.0) * probe_max_lod();
-            let s = sample_probes_water(in.world_pos, in.clip.xy, sky_dir, lod);
-            if (s.w > 0.0) {
-                radiance = s.rgb;
-            }
+
+    // The sky, planar capture and probes share sky_dir. SSR always follows
+    // the softened ray r. Direct sun and interface Fresnel use the full normal.
+    let wave_variance=broad_slope_variance+wind.variance;
+    var material_variance=0.0;
+    if(water_fx_on(2048u)){material_variance=ocean_material_variance(frame.water_params.w)+vessel_variance;}
+    let surface_variance=material_variance+wave_variance+overlay_variance;
+    // The intrinsic lobe is shared unchanged. Only resolved/filtered wave
+    // slopes inherit the artistic centre-ray tilt; the EEP overlay is never
+    // part of the optional distant-swell normal restoration.
+    let environment_variance=material_variance+ocean_reflection_variance(wave_variance,swell_light.y)
+                             +ocean_reflection_variance(overlay_variance,0.0);
+    let sky_mean=vec3<f32>(sky_dir.xy,abs(sky_dir.z));
+    let cloud_dx = dpdx(sky_mean);
+    let cloud_dy = dpdy(sky_mean);
+    var radiance:vec3<f32>;
+    var solar_sky_share = 1.0;
+    if(environment_variance>0.0 && horizon_aperture>0.0){
+        let spread=sqrt(2.0*environment_variance)*horizon_aperture;
+        radiance=0.5*(sky_color(ocean_sky_cone_ray(sky_mean,spread))+sky_color(ocean_sky_cone_ray(sky_mean,-spread)));
+    }else{radiance=sky_color(sky_mean);}
+    let clear_sky = radiance;
+    var sky_fallback_weight = 1.0;
+    if (probes_on()) {
+        // without a planar reflection the water reflects its probes
+        // as blurred as the EEP asks (doProbeSample: lod = (1 - gloss) x
+        // max lod, gloss = 1 - blur_multiplier): a sharp sun disc and haze
+        // at lod 0 whitened the surface
+        let blur = clamp(frame.water_params.w, 0.0, 1.0);
+        var lod = blur * probe_max_lod();
+        if(water_fx_on(2048u)){
+            // The FFT budget already contains the EEP material. Adding the
+            // old blur^4 again would make probes rougher than planar/SSR.
+            lod=min(sqrt(sqrt(environment_variance)),1.0)*probe_max_lod();
+        } else if (environment_variance > 0.0) {
+            // Prefiltered probe roughness is perceptual; slope variance
+            // combines in its fourth power, then returns to the probe's LOD.
+            let blur2=blur*blur;
+            lod=min(sqrt(sqrt(blur2*blur2+environment_variance)),1.0)*probe_max_lod();
         }
-        if (frame.misc.y > 0.5) {
-            let hit = ssr_trace(in.world_pos + vec3<f32>(0.0, 0.0, 0.02), r, select(40,16 + i32(water_fx.counts.w) * 12,water_fx.counts.z!=0u));
-            radiance = mix(radiance, hit.rgb, hit.a);
+        let s = sample_probes_water(in.world_pos, in.clip.xy, sky_dir, lod);
+        if (s.w > 0.0) {
+            radiance = s.rgb;
+            solar_sky_share = 0.0;
+            sky_fallback_weight = 0.0;
         }
     }
-    // a downpour's rough surface takes the colour and contrast out of the
-    // reflection
-    radiance = rain_dull(radiance, rain.z * 0.3);
+    if (frame.misc.z > 0.5) {
+        // A clipped planar capture has a coarse terrain silhouette at the
+        // shoreline, even with bilinear sampling. Near contact, transition
+        // to the existing sky/probe fallback instead of reflecting that
+        // staircase into the shallows. This is optical confidence only:
+        // geometry/normal derivatives and offshore reflection stay unchanged.
+        let planar_depth=select(12.0,(refr_dist-surf_dist)*abs(view_vec.z),d0>0.0);
+        let planar_weight=water_planar_shore_weight(planar_depth,!legacy_water);
+        var ruv = uv + n.xy * (0.035*planar_weight) / max(dmod * 0.25, 1.0);
+        var confidence=planar_weight;
+        var aperture=planar_weight*horizon_aperture;
+        if (water_fx_on(2048u) && water_fx_on(1u)) {
+            // The bed affects contact distortion. A submerged object's screen
+            // silhouette cannot invalidate a perfectly usable reflected tree.
+            let depth_bend=water_planar_shore_weight(optical_bed.y,true);
+            let bend=mix(depth_bend,1.0,0.30*exposed_break)*horizon_aperture;
+            ruv=uv+ocean_planar_bend(frame.motion_vp,view_vec,sky_dir,optical_bed.y,bend);
+            let edge=min(ruv,1.0-ruv)*vec2<f32>(textureDimensions(water_refl_tex));
+            var support=smoothstep(0.0,0.12,optical_bed.y);
+            if(support<1.0){
+                // A surveyed shallow cell can lie directly in front of a cliff.
+                // A real planar silhouette still supplies usable radiance here.
+                support=mix(support,1.0,ocean_reflector_coverage(ruv,in.level));
+            }
+            confidence=support*smoothstep(0.0,2.0,min(edge.x,edge.y));
+            // Wetness already limits the unresolved slope in environment_variance.
+            aperture=horizon_aperture;
+        }
+        var local = vec4<f32>(0.0);
+        if (water_fx_on(2048u) && water_fx_on(1u) && horizon_aperture > 0.0) {
+            local = ocean_planar_resolve(in.world_pos, in.level, sky_dir, ruv);
+            local.z *= horizon_aperture;
+        }
+        // The dedicated capture omits the solar disk. Restore its analytic
+        // contribution for exactly the share of probe radiance it replaces.
+        solar_sky_share = 1.0 - (1.0 - solar_sky_share) * (1.0 - confidence) * (1.0 - local.z);
+        sky_fallback_weight *= (1.0 - confidence) * (1.0 - local.z);
+        // Only the transition between the finite hit and the color-only
+        // fallback needs to evaluate both filtered captures.
+        if (local.z < 1.0) {
+            let capture_uv = clamp(ruv, vec2<f32>(0.001), vec2<f32>(0.999));
+            let planar = ocean_planar_radiance(water_refl_tex, lin_clamp, capture_uv, frame.motion_vp,
+                                               view_vec, environment_variance, aperture);
+            radiance = mix(radiance, planar, confidence);
+        }
+        if (local.z > 0.0) {
+            let corrected = ocean_planar_radiance(water_refl_tex, lin_clamp, local.xy, frame.motion_vp,
+                                                  view_vec, environment_variance, horizon_aperture * local.w);
+            radiance = mix(radiance, corrected, local.z);
+        }
+    } else if (frame.misc.y > 0.5 && !(water_fx_on(2048u) && water_fx_on(8192u))) {
+        let hit = ssr_trace_filtered(in.world_pos + vec3<f32>(0.0, 0.0, 0.02), r,
+                            select(40,16 + i32(water_fx.counts.w) * 12,water_fx.counts.z!=0u),
+                            material_variance+ocean_reflection_variance(wave_variance+overlay_variance,0.0));
+        radiance = mix(radiance, hit.rgb, hit.a);
+        sky_fallback_weight *= 1.0 - hit.a;
+        // SSR supplies scene radiance along the reflected normal. A separate
+        // water-to-light query determines whether this wave is in shadow.
+        solar_sky_share = mix(solar_sky_share, 1.0, hit.a);
+    }
+    if (legacy_reflects && sky_fallback_weight > 0.0 && frame.tex_slots.x != 0u && frame.sky_cloud_color.w >= 0.001) {
+        // Captures already contain their reflected cloud. Fill just the sky
+        // share from the water point, retaining the cone-filtered clear sky.
+        let cloudy_sky = cloud_sky_reflection(in.world_pos, sky_mean, clear_sky, cloud_dx, cloud_dy);
+        radiance += (cloudy_sky - clear_sky) * sky_fallback_weight;
+    }
+    radiance=rain_dull(radiance,rain.z*0.3);
     if (!water_fx_on(512u)) { radiance *= df2.y; }
     if (!legacy_reflects) { radiance = vec3<f32>(0.0); }
 
-    // sun glint (punctual light, roughness = blur multiplier)
     let l = normalize(frame.sun_dir.xyz);
     let vv = -view_vec;
-    let h = normalize(l + vv);
-    var rough=clamp(frame.water_params.w,0.02,1.0);
-    if(water_fx_on(1u)){rough=clamp(rough*0.65+footprint*0.06,0.035,0.25);}
-    rough=mix(rough,0.055,smoothstep(0.004,0.045,-wake.z)*0.65);
-    let gn = select(n, legacy_glint_n, legacy_water);
-    // waterF.glsl: punctual = clamp(nl x (diffPunc + specPunc), 0, 10) x
-    // sunlit_linear x shadow x atten, metallic 1 (no diffuse), roughness the
-    // blur multiplier, F0 the `specular` uniform (LLDrawPoolWater: the
-    // light's colour normalized, x (1.5 + 6 x its horizontal part squared),
-    // made linear). The sun colour used to multiply the highlight before the
-    // clamp: its faint tail became a second, larger sun beside the reflected
-    // one (the Legacy Viewer shows one).
-    let light_rgb = frame.sky_obj_light.rgb;
-    let light_hue = select(vec3<f32>(0.0), light_rgb / max(length(light_rgb), 1e-6), dot(light_rgb, light_rgb) > 0.0);
-    let spec_color = srgb_to_linear(light_hue * (1.5 + 6.0 * dot(l.xy, l.xy)));
-    let perceptual = select(rough, frame.water_params.w, legacy_water);
+    let shadow = shadow_lift(shadow_factor(in.world_pos, vec3<f32>(0.0, 0.0, 1.0), dist));
+    let legacy_cloud = select(cloud, body_cloud.y, secondary_legacy);
+    let legacy_visibility = select(0.0, mix(1.0, shadow, legacy_map_weight) * legacy_cloud, legacy_lit);
     let atm = ll_atmos(in.world_pos - frame.camera_pos.xyz);
-    // calcAtmosphericVarsLinear: sunlit made linear only on a sky with a
-    // probe ambiance, then x sky_sunlight_scale (1.5)
     let sunlit_linear = select(srgb_to_linear(atm.sunlit), atm.sunlit, frame.sky_ll.x > 0.5) * 1.5;
-    let glint_lit = legacy_water_punctual(gn, vv, l, perceptual, spec_color) * sunlit_linear * atm.atten;
-    // The sun's shadow, the costliest lookup of the surface, only where
-    // something shows it: the glint, a narrow lobe that is next to nothing
-    // over most of the water (under WATER_GLINT_FLOOR, a thousandth of the
-    // smallest step an 8-bit image can show), or the foam.
-    var shadow = 1.0;
-    if (foam > 0.0 || max(glint_lit.r, max(glint_lit.g, glint_lit.b)) > WATER_GLINT_FLOOR) {
-        shadow = shadow_lift(shadow_factor(in.world_pos, vec3<f32>(0.0, 0.0, 1.0), dist));
-    }
-    let punctual = glint_lit * shadow;
-
     var reflectance = min(1.0,df2.x);
-    var glint = punctual;
+    var glint = vec3<f32>(0.0);
+    let glint_trial = water_fx.ocean_compare.x == 3.0 || water_fx.ocean_compare.x == 5.0;
+    if (filtered_sun) {
+        // The ray Jacobian already integrates resolved FFT tilt. Never
+        // subtract it from the intrinsic material or lost texture detail.
+        let subpixel=max(wave_variance-resolved_slope_variance,0.0);
+        let slope_variance = 0.5 * (material_variance + overlay_variance + subpixel);
+        let sun = frame.sky_sun.xyz;
+        let response = ocean_sun_response(n, vv, sun, sun_ray, sun_ray_dx, sun_ray_dy, radius, slope_variance);
+        let primary = select(1.0, shadow, solar_owns_map);
+        let solar_cloud = select(cloud, body_cloud.y, secondary_solar);
+        if (response > 0.0 && primary > 0.0 && solar_cloud > 0.0) {
+            let source = ocean_horizon_sun(sunlit_linear, radius, solar_sky_share, 6.0 * response);
+            if (any(source > vec3<f32>(0.0))) {
+                let solar_shadow = ocean_glint_shadow(in.world_pos, in.level, sun, radius, primary);
+                glint = 6.0 * response * source * solar_shadow * solar_cloud * atm.atten;
+            }
+        }
+    }
+    if ((!filtered_sun || !legacy_solar) && legacy_lit) {
+        // Legacy Viewer waterF.glsl: metallic punctual lighting with the
+        // normalized, amplified light hue. Also retained for moonlight and
+        // the offline comparison, whose baseline uses this exact response.
+        var rough = clamp(frame.water_params.w, 0.02, 1.0);
+        if (water_fx_on(1u)) { rough = clamp(rough * 0.65 + footprint * 0.06, 0.035, 0.25); }
+        rough = mix(rough, 0.055, smoothstep(0.004, 0.045, -wake.z) * 0.65);
+        // Moonlight and a paused FFT surface use the same material budget.
+        // Preserve the legacy path and the explicit offline glint comparison.
+        if(water_fx_on(2048u) && !glint_trial){rough=min(sqrt(sqrt(surface_variance)),1.0);}
+        let gn = select(n, legacy_glint_n, legacy_water);
+        let light_rgb = frame.sky_obj_light.rgb;
+        let light_hue = select(vec3<f32>(0.0), light_rgb / max(length(light_rgb), 1e-6), dot(light_rgb, light_rgb) > 0.0);
+        let spec_color = srgb_to_linear(light_hue * (1.5 + 6.0 * dot(legacy_dir.xy, legacy_dir.xy)));
+        let perceptual = select(rough, frame.water_params.w, legacy_water);
+        var punctual = legacy_water_punctual(gn, vv, legacy_dir, perceptual, spec_color) * sunlit_linear * legacy_visibility * atm.atten;
+        if (water_fx_on(2048u) && water_fx_on(1u) && !glint_trial && frame.sky_sun.z < 0.0 &&
+            frame.sky_moon.z >= 0.0 && horizon_body_weight(frame.sky_moon.z) > 0.0 && max(punctual.r, max(punctual.g, punctual.b)) > 1e-6) {
+            let moon = frame.sky_moon.xyz;
+            let lunar_radius = 0.035 * frame.sky_moon.w;
+            let lunar_shadow = ocean_glint_shadow(in.world_pos, in.level, moon, lunar_radius, 1.0);
+            punctual *= lunar_shadow;
+        }
+        // Introduce the selected moon's punctual glint continuously as the
+        // solar limb leaves the sea. Its independently oriented source may
+        // be high overhead at the moment the sun's centre crosses zero.
+        let primary_weight = select(1.0, smoothstep(0.0, max(radius, 1e-5), -frame.sky_sun.z), filtered_sun);
+        glint += punctual * primary_weight;
+        // Offline comparison of a modified punctual response.
+        if(!legacy_water && !camera_underwater() && water_fx_on(2048u) && water_fx_on(1u)
+            && glint_trial && wake.z==0.0) {
+            let p=in.ocean_source_xy.xy;
+            if(distance(p,frame.camera_pos.xy)>128.0 && ocean_support_load(1u).y==640.0) {
+                let family=water_fx.wave_frame.micro_wave;
+                let trial=ocean_compare_glint_params(water_fx.ocean_compare.x,ocean_wave_footprint,family.state.y,family.state.z,frame.water_params.w);
+                let transfer=ocean_distant_envelope(p,448.0,640.0).x-ocean_distant_envelope(p,128.0,256.0).x;
+                let weight=ocean_far_eligibility(p,in.level).x*max(0.0,transfer)*ocean_shore_sample(p,in.level).x*trial.y;
+                if(weight>0.0) {
+                    let candidate=legacy_water_punctual(gn,vv,legacy_dir,trial.x,spec_color)*sunlit_linear*legacy_visibility*atm.atten;
+                    glint=mix(punctual,candidate,clamp(weight,0.0,1.0));
+                }
+            }
+        }
+    }
+    if(water_fx_on(2048u) && water_fx_on(4096u)){glint=vec3<f32>(0.0);}
     if (water_fx_on(512u)) {
         // (the glint has its own fresnel, F of pbrPunctual)
         let cos_i = clamp(dot(n,vv),0.0,1.0);
-        reflectance = 0.02037+0.97963*pow(1.0-cos_i,5.0);
+        reflectance = ocean_filtered_fresnel(cos_i,surface_variance,horizon_aperture);
     }
-    var color = mix(fb, radiance, reflectance) + glint;
-    color = mix(fb, color, min(1.0, fade * 60.0));
-    if(foam>0.0) {
+    // Side lighting reveals opposing wave faces in the water leaving the
+    // volume. Preserve pure sky reflections and the undisturbed shallow bed.
+    var body=fb;
+    if(water_fx_on(2048u) && water_fx_on(1u) && water_fx_on(256u) &&
+       water_fx.ocean_compare.x==7.0 && water_fx.ocean_compare.w>=2.0){
+        let incidence=dot(filtered_ocean.xy,l.xy);
+        let face=incidence*inverseSqrt(incidence*incidence+0.040*0.040);
+        let depth=select(12.0,(refr_dist-surf_dist)*abs(view_vec.z),d0>0.0);
+        let light=smoothstep(0.0,0.20,l.z)*frame.sun_dir.w*shadow*cloud;
+        let resolved=smoothstep(0.035,0.18,-view_vec.z)*smoothstep(0.5,5.0,depth);
+        body*=1.0+0.25*face*light*resolved;
+    }
+    // Entrained air contributes only to water leaving the volume. The
+    // reflected sky, scene captures and direct sun remain above this layer.
+    let aerated=max(breaker.y,0.20*shore_disturbance);
+    if(aerated>0.0){
+        let wet_path=smoothstep(0.03,0.60,max(refr_dist-surf_dist,0.0));
+        body=mix(body,ocean_plume_light(shadow*cloud),aerated*wet_path);
+    }
+    var indirect=mix(body, radiance, reflectance);
+    if(swell_light.z>0.0) {
+        let scaled_altitude=(frame.camera_pos.z-in.level)/max(water_fx.caustic_center.z,0.5);
+        indirect*=ocean_swell_indirect_scale(filtered_ocean,vv.z,scaled_altitude,l.xy,swell_light.z);
+    }
+    var color = indirect + glint;
+    if(water_fx_on(2048u) && water_fx_on(1u)){
+        let source=in.ocean_source_xy.xy;
+        // A supported far triangle may still have height after the near-only
+        // displacement reaches zero. Use the height of the actual drawn face.
+        var near_height=0.0;
+        if(swell_light.x<1.0){near_height=ocean_render_displacement(source,in.level).z;}
+        let crest=ocean_swell_lit_crest(near_height,in.world_pos.z-in.level,swell_light.x);
+        let forward=pow(max(dot(-legacy_dir,vv),0.0),3.0);
+        let transmission=clamp(crest*water_fx.caustic_center.w*0.25,0.0,0.28)*(0.2+0.8*forward)*(1.0-reflectance);
+        // A backlit crest receives the same directional shadow as the glint.
+        // The reflected sky and water body already have their own lighting.
+        color+=sqrt(max(frame.water_fog.rgb,vec3<f32>(0.0)))*sunlit_linear*transmission*legacy_visibility;
+    }
+    let path_coverage=mix(min(1.0,fade*60.0),1.0,bank_contact.y);
+    color=mix(fb,color,path_coverage);
+    let spectral_foam=max(ambient_film,shore_film);
+    if(other_foam || max(spectral_foam,vessel_film)>0.0) {
+        let p=in.world_pos.xy;
+        var foam=0.0;
+        var depth=0.0;
+        if(other_foam) {
+            let bed=foam_bed;
+            depth=max(in.level-bed.x,0.0);
+            let field=water_fx_sample(p);
+            // Shore depth always comes from terrain, never an avatar or submerged
+            // mesh in the opaque depth. Contact refinement is masked below.
+            foam=smoothstep(0.3,0.95,foam_mass)*0.55*(1.0-shore_weight);
+            // Only the matching water plane can receive the FFT shore history.
+            if (water_fx_on(2048u) && water_fx_on(2u) && abs(bed.y - in.level) > 0.001) { foam = 0.0; }
+            if(!water_fx_on(2048u) && water_fx_on(2u) && depth<2.0) {
+                // Traditional water uses the same procedural swash as its local solver.
+                let phase=dot(p,vec2<f32>(0.47,0.29))-frame.camera_pos.w*0.82;
+                let irregular=0.78+0.22*sin(dot(p,vec2<f32>(-0.19,0.31))-frame.camera_pos.w*0.37);
+                let breaker=pow(max(sin(phase),0.0),4.0);
+                let runup=0.25+0.12*sin(phase-0.65);
+                let front=exp(-pow((depth-runup)*3.6,2.0));
+                let activity=max(select(0.0,0.3,water_fx_on(1u)),smoothstep(0.015,0.25,length(field.xy)));
+                foam=max(foam,front*breaker*irregular*activity*0.65);
+            }
+            if(water_fx_on(4u) && d0>0.0 && water_fx_on(2048u)) {
+                let candidate=field.w;
+                let contact=ocean_object_contact(in.world_pos-opaque_hit,contact_normal,candidate);
+                // A stationary waterline is not a foam source. Only the existing
+                // incident-wave history and whitecap film can provide whitewater.
+                // The visual bed may itself contain this hull. Its conservative
+                // height must not erase existing film at a proven wet contact.
+                depth=max(depth,0.06*contact);
+            } else if(water_fx_on(4u) && d0>0.0) {
+                let hit=opaque_hit;
+                let ground=water_fx_bed(hit.xy).x;
+                let clearance=in.level-hit.z;
+                // The visible intersection refines the proxy to the actual mesh silhouette.
+                let obstacle=smoothstep(0.18,0.55,hit.z-ground);
+                foam+=obstacle*(1.0-smoothstep(0.03,0.42,clearance))*smoothstep(-0.08,0.03,clearance)*0.45*max(field.w*(1.0-water_contact_near(p)),wake.w);
+            }
+            if(water_fx_on(8u) && !water_fx_on(2048u)) {
+                let wave=water_swell_controlled(p,water_fx.counts.w,water_fx.wave_frame.macro_wave);
+                let windpatch=water_fx_noise(p*0.22-frame.camera_pos.w*0.04);
+                foam+=smoothstep(0.08,0.2,wave.compression)*smoothstep(0.45,0.8,windpatch)*0.6;
+            }
+        }
+        let pattern=water_foam_pattern(p,footprint);
+        foam=water_foam_coverage(foam,pattern);
+        // Fine breaking filaments already have a narrow, resolved footprint.
+        // Applying the coarse accumulation threshold twice erased slow swimmers.
+        if(water_fx_on(4u)){foam+=(1.0-exp(-wake.w*3.0))*water_foam_coverage(1.0,pattern)*0.55;}
+        foam=clamp(foam,0.0,1.0)*smoothstep(0.0,0.06,depth);
+        let traditional_foam=foam;
+        foam=max(foam,spectral_foam);
         let nl=max(frame.sun_dir.z,0.0);
-        var foam_light=(frame.sky_horizon.rgb*0.3+frame.sun_color.rgb*nl*shadow/PI)*0.75;
+        var foam_light=(frame.sky_horizon.rgb*0.3+frame.sun_color.rgb*nl*shadow*cloud/PI)*0.75;
         if(is_classic_sky()) {
             // Classic water uses the sky's radiance units. Limit highlights
             // without shifting their hue or inheriting the seabed's GTAO.
-            let lit=(frame.sky_horizon.rgb*0.38+frame.sun_color.rgb*nl*shadow*0.7)*0.85;
+            let lit=(frame.sky_horizon.rgb*0.38+frame.sun_color.rgb*nl*shadow*cloud*0.7)*0.85;
             let peak=max(lit.r,max(lit.g,lit.b));
             foam_light=lit/max(1.0,peak/1.15);
         }
+        // Partition the existing max-union instead of layering two opacities.
+        // Traditional/contact coverage keeps priority. Only spectral excess uses the new material.
+        if(spectral_foam>traditional_foam) {
+            let foam_normal=normalize(vec3<f32>(filtered_ocean.xy*0.65,filtered_ocean.z));
+            let shore_share=max(shore_film-ambient_film,0.0)/max(shore_film,0.0001);
+            let spectral_light=ocean_film_light(foam_normal,mix(breaker.z,shore_relief,shore_share),vv,shadow*cloud);
+            foam_light=mix(max(foam_light,vec3<f32>(0.0)),max(spectral_light,vec3<f32>(0.0)),
+                (spectral_foam-traditional_foam)/foam);
+        }
+        let water=color;
         color=mix(color,max(foam_light,vec3<f32>(0.0)),foam*0.9);
+        // Only the remaining vessel-covered area replaces reflected radiance.
+        // Opaque foam, wet pores and open water thus partition a single pixel.
+        let vessel_area=max(vessel_film-foam,0.0);
+        if(vessel_area>0.0){
+            let dense=max(vessel_film_light(n,vessel_relief,vv,shadow*cloud),vec3<f32>(0.0));
+            color+=(dense-water)*(0.98*vessel_area);
+        }
     }
-    color = rain_dull(color, rain.w);
     // waterF.glsl: frag_color = min(vec4(1), max(color, vec4(0))). The
     // surface never goes past white before the exposure, and a value that is
     // not a number does not spread through the bloom.
     color = clamp(select(color, vec3<f32>(0.0), color != color), vec3<f32>(0.0), vec3<f32>(1.0));
     // The upper face is viewed through air. Opaque source water fog was
     // removed above; do not add another fictitious submerged interval here.
+    color=rain_dull(color,rain.w);
     if(camera_underwater()) {
         let fog=water_fog_view(rel,frame.water_normal.w);
         color=color*fog.transmission+fog.color;
     } else {
-        // The Legacy air haze, enhanced water or not: waterF.glsl has none of
-        // its own, but the water writes depth and doAtmospherics runs after
-        // it (renderGeomPostDeferred: "just before post water alpha"), so
-        // hazeF.glsl blends over the surface, on every sky. Aurora's classic
-        // air fog (a mix to a fog colour) made that colour near white under
-        // a hazy, bright classic sky. Through ll_haze, as the objects beside
-        // it (hazeF.glsl's blend uses atten.r, ll_haze the whole atten:
-        // TASKS.md), with calcAtmosphericVars in hazeF's eye space
-        // (ll_atmos_eye): in world space its glow put a second sun on the sea.
-        color = ll_haze(color, ll_atmos_eye(in.world_pos - frame.camera_pos.xyz));
-        // the weather's fog over the surface, once: what is seen through it
-        // took the water's fog alone (apply_fog)
-        color = weather_fog(color, in.world_pos);
+        // Legacy hazeF runs over water depth after the surface pass.
+        if (water_fx_on(2048u)) {
+            color = ocean_air_haze(color, view_vec, atm.atten);
+        } else {
+            color = ll_haze(color, ll_atmos_eye(rel));
+        }
+        color=weather_fog(color,in.world_pos);
+    }
+    // Diagnostic material only; all original depth/discard/underwater paths stay.
+    if(!camera_underwater() && (water_fx.ocean_compare.x==1.0 || water_fx.ocean_compare.x==2.0) && water_fx_on(2048u) && water_fx_on(1u)) {
+        let p=in.ocean_source_xy.xy;
+        if(distance(p,frame.camera_pos.xy)>128.0 && ocean_support_load(1u).y==640.0) {
+            let c=ocean_far_eligibility(p,in.level).x;
+            let transfer=ocean_distant_envelope(p,448.0,640.0).x-ocean_distant_envelope(p,128.0,256.0).x;
+            let weight=c*max(0.0,transfer);
+            if(weight>0.0) {
+                color=ocean_compare_material(color,water_fx.ocean_compare.x,weight,compare_normal,n);
+            }
+        }
+    }
+    if(bank_cover<1.0){
+        // scene_tex already contains the lit and hazed opaque pixel. At zero
+        // film thickness the water must reproduce that exact receiver, including
+        // its texture, without a second haze pass or foam on the dry edge.
+        let bank=textureLoad(scene_tex,vec2<i32>(in.clip.xy),0).rgb;
+        color=mix(bank,color,bank_cover);
     }
     return vec4<f32>(color, 1.0);
+}
+
+// Use the visible part of a setting disk for the water's geometric shadow.
+// The cloud sample uses the primary emitter centroid from the frame.
+fn ocean_visible_body_ray(body: vec3<f32>, radius: f32) -> vec3<f32> {
+    return normalize(vec3<f32>(body.xy, max(body.z, 0.5 * (radius + body.z))));
+}
+
+// A ray lacking capture data (including an off-screen light) falls back to
+// the directional shadow map. A verified blocker affects only this receiver.
+fn ocean_glint_shadow(surface: vec3<f32>, level: f32, body: vec3<f32>, radius: f32, primary: f32) -> f32 {
+    let weight = horizon_body_weight(body.z);
+    if (weight <= 0.0) { return primary; }
+    let ray = ocean_visible_body_ray(body, radius);
+    let origin = vec3<f32>(surface.xy, max(level, surface.z) + 0.04);
+    var visible: f32;
+    if (frame.misc.z > 0.5 && abs(level - frame.params.y) <= 0.001) {
+        visible = ocean_light_visibility(water_refl_depth, lin_clamp, frame.water_refl_vp, origin, ray);
+    } else {
+        visible = ocean_light_visibility(depth_tex, lin_clamp, frame.view_proj, origin, ray);
+    }
+    return mix(primary, min(primary, visible), weight);
+}
+
+fn ocean_horizon_sun(legacy: vec3<f32>, radius: f32, sky_share: f32, glint_weight: f32) -> vec3<f32> {
+    let sun = frame.sky_sun.xyz;
+    let weight = horizon_body_weight(sun.z);
+    if (weight <= 0.0) { return legacy; }
+    let source = horizon_sun_source(legacy);
+    // A far tail of the Gaussian can be nonzero over half the sea. Bound
+    // its final HDR contribution before fetching disk or depth maps.
+    if (glint_weight * max(source.r, max(source.g, source.b)) < 1e-6) { return vec3<f32>(0.0); }
+    var visible = sky_share;
+    // A disk centred on the sea horizon has only its upper half in view.
+    let r = max(radius, 1e-5);
+    visible *= select(0.0, smoothstep(-r, r, sun.z), frame.sky_sun.w > 0.0);
+    var image = vec3<f32>(1.0);
+    if (visible > 0.0) {
+        if (frame.tex_slots.y != 0u) {
+            // A filtered disk responds to the integrated tint and alpha of
+            // a custom EEP sun. Its BRDF already integrates the angular area.
+            let texel = sample_tex_level(frame.tex_slots.y, vec2<f32>(0.5), 16.0);
+            image = srgb_to_linear(texel.rgb) * texel.a;
+        }
+    }
+    return source * mix(vec3<f32>(1.0), image * visible, weight);
 }
 
 @fragment
@@ -1781,6 +3437,13 @@ fn fs_water_exclusion(in:VsOut)->WaterMaskOut {
     return WaterMaskOut(vec4<f32>(0.0,0.0,0.0,1.0),water_interface_depth(in.clip.w));
 }
 
+// Same exclusion vertex/clip path and scalar as the original mask producer.
+// Only its scalar output is needed during the gate-specific depth replay.
+@fragment
+fn fs_water_exclusion_interface(in:VsOut)->@builtin(frag_depth) f32 {
+    return water_interface_depth(in.clip.w);
+}
+
 @fragment
 fn fs_water_interface(in:WaterOut)->@builtin(frag_depth) f32 {
     return water_interface_depth(in.clip.w);
@@ -1795,27 +3458,189 @@ struct WaterParticleOut {
     @location(3) @interpolate(flat) kind: u32,
     @location(4) @interpolate(flat) level: f32,
     @location(5) normal: vec3<f32>,
+    // Launch-rim XY and aeration of a broad impact. Other particles default to zero.
+    @location(6) impact_rim: vec3<f32>,
 };
 fn particle_water_level(p:vec2<f32>,level:f32)->f32 {
+    if(water_fx_on(2048u)){return vessel_contact_world_height(p,level);}
     if(!water_fx_on(1u)){return level;}
-    return level+water_swell(p,water_fx.clock.x,water_fx.counts.w).offset.z*smoothstep(0.08,2.4,level-water_fx_bed(p).x);
+    return water_swell_height_controlled(p,level,smoothstep(0.08,2.4,level-water_fx_bed(p).x),water_fx.counts.w,water_fx.wave_frame.macro_wave);
+}
+// BEGIN HULL CONTACT GEOMETRY
+// A live contact is one side of the hull. Its root is sampled on the current
+// waterline by the viewer. The outer edge advances outboard and aft, landing
+// in the same footprint used by the regional foam stamp.
+struct VesselContactVertex {
+    point: vec3<f32>, life: f32, uv: vec2<f32>, kind: u32, normal: vec3<f32>,
+};
+// Kind 10 stores its aft and forward root offsets as two signed 12-bit
+// values in four-millimetre units. The bias reserves zero for box fallback.
+struct VesselSheetShape {
+    offsets: vec2<f32>,
+    wet: vec2<bool>,
+};
+fn vessel_sheet_shape(encoded: f32) -> VesselSheetShape {
+    let bits = u32(max(encoded - 1.0, 0.0));
+    let halves = vec2<u32>(bits & 4095u, bits >> 12u);
+    let steps = vec2<i32>(halves ^ vec2<u32>(2048u)) - vec2<i32>(2048);
+    // A confirmed dry endpoint uses the reserved -2048 code. An unknown
+    // section uses the complete box fallback (encoded zero, both ends wet).
+    let wet = steps != vec2<i32>(-2048);
+    return VesselSheetShape(select(vec2<f32>(0.0), vec2<f32>(steps) * 0.004, wet), wet);
+}
+fn vessel_root_shift(ends: vec2<f32>, u: f32) -> f32 {
+    return select(ends.x, ends.y, u >= 0.0) * min(abs(u), 1.0);
+}
+fn vessel_contact_point(event:WaterFxEvent, u:f32, v:f32, time:f32)->vec4<f32> {
+    let forward=event.motion.xy/max(length(event.motion.xy),0.001);
+    let outboard=vec2<f32>(-forward.y,forward.x)*event.motion.z;
+    let strength=clamp(event.motion.w,0.0,1.0);
+    let span=clamp(0.28*event.params.w,0.24,1.6);
+    let reach=clamp(0.48*event.params.x,0.16,0.80)*(0.45+0.55*strength);
+    let shape=vessel_sheet_shape(event.position.z);
+    // Keep vertices on the original longitudinal grid. A half-sheet tapers
+    // at its two known wet stations, reaching zero on the unmeasured half.
+    let envelope_u=select(2.0*u+select(-1.0,1.0,shape.wet.x),u,all(shape.wet));
+    let taper=select(0.0,max(0.0,1.0-envelope_u*envelope_u),any(shape.wet));
+    // Coherent travelling undulations. Time and contact position are never
+    // re-seeded at packet boundaries; an undulation travels towards the stern.
+    let phase=u*5.8+time*6.2+event.motion.z*1.73;
+    let edge=0.78+0.14*sin(phase)+0.08*sin(phase*1.64+1.32);
+    let spread=reach*(0.42+0.58*taper)*edge;
+    // The lip reaches slightly beyond the landing, then folds inward.
+    let across=(v+0.60*v*sin(3.141593*v))*spread;
+    let root=event.position.xy+forward*(u*span)
+        +outboard*vessel_root_shift(shape.offsets,u);
+    let xy=root+outboard*across-forward*(0.50+0.60*v*(1.0-v))*across;
+    // Three cross-sheet quads sample the sloping face, crest and plunging
+    // outer lip. The root and impact point meet the displaced water surface.
+    let arc=4.0*v*(1.0-v)*(1.0+0.65*v);
+    let peak=0.58+0.42*smoothstep(-0.65,0.76,sin(phase)+0.33*sin(phase*1.73));
+    let lift=arc*taper*reach*(0.13+0.30*strength)*edge*peak;
+    return vec4<f32>(xy,lift,smoothstep(0.0,0.32,taper)*smoothstep(0.04,0.48,strength));
+}
+fn vessel_spray_hash(x:f32)->f32{
+    return fract(sin(x*19.117+4.73)*1031.73);
+}
+// Only committed landing intervals have reached the first emission age.
+fn vessel_contact_drop(event:WaterFxEvent, index:u32, time:f32)->vec4<f32>{
+    let velocity=event.motion.xy;
+    let forward=velocity/max(length(velocity),0.001);
+    let outboard=vec2<f32>(-forward.y,forward.x)*event.motion.z;
+    let strength=clamp(event.motion.w,0.0,1.0);
+    let seed=event.position.w*47.1+event.motion.z*8.43+f32(index)*3.19;
+    let age=time-event.position.w;
+    let flight=age-(0.064+0.045*vessel_spray_hash(seed));
+    let reach=clamp(0.48*event.params.x,0.16,0.80)*(0.45+0.55*strength);
+    let p=event.position.xy+forward*((vessel_spray_hash(seed+2.6)-0.5)*min(event.params.w,1.1))
+                          -outboard*(0.20*reach);
+    let launch_z=reach*(0.08+0.26*strength);
+    let horizontal=velocity*(0.18+0.15*vessel_spray_hash(seed-1.2))+outboard*(0.35+0.85*strength);
+    let rise=launch_z+(0.54+0.82*strength)*flight-4.905*flight*flight;
+    let alive=smoothstep(0.0,0.025,flight)*smoothstep(0.0,0.055,rise)
+             *smoothstep(0.33,0.84,strength)*(1.0-smoothstep(0.51,0.57,age));
+    return vec4<f32>(p+horizontal*flight,rise,alive);
+}
+fn vessel_contact_vertex(event:WaterFxEvent,index:u32,count:u32,vertex:u32,time:f32,
+                         cam_right:vec3<f32>,cam_up:vec3<f32>,droplets:bool)->VesselContactVertex{
+    let corners=array<vec2<f32>,6>(vec2<f32>(0.,0.),vec2<f32>(1.,0.),vec2<f32>(1.,1.),
+                                    vec2<f32>(0.,0.),vec2<f32>(1.,1.),vec2<f32>(0.,1.));
+    let corner=corners[vertex%6u];
+    if(event.params.y==10.0){
+        let u=2.0*(f32(index)+corner.x)/f32(count)-1.0;
+        let bands=array<f32,4>(0.,0.42,0.74,1.0);
+        let v=bands[vertex/6u+u32(corner.y)];
+        let p=vessel_contact_point(event,u,v,time);
+        let tangent=vessel_contact_point(event,u+0.001,v,time).xyz-p.xyz;
+        let face=vessel_contact_point(event,u,v+0.001,time).xyz-p.xyz;
+        let n=cross(tangent,face)*event.motion.z;
+        return VesselContactVertex(p.xyz,p.w,vec2<f32>(u,v),5u,n*inverseSqrt(max(dot(n,n),1e-20)));
+    }
+    if(!droplets || index>=select(1u,2u,count>=12u) || vertex>=6u){
+        return VesselContactVertex(vec3<f32>(0.),0.,vec2<f32>(0.),6u,vec3<f32>(0.,0.,1.));
+    }
+    let drop=vessel_contact_drop(event,index,time);
+    let uv=2.0*corner-1.0;
+    let radius=(0.011+0.012*vessel_spray_hash(f32(index)))*clamp(event.params.x,0.65,1.65);
+    let size=select(0.0,radius,vertex<6u && droplets);
+    let offset=(cam_right*uv.x+cam_up*uv.y*1.45)*size;
+    return VesselContactVertex(drop.xyz+offset,select(0.0,drop.w,vertex<6u && droplets),uv,6u,vec3<f32>(0.,0.,1.));
+}
+// Output is premultiplied. Transmission is the existing composited scene
+// under the sheet. Fine holes and tear fragments expose the same sea under it.
+fn vessel_sheet_noise(p:vec2<f32>)->f32{
+    let cell=floor(p);let f=fract(p);let a=f*f*(3.0-2.0*f);
+    let seed=dot(cell,vec2<f32>(1.0,37.0));
+    return mix(mix(vessel_spray_hash(seed),vessel_spray_hash(seed+1.0),a.x),
+               mix(vessel_spray_hash(seed+37.0),vessel_spray_hash(seed+38.0),a.x),a.y);
+}
+fn vessel_contact_radiance(kind:u32,uv:vec2<f32>,life:f32,normal:vec3<f32>,
+                           world:vec3<f32>,view:vec3<f32>,horizon:vec3<f32>,sky_reflected:vec3<f32>,
+                           sun:vec3<f32>,light_dir:vec3<f32>,time:f32)->vec4<f32>{
+    let n=normal*select(-1.0,1.0,dot(normal,view)>=0.0);
+    if(kind==6u){
+        let disc=1.0-smoothstep(0.22,1.0,dot(uv,uv));
+        let alpha=0.64*disc*life;
+        return vec4<f32>((0.70*horizon+0.18*sun+0.32*sky_reflected)*alpha,alpha);
+    }
+    let v=uv.y;
+    let grazing=0.0204+0.9796*pow(1.0-clamp(abs(dot(n,view)),0.0,1.0),5.0);
+    // Two scales of advected, sheared noise tear small oblique patches out
+    // of the lip. The film disappears into clear water at both waterlines.
+    let warped=vec2<f32>(uv.x*3.1+v*2.25+time*0.78,v*2.4-uv.x*1.40-time*0.32);
+    let low=vessel_sheet_noise(warped);
+    let fine=vessel_sheet_noise(warped*2.95+vec2<f32>(low*1.4,time*0.47));
+    let pattern=0.70*low+0.30*fine;
+    let lip=smoothstep(0.20,0.66,v)*(1.0-smoothstep(0.73,1.0,v));
+    let frost=lip*smoothstep(0.44,0.69,pattern)*(0.20+0.50*fine);
+    let scatter=frost*(0.68*horizon+sun*(0.10+0.22*max(n.z,0.0)));
+    let reflectance=(0.012+0.26*grazing)*(1.0-frost);
+    let veil=smoothstep(0.0,0.19,v)*(1.0-smoothstep(0.82,1.0,v))*(0.24+0.76*smoothstep(0.20,0.72,low))*life;
+    return vec4<f32>((reflectance*sky_reflected+scatter)*veil,(reflectance+frost)*veil);
+}
+// END HULL CONTACT GEOMETRY
+
+fn vessel_contact_world_height(p:vec2<f32>,level:f32)->f32 {
+    // Reconstruct the world-space chart just as the displaced ocean mesh does.
+    // The geometric hull displacement adds no XY shift.
+    let source=p-ocean_render_displacement(p,level).xy;
+    return level+ocean_render_displacement(source,level).z+vessel_wave(p,level).z
+        +fft_local_wave(p,level,water_wake_sample(p,level),false).z;
 }
 @vertex
 fn vs_water_particle(@builtin(vertex_index) vertex: u32,@builtin(instance_index) instance: u32) -> WaterParticleOut {
     let counts=array<u32,4>(4u,6u,8u,12u); let count=counts[min(water_fx.counts.w,3u)]; let event=water_events[instance/count]; let index=instance%count;
+    if(event.params.y==10.0 || event.params.y==11.0){
+        let distance_fade=1.0-smoothstep(38.0,62.0,distance(event.position.xy,frame.camera_pos.xy));
+        var out:WaterParticleOut;
+        out.clip=vec4<f32>(2.,2.,2.,1.);
+        if(distance_fade<=0.0 || !water_fx_on(262144u)){return out;}
+        let vc=vessel_contact_vertex(event,index,count,vertex,water_fx.clock.x,
+            frame.cam_right.xyz,frame.cam_up.xyz,water_fx_on(524288u));
+        out.kind=vc.kind;out.uv=vc.uv;out.normal=vc.normal;out.life=vc.life*distance_fade;
+        if(vc.kind==6u && vc.life<=0.0){return out;}
+        let level=vessel_contact_world_height(vc.point.xy,event.params.z);
+        // Launch Z is the collector's frozen macro surface. The current ocean
+        // still occludes a droplet when a crest passes through its flight.
+        let base=select(level,event.position.z,vc.kind==6u);
+        out.world=vec3<f32>(vc.point.xy,base+vc.point.z);out.level=level;
+        out.clip=world_clip(out.world);
+        return out;
+    }
     let age=water_fx.clock.x-event.position.w; let bubble=event.params.y==1.0;
     let entry=event.params.y==5.0;let fan=event.params.y==7.0;
     let footfall=fan && event.params.w>0.5;
     let h=water_fx_hash(vec2<f32>(f32(index)+event.motion.x*8.0,event.position.w*19.0+event.motion.y*8.0));
     let angle=h.x*6.283185; let direction=vec2<f32>(cos(angle),sin(angle));
-    var pos=event.position.xyz; var size=0.004+h.y*0.006; var life=0.0;
+    var pos=event.position.xyz; var particle_level=event.params.z; var size=0.004+h.y*0.006; var life=0.0;
     var velocity=vec3<f32>(0.0);var elongation=0.0;
     if(bubble && water_fx_on(128u)) {
         let rise=0.22+h.y*0.14;
         pos+=vec3<f32>(direction*0.035*sin(age*2.2+h.x)+event.motion.xy*age*0.025,rise*age);
         size*=1.0+age*0.1;
         life=smoothstep(0.0,0.15,age)*(1.0-smoothstep(2.5,3.0,age));
-        life*=smoothstep(0.0,0.04,particle_water_level(pos.xy,event.params.z)-pos.z);
+        particle_level=particle_water_level(pos.xy,event.params.z);
+        life*=smoothstep(0.0,0.04,particle_level-pos.z);
         let bubbles=2u+min(water_fx.counts.w,2u);
         if(index>=bubbles){life=0.0;}
     } else if ((event.params.y==0.0 || entry || fan) && water_fx_on(64u)) {
@@ -1861,7 +3686,8 @@ fn vs_water_particle(@builtin(vertex_index) vertex: u32,@builtin(instance_index)
         velocity=vec3<f32>(horizontal*exp(-max(flight,0.0)*1.1),launch-9.81*flight);
         elongation=min(length(velocity)*select(0.010,0.016,entry),select(0.035,0.09,entry));
         life=smoothstep(0.0,0.025,flight)*(1.0-smoothstep(select(0.28,0.7,entry),select(0.65,1.5,entry),flight));
-        life*=smoothstep(-0.01,0.025,pos.z-particle_water_level(pos.xy,event.params.z));
+        particle_level=particle_water_level(pos.xy,event.params.z);
+        life*=smoothstep(-0.01,0.025,pos.z-particle_level);
         var droplets=select(min(count,max(3u,u32(ceil(event.motion.w*10.0)))),count,entry || fan);
         if(footfall){droplets=min(count,max(4u,2u+u32(ceil(event.motion.w*10.0))));}
         if(index>=droplets){life=0.0;}
@@ -1881,13 +3707,16 @@ fn vs_water_particle(@builtin(vertex_index) vertex: u32,@builtin(instance_index)
         let tip=0.9+0.075*sin(theta*7.0+event.position.w*3.0)+0.045*sin(theta*13.0-event.position.w);
         let height=max(0.0,(1.8+event.motion.w*1.05)*age-4.905*age*age)*tip;
         let radius=event.params.x+age*(0.85+event.motion.w*0.3)+top*top*height*0.5;
-        pos=vec3<f32>(event.position.xy+direction*radius,event.params.z+0.012+top*height);
+        pos=vec3<f32>(event.position.xy+direction*radius,event.position.z+0.012+top*height);
         life=smoothstep(0.0,0.035,age)*(1.0-smoothstep(0.65,1.2,age))*smoothstep(0.0,0.05,height);
         if(age<0.0 || !water_fx_on(64u)){life=0.0;}
         var crown:WaterParticleOut;
         crown.clip=world_clip(pos);crown.world=pos;crown.uv=vec2<f32>(u*2.0-1.0,top*2.0-1.0);
         crown.life=life;crown.kind=2u;crown.level=event.params.z;
+        if(water_fx_on(2048u)){crown.level=particle_water_level(pos.xy,event.params.z);}
         crown.normal=normalize(vec3<f32>(direction,-top));
+        let aeration=smoothstep(0.47,0.58,event.params.x)*smoothstep(0.85,1.5,event.motion.w);
+        crown.impact_rim=vec3<f32>(event.position.xy+direction*event.params.x,aeration);
         return crown;
     }
     if(fan && index<2u) {
@@ -1911,6 +3740,7 @@ fn vs_water_particle(@builtin(vertex_index) vertex: u32,@builtin(instance_index)
         var sheet:WaterParticleOut;
         sheet.clip=world_clip(pos);sheet.world=pos;sheet.uv=vec2<f32>(across,corner.y);
         sheet.life=life;sheet.kind=4u;sheet.level=event.params.z;
+        if(water_fx_on(2048u)){sheet.level=particle_water_level(pos.xy,event.params.z);}
         sheet.normal=normalize(vec3<f32>(radial,-top*1.3));
         return sheet;
     }
@@ -1921,10 +3751,24 @@ fn vs_water_particle(@builtin(vertex_index) vertex: u32,@builtin(instance_index)
     let offset=across*corner.x*size+along*corner.y*(size+elongation);
     pos+=frame.cam_right.xyz*offset.x+frame.cam_up.xyz*offset.y;
     var out: WaterParticleOut; out.clip=world_clip(pos);out.world=pos;out.uv=corner;
-    out.life=life;out.kind=select(select(0u,3u,entry),1u,bubble);out.level=event.params.z;out.normal=vec3<f32>(0.0,0.0,1.0);
+    out.life=life;out.kind=select(select(0u,3u,entry),1u,bubble);out.level=select(event.params.z,particle_level,water_fx_on(2048u));out.normal=vec3<f32>(0.0,0.0,1.0);
     return out;
 }
 fn water_particle_color(in: WaterParticleOut) -> vec4<f32> {
+    if(in.kind==5u || in.kind==6u){
+        let face=cross(dpdx(in.world),dpdy(in.world));
+        if(in.life<=0.001){discard;}
+        let view=normalize(frame.camera_pos.xyz-in.world);
+        let geometric=face*inverseSqrt(max(dot(face,face),1e-24));
+        let n=select(geometric,in.normal,in.kind==5u && dot(in.normal,in.normal)>0.2);
+        let direction=reflect(-view,n);
+        let reflected=sky_color(vec3<f32>(direction.xy,abs(direction.z)));
+        let direct=frame.sun_color.rgb*cloud_direct_visibility(in.world,frame.sun_dir.xyz);
+        let glass=vessel_contact_radiance(in.kind,in.uv,in.life,n,in.world,view,
+            frame.sky_horizon.rgb,reflected,direct,frame.sun_dir.xyz,water_fx.clock.x);
+        if(glass.a<0.002){discard;}
+        return vec4<f32>(apply_fog(glass.rgb/glass.a,in.world)*glass.a,glass.a);
+    }
     if(in.kind==2u || in.kind==4u) {
         let top=in.uv.y*0.5+0.5;
         let ragged=water_fx_noise(in.world.xy*7.0+vec2<f32>(in.level,top*3.0));
@@ -1935,13 +3779,27 @@ fn water_particle_color(in: WaterParticleOut) -> vec4<f32> {
         let normal=normalize(in.normal+vec3<f32>((ragged-0.5)*0.12,(fine-0.5)*0.12,0.0));
         let fresnel=0.02037+0.97963*pow(1.0-abs(dot(normal,view)),5.0);
         var alpha=(0.22+fresnel*0.28+edge*0.32)*holes*in.life;
+        var aeration=0.0;
+        if(in.impact_rim.z>0.0) {
+            // These patches travel with the sheet, including across sector boundaries.
+            // Air collects on parts of the rolling lip and in occasional draining fingers.
+            let rim=in.impact_rim.xy;
+            let fold=water_fx_noise(rim*3.8);
+            let grain=water_fx_noise(rim*7.9+vec2<f32>(18.1,-5.7));
+            let connected=smoothstep(0.29,0.54,0.72*fold+0.28*grain);
+            let lip=smoothstep(0.68+grain*0.15,0.88+grain*0.08,top);
+            let streak=smoothstep(0.56,0.78,fold*0.55+grain*0.45)*smoothstep(0.30,0.76,top);
+            aeration=in.impact_rim.z*connected*max(lip,streak*0.82);
+            alpha+=(1.0-alpha)*aeration*in.life*0.82;
+        }
         if(in.life<=0.001 || alpha<0.005){discard;}
         let uv=clamp(screen_uv(in.clip.xy)+vec2<f32>(dot(normal,frame.cam_right.xyz),-dot(normal,frame.cam_up.xyz))*0.006*in.life,vec2<f32>(0.001),vec2<f32>(0.999));
         let transmitted=textureSampleLevel(scene_tex,lin_clamp,uv,0.0).rgb;
         let reflection=reflect(-view,normal);
         let reflected=sky_color(vec3<f32>(reflection.xy,abs(reflection.z)));
-        let light=frame.sky_horizon.rgb*0.4+frame.sun_color.rgb*max(frame.sun_dir.z,0.0)*0.4;
-        let color=mix(transmitted*0.94,reflected,fresnel*0.7)+light*(0.04+edge*select(0.42,0.65,in.kind==4u));
+        let light=frame.sky_horizon.rgb*0.4+frame.sun_color.rgb*max(frame.sun_dir.z,0.0)*0.4*cloud_direct_visibility(in.world,frame.sun_dir.xyz);
+        var color=mix(transmitted*0.94,reflected,fresnel*0.7)+light*(0.04+edge*select(0.42,0.65,in.kind==4u));
+        color=mix(color,(light*1.9+reflected*0.14)*vec3<f32>(0.91,0.97,1.0),aeration);
         let depth=scene_depth_at(screen_uv(in.clip.xy));
         if(depth>0.0) {
             let behind=world_from_depth(screen_uv(in.clip.xy),depth);
@@ -1958,13 +3816,18 @@ fn water_particle_color(in: WaterParticleOut) -> vec4<f32> {
     let normal=frame.cam_right.xyz*sphere.x+frame.cam_up.xyz*sphere.y+normalize(frame.camera_pos.xyz-in.world)*sphere.z;
     let reflected=sky_color(reflect(normalize(in.world-frame.camera_pos.xyz),normal));
     let sun=pow(max(dot(reflect(-normalize(frame.sun_dir.xyz),normal),normalize(frame.camera_pos.xyz-in.world)),0.0),64.0);
-    var lighting=reflected*0.35+frame.sun_color.rgb*sun*0.5+frame.sky_horizon.rgb*0.15;
-    if(in.kind==3u){lighting+=frame.sky_horizon.rgb*0.32+frame.sun_color.rgb*0.12;alpha*=1.3;}
+    let direct=frame.sun_color.rgb*cloud_direct_visibility(in.world,frame.sun_dir.xyz);
+    var lighting=reflected*0.35+direct*sun*0.5+frame.sky_horizon.rgb*0.15;
+    if(in.kind==3u){lighting+=frame.sky_horizon.rgb*0.32+direct*0.12;alpha*=1.3;}
     alpha*=in.life;
     return vec4<f32>(apply_fog(lighting,in.world)*alpha,alpha);
 }
 @fragment
 fn fs_water_particle(in: WaterParticleOut) -> @location(0) vec4<f32> {
+    if(in.kind==5u || in.kind==6u) {
+        if(camera_underwater() || in.world.z+0.002<in.level){discard;}
+        return water_particle_color(in);
+    }
     if(!camera_underwater() && in.world.z<in.level){discard;}
     return water_particle_color(in);
 }
@@ -3305,10 +5168,10 @@ fn snow_cover_lit(clip: vec2<f32>, world: vec3<f32>, lies_at: vec3<f32>, n: vec3
     var color: vec3<f32>;
     if (is_classic_sky()) {
         let a = ll_atmos(world - cam);
-        color = ll_haze(ll_classic_diffuse(base, sn, world, shade, clip, a) + sheen + glint, a);
+        color = ll_haze(ll_classic_diffuse(base, sn, world, shade, cloud_direct_visibility(world,frame.sun_dir.xyz), clip, a) + sheen + glint, a);
         color = weather_fog(color, world);
     } else {
-        color = apply_fog(shade_pbr(base, 0.0, 0.85, 1.0, sn, view, world, lifted, clip, false) + sheen + glint, world);
+        color = apply_fog(shade_pbr(base, 0.0, 0.85, 1.0, sn, view, world, lifted, cloud_direct_visibility(world,frame.sun_dir.xyz), clip, false) + sheen + glint, world);
     }
     return vec4<f32>(color * cover, cover);
 }
@@ -4282,4 +6145,20 @@ fn fs_snow_mesh(in: SnowMeshOut) -> @location(0) vec4<f32> {
     // ground's own snow shows instead
     if (c.a < 0.5) { discard; }
     return vec4<f32>(c.rgb / c.a, 1.0);
+}
+
+// The atlas normally follows the only illuminating body. During twilight a
+// separately aimed moon can have a glint before it acquires the shadow map.
+// Keep a single copy of the disk integrator in the compiled water material.
+fn water_cloud_visibilities(origin: vec3<f32>, secondary: bool, secondary_solar: bool) -> vec2<f32> {
+    var visible = vec2<f32>(1.0);
+    if (!cloud_layer_enabled()) { return visible; }
+    let count = select(1u, 2u, secondary);
+    for (var i = 0u; i < count; i++) {
+        if (i > 0u || frame.sun_color.w >= 0.0) {
+            let solar = select(frame.sun_color.w == 1.0, secondary_solar, i > 0u);
+            visible[i] = cloud_body_visibility(origin, solar);
+        }
+    }
+    return visible;
 }

@@ -820,27 +820,34 @@ fn fs_depth_mask_normal(in: DepthMaskOut, @builtin(front_facing) front: bool) ->
 // `RiggedBlendDepth::Layers` (#1300), the Legacy Viewer's MINIMUM_ALPHA.
 override DEPTH_CONTACT_ALPHA: f32 = 0.5;
 
-// The blended faces' side of the water (waterClip, deferredUtil.glsl): 1
-// keeps the camera's side (drawn after the water), 2 the other side (drawn
-// before it, POOL_ALPHA_PRE_WATER); 0, every other use, keeps all. A face
-// crossing the surface is drawn in both lists, each half here. Only while
-// the camera is above the water, as the lists are split
-// (blend_order::water_sides); under it nothing is clipped, as before. The
-// flat region water height (`frame.params.y`, main_water_height), the one
-// the lists are split at, as LLDrawPoolAlpha uses getWaterHeight for both;
-// not enhanced water's displaced level at the camera (`cam_up.w`), or a
-// face within the waves would lose a slice, or be drawn twice unclipped.
+// The far pool contributes to refraction before water, the near pool to the
+// final scene after it. Both use the same interface texel and equality rule.
 override WATER_CLIP: u32 = 0u;
 
-fn water_clip(world_pos: vec3<f32>) {
-    let h = frame.params.y;
-    if (WATER_CLIP == 0u || frame.camera_pos.z < h) {
-        return;
+fn alpha_camera_side(world_z:f32, nominal:f32, band:vec2f, fragment_depth:f32, interface_depth:f32, mask:f32)->bool {
+    if(world_z>=band.x && world_z<band.y && interface_depth>0.0 && mask>=0.5){
+        return fragment_depth>=interface_depth;
     }
-    let above = world_pos.z >= h;
-    if ((WATER_CLIP == 1u) != above) {
-        discard;
+    return world_z>=nominal;
+}
+
+fn alpha_water_hit(xy: vec2i) -> vec2f {
+    return vec2f(textureLoad(water_interface, xy, 0), textureLoad(water_exclusion_mask, xy, 0).r);
+}
+
+fn water_clip(world_pos:vec3f, pixel:vec4f) {
+    let h=frame.params.y;
+    if(WATER_CLIP==0u || frame.camera_pos.z<h){return;}
+    var above=world_pos.z>=h;
+    let band=frame.water_air.yz;
+    if(world_pos.z>=band.x && world_pos.z<band.y){
+        let xy=vec2i(pixel.xy);
+        // Fragment position.w is reciprocal clip W. The interface stores 1/(1+W).
+        let depth=pixel.w/(1.0+pixel.w);
+        let hit=alpha_water_hit(xy);
+        above=alpha_camera_side(world_pos.z,h,band,depth,hit.x,hit.y);
     }
+    if ((WATER_CLIP==1u)!=above){discard;}
 }
 
 // Depth of the blended faces from an opacity of DEPTH_CONTACT_ALPHA: those
@@ -848,7 +855,7 @@ fn water_clip(world_pos: vec3<f32>) {
 // and the contact shadows (contact_shadows.rs); the half covered ones of
 // the rigged faces and of the faces under the water.
 // (returns the texel's alpha)
-fn depth_contact(record: u32, uv: vec2<f32>, world_pos: vec3<f32>) -> f32 {
+fn depth_contact(record: u32, uv: vec2<f32>, world_pos: vec3<f32>,pixel:vec4f) -> f32 {
     let rec = records[record];
     if ((rec.flags.x & FLAG_PORTAL_EFFECT) != 0u) {
         // Its solid core occludes through the same opening; the decorative
@@ -857,7 +864,7 @@ fn depth_contact(record: u32, uv: vec2<f32>, world_pos: vec3<f32>) -> f32 {
         return 1.0;
     }
     portal_clip(rec, world_pos);
-    water_clip(world_pos);
+    water_clip(world_pos,pixel);
     let alpha = sample_tex(rec.tex.x, uv).a * rec.base_color.a;
     if (alpha < DEPTH_CONTACT_ALPHA) {
         discard;
@@ -868,14 +875,30 @@ fn depth_contact(record: u32, uv: vec2<f32>, world_pos: vec3<f32>) -> f32 {
 @fragment
 fn fs_depth_contact(in: VsOut, @builtin(front_facing) front: bool) {
     if (!front && (records[in.record].flags.x & FLAG_DOUBLE_SIDED) == 0u) { discard; }
-    _ = depth_contact(in.record, in.uv, in.world_pos);
+    _ = depth_contact(in.record, in.uv, in.world_pos,in.clip);
+}
+
+// A refracted blend contributes its color at every nonzero opacity. Only
+// nearly solid texels can terminate the enhanced water's optical path.
+@fragment
+fn fs_water_blend_receiver(in:VsOut,@builtin(front_facing) front:bool) {
+    let rec=records[in.record];
+    if(!front && (rec.flags.x & FLAG_DOUBLE_SIDED)==0u){discard;}
+    if (frame.water_air.z <= frame.water_air.y) {
+        _ = depth_contact(in.record, in.uv, in.world_pos, in.clip);
+        return;
+    }
+    portal_clip(rec,in.world_pos);
+    water_clip(in.world_pos,in.clip);
+    let a=sample_tex(rec.tex.x,in.uv).a*rec.base_color.a;
+    if (a * rez_alpha(rec, in) < 0.95 || ((rec.flags.x & FLAG_ALPHA_MASK) != 0u && a < rec.params.w)) { discard; }
 }
 
 // fs_depth_contact with the normal and the motion (FSR's blended faces).
 @fragment
 fn fs_depth_contact_normal(in: DepthMaskOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (!front && (records[in.record].flags.x & FLAG_DOUBLE_SIDED) == 0u) { discard; }
-    _ = depth_contact(in.record, in.uv, in.world_pos);
+    _ = depth_contact(in.record, in.uv, in.world_pos,in.clip);
     return depth_normal(in.normal, front, in.motion_cur, in.motion_prev, normal_composition(records[in.record]));
 }
 
@@ -923,7 +946,7 @@ fn risen_depth(clip: vec4<f32>, solid: f32, alpha: f32) -> f32 {
 @early_depth_test(less_equal)
 fn fs_depth_occlusion(in: VsOut, @builtin(front_facing) front: bool) -> @builtin(frag_depth) f32 {
     if (!front && (records[in.record].flags.x & FLAG_DOUBLE_SIDED) == 0u) { discard; }
-    let alpha = depth_contact(in.record, in.uv, in.world_pos);
+    let alpha = depth_contact(in.record, in.uv, in.world_pos,in.clip);
     // (common.wgsl `solid_depth`, of the size of the depth written here)
     return risen_depth(in.clip, textureLoad(solid_depth, vec2<i32>(in.clip.xy), 0), alpha);
 }
@@ -937,7 +960,7 @@ fn fs_depth_opaque(in: VsOut, @builtin(front_facing) front: bool) {
     let rec = records[in.record];
     if (!front && (rec.flags.x & FLAG_DOUBLE_SIDED) == 0u) { discard; }
     portal_clip(rec, in.world_pos);
-    water_clip(in.world_pos);
+    water_clip(in.world_pos,in.clip);
     if (sample_tex(rec.tex.x, in.uv).a * rec.base_color.a < 0.95) {
         discard;
     }
@@ -964,6 +987,8 @@ struct Material {
     // the face's normal without its normal map, which offsets the shadow
     // lookup (shadow_normal)
     geo_n: vec3<f32>,
+    shore_geo: vec3<f32>,
+    shore_gradients: mat2x3<f32>,
 };
 
 // The normal that moves a fragment's shadow lookup off its surface. The
@@ -1071,6 +1096,12 @@ fn eval_material_base(in: VsOut, front: bool) -> Material {
         m.color = vec4<f32>(srgb_to_linear(base_s.rgb * rec.base_color.rgb), base_s.a * rec.base_color.a);
     }
     m.geo_n = n;
+    let shore_dx=dpdx(in.world_pos);
+    let shore_dy=dpdy(in.world_pos);
+    m.shore_gradients=mat2x3<f32>(shore_dx,shore_dy);
+    let shore_geo=shore_face_normal(shore_dx,shore_dy,normalize(in.normal));
+    // A two-sided object's back face cannot act as the top of a beach.
+    m.shore_geo=select(vec3<f32>(0.0),shore_geo,front);
     m.n = perturb_normal(n, in.world_pos, in.uv_t, in.tangent, in.tangent_sign, front, nrm_s.xyz);
     if (rec.tex.y == 1u) {
         m.n = n;
@@ -1222,7 +1253,7 @@ fn legacy_glare_alpha(unlit: f32) -> f32 {
 // local light highlights are separate (legacy_local_spec), as LL adds them
 // in another pass (multiPointLightF).
 fn legacy_light(col_in: vec3<f32>, base: vec3<f32>, unlit: f32, spec: vec4<f32>, env: f32, n: vec3<f32>, v: vec3<f32>,
-                world_pos: vec3<f32>, frag: vec2<f32>, shadow: f32, sun_lin: vec3<f32>, sky_scale: f32) -> vec3<f32> {
+                world_pos: vec3<f32>, frag: vec2<f32>, shadow: f32, sun_lin: vec3<f32>, cloud: f32) -> vec3<f32> {
     var col = col_in;
     if (spec.a <= 0.0 && env <= 0.0) {
         return mix(col, base, unlit);
@@ -1230,7 +1261,7 @@ fn legacy_light(col_in: vec3<f32>, base: vec3<f32>, unlit: f32, spec: vec4<f32>,
     let r = reflect(-v, n);
     // (and the traced probes' sight of the sky where no reflection probe
     // gives the place's reflection, common.wgsl `screen_sky`)
-    let sky = sky_color(vec3<f32>(r.x, r.y, max(r.z, -0.2))) * sky_scale * (0.35 + 0.65 * shadow) * screen_sky(frag);
+    let sky = sky_color(vec3<f32>(r.x, r.y, max(r.z, -0.2))) * mix(1.0, 0.35 + 0.65 * shadow, cloud) * screen_sky(frag);
     // sampleReflectionProbesLegacy: glossy environment at the glossiness mip,
     // legacy environment at the sharpest one
     var gloss_sky = sky;
@@ -1275,7 +1306,7 @@ fn legacy_light(col_in: vec3<f32>, base: vec3<f32>, unlit: f32, spec: vec4<f32>,
     gloss_sky *= specular_occlusion(frag, r, 1.0 - spec.a, 1.0);
     if (spec.a > 0.0) {
         let l = normalize(frame.sun_dir.xyz);
-        col += ll_spec(n, v, l, spec.a) * shadow * sun_lin * spec.rgb;
+        col += ll_spec(n, v, l, spec.a) * (shadow * cloud) * sun_lin * spec.rgb;
         // applyGlossEnv: its "fake energy conservation" is not clamped, a
         // face lit above 1 loses light there
         var fresnel = clamp(1.0 - dot(v, n), 0.3, 1.0);
@@ -1688,51 +1719,65 @@ fn shade_material(in: VsOut, m: Material) -> Shaded {
         // traced surface is what the layer lies on
         contact_glass = in_depth && share > 0.0;
     }
-    // Share this calculation across both lighting branches: duplicating its
-    // wave/shadow code crashes Apple's Metal pipeline compiler.
-    var caustic_light = vec3<f32>(0.0);
-    if ((rec.flags.x & FLAG_FULLBRIGHT) == 0u) {
-        caustic_light = m.color.rgb * (1.0-m.unlit) * water_caustics(in.world_pos,m.n);
+    var wash:ShoreResidue;
+    if(rec.identity.y!=0u && (rec.flags.x & FLAG_ALPHA_BLEND)==0u){
+        wash=shore_surface_wash(in.world_pos,m.shore_geo);
     }
+    // Share the cloud and caustic lookups across lighting branches to keep
+    // a single copy in the compiled material. Foam can cover a fullbright face.
+    let fullbright = (rec.flags.x & FLAG_FULLBRIGHT) != 0u;
+    var cloud = 1.0;
+    if (!fullbright || wash.foam > 0.0) {
+        cloud = cloud_direct_visibility(in.world_pos, frame.sun_dir.xyz);
+    }
+    var caustic_light = vec3<f32>(0.0);
+    if (!fullbright) {
+        caustic_light = m.color.rgb * (1.0-m.unlit) * cloud * water_caustics(in.world_pos,m.n);
+    }
+    let v=normalize(frame.camera_pos.xyz-in.world_pos);
+    var sh=1.0;
+    var classic_atmos:LLAtmos;
     var col: vec3<f32>;
     // the share of `col` from the local lights and the emissive, which the
     // depth under the water does not dim (water_scene_lit)
     var own = m.emissive;
     let classic = is_classic_sky();
     var hazed = false;
-    if ((rec.flags.x & FLAG_FULLBRIGHT) != 0u) {
+    if (fullbright) {
         col = m.color.rgb + m.emissive;
+        if(wash.foam>0.0){
+            sh=sun_shadow(in.world_pos,m.geo_n,in.view_depth,in.clip.xy);
+        }
         // opaque fullbright faces are not hazed on classic skies
         hazed = classic;
     } else if (classic) {
-        let v = normalize(frame.camera_pos.xyz - in.world_pos);
         // softenLightF: scol = max(shadow, emissive)
-        let sh = max(sun_shadow(in.world_pos, shadow_normal(m), in.view_depth, in.clip.xy), m.unlit);
-        let a = ll_atmos(in.world_pos - frame.camera_pos.xyz);
+        sh = max(sun_shadow(in.world_pos, shadow_normal(m), in.view_depth, in.clip.xy), m.unlit);
+        let a = ll_surface_atmos(in.world_pos - frame.camera_pos.xyz);
         // softenLightF: (sun + sky + specular + environment + emissive) x
         // final_scale, then the local lights pass, then hazeF
         var local: vec3<f32>;
         if ((rec.flags.x & FLAG_PBR) != 0u) {
-            col = ll_classic_pbr(m.color.rgb, m.metallic, m.roughness, m.ao, m.n, v, in.world_pos, sh, in.clip.xy, a);
+            col = ll_classic_pbr(m.color.rgb, m.metallic, m.roughness, m.ao, m.n, v, in.world_pos, sh, cloud, in.clip.xy, a);
             local = ll_classic_pbr_local(m.color.rgb, m.metallic, m.roughness, m.n, v, in.world_pos, in.clip.xy);
         } else {
-            col = ll_classic_sun_ambient(m.color.rgb, m.n, sh, in.clip.xy, a);
-            col = legacy_light(col, m.color.rgb, m.unlit, m.legacy_spec, m.legacy_env, m.n, v, in.world_pos, in.clip.xy, shadow_lift(sh), ll_sun_linear(a), 1.0);
+            col = ll_classic_sun_ambient(m.color.rgb, m.n, sh, cloud, in.clip.xy, a);
+            col = legacy_light(col, m.color.rgb, m.unlit, m.legacy_spec, m.legacy_env, m.n, v, in.world_pos, in.clip.xy, shadow_lift(sh), ll_sun_linear(a), cloud);
             local = ll_local_diffuse(m.color.rgb, m.n, in.world_pos, in.clip.xy)
                 + legacy_local_spec(m.legacy_spec, m.legacy_env, m.n, v, in.world_pos, in.clip.xy) * ll_local_scale();
         }
         col = (col + m.emissive) * ll_final_scale() + local;
         // (ll_haze scales what it is given by a.atten, then adds its glow)
         own = (local + m.emissive * ll_final_scale()) * a.atten;
-        col = ll_haze(col + caustic_light, a);
+        col += caustic_light;
+        classic_atmos = a;
         hazed = true;
     } else {
-        let v = normalize(frame.camera_pos.xyz - in.world_pos);
-        let sh = max(sun_shadow(in.world_pos, shadow_normal(m), in.view_depth, in.clip.xy), m.unlit);
+        sh = max(sun_shadow(in.world_pos, shadow_normal(m), in.view_depth, in.clip.xy), m.unlit);
         // a sky with a probe ambiance: softenLightF's non-classic branch, a
         // face without a PBR material lit as a legacy one
         let legacy = (rec.flags.x & FLAG_PBR) == 0u;
-        col = shade_pbr(m.color.rgb, m.metallic, m.roughness, m.ao, m.n, v, in.world_pos, sh, in.clip.xy, legacy) + m.emissive;
+        col = shade_pbr(m.color.rgb, m.metallic, m.roughness, m.ao, m.n, v, in.world_pos, sh, cloud, in.clip.xy, legacy) + m.emissive;
         own += shade_pbr_local;
         if (m.legacy_spec.a > 0.0 || m.legacy_env > 0.0 || m.unlit > 0.0) {
             // legacy_light mixes the local lights' share toward the
@@ -1741,12 +1786,16 @@ fn shade_material(in: VsOut, m: Material) -> Shaded {
             // environment at the probes' radiance (legacy_light first: both
             // add to legacy_glare, whose sum depends on the order)
             col = legacy_light(col - m.emissive, m.color.rgb, m.unlit, m.legacy_spec, m.legacy_env, m.n, v, in.world_pos, in.clip.xy, sh,
-                               frame.sun_color.rgb * sun_glass / 3.0, 1.0);
+                               frame.sun_color.rgb * sun_glass / 3.0, cloud);
             let local_spec = legacy_local_spec(m.legacy_spec, m.legacy_env, m.n, v, in.world_pos, in.clip.xy);
             col += local_spec + m.emissive;
             own = m.emissive + shade_pbr_local * (1.0 - clamp(m.unlit, 0.0, 1.0)) * (1.0 - clamp(m.legacy_env, 0.0, 1.0)) + local_spec;
         }
         col += caustic_light;
+    }
+    col=shore_surface_color(col,in.world_pos,m.shore_geo,v,sh*cloud,wash,m.shore_gradients[0],m.shore_gradients[1]);
+    if(classic && (rec.flags.x & FLAG_FULLBRIGHT)==0u) {
+        col=ll_haze(col,classic_atmos);
     }
     if ((rec.flags.x & FLAG_HIGHLIGHT) != 0u) {
         col = mix(col, vec3<f32>(0.55, 0.36, 0.96), 0.35);
@@ -1756,12 +1805,7 @@ fn shade_material(in: VsOut, m: Material) -> Shaded {
         col = water_scene_lit(col, own, in.world_pos);
     }
     col = rez_apply(rec, in, m.n, col);
-    if (!hazed || water_fogs_source(in.world_pos)) {
-        col = apply_fog(col, in.world_pos);
-    } else {
-        // a classic sky's haze is ll_haze's: the weather's fog over it
-        col = weather_fog(col, in.world_pos);
-    }
+    col=apply_receiver_fog(col,in.world_pos,hazed);
     var s: Shaded;
     col = debug_view(col, in.world_pos, shadow_normal(m), in.view_depth, in.clip.xy);
     // Studio isolation leaves the live avatar and attachments in this pass.
@@ -1957,7 +2001,7 @@ fn fs_blend(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
     // stay drawn whole after it, as before. The ban lines are clipped to the
     // camera's side: the Legacy Viewer draws them after the scene, behind
     // the water's depth)
-    water_clip(in.world_pos);
+    water_clip(in.world_pos,in.clip);
     // RiggedBlendDepth::Split: the texels at least half covered, then the
     // fainter ones, by the alpha of fs_depth_contact; tested before the
     // material, which the other pass's texels then never evaluate
@@ -2591,7 +2635,7 @@ fn fs_blend_once(in: VsOut, @builtin(front_facing) front: bool) -> BlendOnce {
         let portal_aa = max(length(abs(dx) + abs(dy)) * 2.0 * PORTAL_SURFACE_SCALE, 0.001);
         a = portal_surface(rec, in.uv, portal_aa).alpha;
     } else {
-        water_clip(in.world_pos);
+        water_clip(in.world_pos,in.clip);
         m = eval_material(in, front);
         if ((rec.flags.x & FLAG_ALPHA_MASK) != 0u && m.color.a < rec.params.w) {
             discard;
@@ -3138,7 +3182,7 @@ fn glow_amount(in: VsOut, front: bool) -> f32 {
     rez_fw = fwidth(in.world_pos);
     let rec = records[in.record];
     portal_clip(rec, in.world_pos);
-    water_clip(in.world_pos);
+    water_clip(in.world_pos,in.clip);
     if (!front && (rec.flags.x & FLAG_DOUBLE_SIDED) == 0u) {
         discard;
     }
@@ -3828,7 +3872,7 @@ fn fs_particle(in: PartOut) -> @location(0) vec4<f32> {
     if ((in.flags & PART_EMISSIVE) == 0u) {
         // lit by the environment: ambient plus a share of the sun
         let light = frame.sky_zenith.rgb * 0.6 + frame.sky_horizon.rgb * 0.4
-                  + frame.sun_color.rgb * max(frame.sun_dir.z, 0.0) * 0.25;
+                  + frame.sun_color.rgb * max(frame.sun_dir.z, 0.0) * (0.25 * cloud_direct_visibility(in.world_pos, frame.sun_dir.xyz));
         col *= light;
     }
     // soft particles: fade where they cut into the scene
@@ -3939,8 +3983,7 @@ fn impostor_color(in: SpriteOut) -> vec4<f32> {
     // (the picture's own local lights cannot be told from its sunlight:
     // the whole card takes the depth's dimming)
     col*=select(vec3<f32>(1.0),water_scene_light(in.world_pos),in.fullbright==0u);
-    if(!is_classic_sky() || water_fogs_source(in.world_pos)){col=apply_fog(col,in.world_pos);}
-    else{col=weather_fog(col,in.world_pos);}
+    col=apply_receiver_fog(col,in.world_pos,is_classic_sky());
     return vec4<f32>(col, 1.0);
 }
 

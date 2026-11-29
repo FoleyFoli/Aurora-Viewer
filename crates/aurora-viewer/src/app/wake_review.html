@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aurora Water v42 boat wake comparison</title>
+<style>
+:root{color-scheme:dark;font:16px/1.45 "Segoe UI",system-ui,sans-serif;background:#12202b;color:#e6f1f4}
+body{max-width:1700px;margin:0 auto;padding:clamp(18px,3vw,50px)}
+h1{font-size:clamp(25px,3.2vw,43px);line-height:1.12;margin:0 0 .3em}
+p{color:#bbced7;margin:0 0 1.6rem}
+.controls{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin-bottom:1.5rem}
+button{font:inherit;padding:.4rem 1rem;border:1px solid #6993a9;background:#223d4d;color:inherit;border-radius:5px}
+input{width:min(36vw,300px);accent-color:#70d7cf}
+section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+figure{margin:0}figcaption{font-weight:600;margin-bottom:.4rem}img{display:block;width:100%;height:auto}
+@media(max-width:740px){section{grid-template-columns:1fr}} a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #7cdcca}
+</style>
+<h1>Aurora Water v42 boat wake comparison</h1>
+<p>Each row of three views uses one boat position, camera and water time. Select an image to inspect it at capture resolution.</p>
+<div class="controls">
+<button id="play" type="button">Play</button>
+<label for="step">Sample</label><input type="range" min="0" value="0" step="1" id="step">
+<output for="step" id="when"></output>
+</div>
+<section id="views" aria-label="Matched wake settings"></section>
+<script>
+const samples = SAMPLE_DATA;
+const times = samples.map(sample => sample.seconds);
+const modes = CONTACT_MODE ? [['surface','Surface foam'],['sheet','Surface and sheet'],['spray','Sheet and droplets']] : [['off','Boat wakes off'],['hull','Hull waves only'],['foam','Hull waves and foam']];
+const step = document.getElementById('step'), play = document.getElementById('play');
+const panes = modes.map(([key,label]) => {
+  const fig=document.createElement('figure'),cap=document.createElement('figcaption'),link=document.createElement('a'),im=document.createElement('img');
+  cap.textContent=label;im.alt=label;link.append(im);fig.append(cap,link);document.getElementById('views').append(fig);
+  return {key,link,im};
+});
+step.max=times.length-1;
+function draw(i) {
+  step.value=i; document.getElementById('when').textContent=(i+1)+' / '+times.length+'   ·   '+(times[i]-times[0]).toFixed(2)+' s';
+  if (CONTACT_MODE) {
+    const {mesh_sides, estimated_sides} = samples[i];
+    document.getElementById('when').textContent += '   ·   Nearby active sides: '+mesh_sides+' mesh-fitted, '+estimated_sides+' estimated';
+  }
+  for(const {key,link,im} of panes){link.href=im.src='sample-'+String(i+1).padStart(2,'0')+'-'+key+'.jpg';}
+}
+let timer;
+function stop(){clearTimeout(timer);timer=undefined;play.textContent='Play';}
+function advance(){
+  const i=Number(step.value);
+  if(i>=times.length-1){stop();return;}
+  timer=setTimeout(()=>{draw(i+1);advance();},Math.max(1,(times[i+1]-times[i])*1000));
+}
+play.disabled=times.length<2;
+play.onclick=()=>{if(timer!==undefined){stop();return;}if(Number(step.value)===times.length-1)draw(0);play.textContent='Pause';advance();};
+step.oninput=()=>{stop();draw(Number(step.value));};draw(0);
+</script>
+</html>

@@ -5235,10 +5235,14 @@ impl Session<'_> {
         } else if id == SimulatorViewerTimeMessage::ID {
             let m: SimulatorViewerTimeMessage = pkt.decode()?;
             let t = &m.time_info;
-            if self.main == Some(from) {
+            if self.main == Some(from)
+                && let Some(sim) = self.sims.get(&from)
+            {
                 emit(
                     self.sh,
                     NetEvent::Sun(SunInfo {
+                        region: sim.handle,
+                        received_at: Instant::now(),
                         sun_direction: t.sun_direction,
                         sun_phase: t.sun_phase,
                         sec_per_day: t.sec_per_day,
@@ -7153,6 +7157,7 @@ mod event_queue_tests {
     /// The agent in `main_addr` (handle 10), `neighbour_addr` (20) beside.
     pub(super) fn two_regions(sh: &Shared, sock: Arc<UdpSocket>, main_addr: SocketAddr, neighbour_addr: SocketAddr) -> Session<'_> {
         let login = Arc::new(LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: Uuid::from_u128(1),
             session_id: Uuid::from_u128(2),
             secure_session_id: Uuid::nil(),
@@ -7527,6 +7532,7 @@ mod script_dialog_tests {
 
     pub(in crate::session) fn test_login(main_port: u16) -> Arc<LoginResponse> {
         Arc::new(LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: Uuid::from_u128(1),
             session_id: Uuid::from_u128(2),
             secure_session_id: Uuid::nil(),

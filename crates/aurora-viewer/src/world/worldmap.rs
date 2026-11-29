@@ -270,6 +270,8 @@ pub const BAN_LINES_ON_PROXIMITY_SECS: f32 = 1.0;
 pub struct WorldMap {
     /// By grid position of the region's south-west corner (region units).
     pub sims: HashMap<(u32, u32), SimInfo>,
+    /// Viewer render-cache invalidation; no extra map requests.
+    pub footprint_generation: u64,
     /// Slots known to hold no region.
     pub null_sims: HashSet<(u32, u32)>,
     blocks: HashMap<(u32, u32), Instant>,
@@ -509,6 +511,7 @@ impl WorldMap {
     }
 
     pub fn apply_blocks(&mut self, blocks: Vec<MapBlock>) {
+        self.footprint_generation = self.footprint_generation.wrapping_add(1);
         // slots of this reply with no region, named or not: a tracked spot
         // in one of them is invalid (insertRegion)
         let mut no_region = Vec::new();

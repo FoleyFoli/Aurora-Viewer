@@ -1,0 +1,24 @@
+Shoreline film artwork
+
+The two editable grayscale studies were generated specifically for Aurora.
+These are periodic source fields for material detail. The viewer determines
+the footprint of the incoming or receding sheet from the actual water
+contact. Pixel brightness in the source supplies local variation.
+
+Source artwork
+draining-sheet.png (ImageGen), final prompt
+Use case: product-mockup. Create one seamless grayscale liquid relief field for a game-engine water material. Square orthographic macro height-map of several overlapping submillimetre clear-water sheets running vertically down a perfectly featureless smooth surface as a gentle beach lap drains. Entire frame filled with a roughly even average graphite middle-grey matte field. Long fine sinuous vertical striations and branching fingers of retained liquid join and divide at irregular intervals and cluster with broad quieter convex tongues of gray; restrained soft broader shifts of thickness in the background. Hand-directed fluid morphology. The soft grayscale interior represents thickness; filament cores are light and surrounding sheet middle/dark gray. Mostly parallel to vertical, with organic local directions and curved discontinuities. Several lacy openings but no large recognizable central feature, no row of crests, no continuous horizontal lines. Seamless wrapping in both axes. Uniform unlit data texture: no bank, no sea horizon, no sediment or sand ridges, no bubbles, no foam cloud, no shadows from a light, no borders or text. Grayscale only. Rich separate scales, including thin capillary strands, uneven width, gentle flow.
+
+capillary-beads.png (ImageGen), final prompt
+Use case: product-mockup. Single square seamless black-and-white opacity texture, an orthographic microscopic view of bead motifs from an extremely thin, quiet, retreating saltwater sheet. True black field with widely scattered, tiny off-white or gray broken rings, isolated irregular pinpricks, 2–5 bubble clusters, and a handful of wispy short crooked strings of tiny bubbles, loosely oriented up/down. Broad empty areas, approximate 5–9 percent coverage, widths very heterogeneous. Strongly avoid homogeneous rafts of foam, uniform speckles, straight rows, large white patches, big regular circular rings, scalloped horizontal lines, edge gradients or centrally composed shapes. No water surface coloring, rocks, shore, solid substrate, shading, bevels, shadows, lighting or text. Black is empty, soft grayscale edges and natural broken walls around the microbubbles. Full bleed, tile horizontally and vertically, flat coverage data texture only.
+
+Bake and scale
+Run python scripts/generate-ocean-foam.py from the source root.
+The bake crossfades the overlapping margins of each study into a periodic
+tile on both axes and reads the neighbouring tiles when filtering at the
+seams. It stores thickness distribution in R, fine draining filaments in G,
+isolated bead coverage in B, and signed downslope relief in A (neutral 0.5).
+All four channels have linear, area-averaged mip levels. U runs along the
+shore and V across it. The packed tile is 512 by 512. Distances in the
+viewer come from the contact shader's projection.
+

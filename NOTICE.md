@@ -165,6 +165,67 @@ written anew for Aurora, without its code. Their authors are thanked here.
 Fonts keep their own license (the OFL allows bundling them with software under
 any license). The license texts of the fonts are next to them.
 
+## Shoreline wash artwork
+
+The original Aurora shore artwork in `assets/ocean-foam/shore-wash/`
+includes four advancing-lip and backwash pairs. Their coverage maps are
+original AI-assisted shoreline studies directed for Aurora. The shoal,
+islets and rake maps come from three separate studies of the water edge
+and draining film. The matching lifetime fields combine film density
+and individually placed hold and tear regions. No game-studio texture
+or third-party photograph was used for these maps. The project's
+`scripts/generate-ocean-foam.py` packs them into four linear,
+coverage-weighted mip chains in `assets/ocean-foam/shore-wash*.rgba8`.
+
+The thin shoreline sheet in `assets/ocean-foam/shore-film/` uses two original
+AI-assisted, artist-directed grayscale studies created for Aurora. One depicts
+the relief of a draining sheet, the other its isolated capillary beads.
+`scripts/generate-ocean-foam.py` makes the studies periodic and separates
+film retention, narrow drainage channels, bead coverage and a signed
+cross-shore relief derivative into `assets/ocean-foam/shore-film.rgba8`.
+The editable grayscale originals ship alongside the packed texture.
+
+## Vessel foam texture
+
+The opacity map `assets/ocean-foam/Foam001_2K-JPG_Opacity.jpg` comes from
+[ambientCG Foam 001](https://ambientcg.com/view?id=Foam001), released under
+[CC0 1.0 Universal](https://docs.ambientcg.com/license/).
+`scripts/generate-ocean-foam.py` derives the linear coverage mips in
+`assets/ocean-foam/vessel-film.rgba8` from this source.
+The material contains no baked lighting from the original PBR set.
+
+## Crest ocean foam texture
+
+The source image `assets/ocean-foam/Foam2.png` is from the
+[Crest Ocean System](https://github.com/wave-harmonic/crest/blob/db0658ff0b2e93e4a9e28cc2867509658b0ecc00/crest/Assets/Crest/Crest/Textures/Foam2.png).
+Aurora's `scripts/generate-ocean-foam.py` derives four nested film coverage masks
+from the original image. The viewer embeds their filtered mip chain in linear
+RGBA8 format. The original and derived texture retain the following license.
+
+```
+MIT License
+
+Copyright (c) 2019 Wave Harmonic and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Media plugins
 
 Web pages and video on media faces go through a separate pack, built by the

@@ -1781,6 +1781,7 @@ mod tests {
         let expected = [ours, ours, ours, ours, (false, jane), (false, bob)];
         // our own name not cached yet: the login's legacy name tells
         w.login = Some(Arc::new(aurora_net::LoginResponse {
+            received_at: std::time::Instant::now(),
             agent_id: me,
             session_id: Uuid::nil(),
             secure_session_id: Uuid::nil(),

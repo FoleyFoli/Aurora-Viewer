@@ -51,8 +51,160 @@ pub fn normalized_light(c: Vec3) -> Vec3 {
     c.clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+/// Stable EEP cloud texture phase at the render region's southwest corner.
+/// Work in f64 before wrapping. All density taps repeat within 16 UV units.
+/// Keep the scale and axis orientation paired with cloud projection in common.wgsl.
+pub fn cloud_origin_phase((x, y): (u32, u32), cloud_scale: f32) -> [f32; 2] {
+    if !cloud_scale.is_finite() || cloud_scale < 0.001 {
+        return [0.0; 2];
+    }
+    let span = 30_000.0 * f64::from(cloud_scale);
+    [f64::from(x), -f64::from(y)].map(|m| (m / span).rem_euclid(16.0) as f32)
+}
+
 fn exp3(v: Vec3) -> Vec3 {
     Vec3::new(v.x.exp(), v.y.exp(), v.z.exp())
+}
+
+/// Classic sky radiance in the untone-mapped auxiliary lighting path.
+fn classic_radiance(diffuse: Vec3, cloud_shadow: f32) -> Vec3 {
+    srgb_to_linear(diffuse.min(Vec3::splat(3.0))) * 15.0 * (1.0 - cloud_shadow * 0.35)
+}
+
+/// Visible area and centroid of a circular emitter clipped by the sea horizon.
+/// The billboard half-size is the tangent of its angular radius (body_disc).
+fn visible_disc(direction: Vec3, radius: f32) -> (Vec3, f32) {
+    let elevation = direction.z.clamp(-1.0, 1.0).asin();
+    if elevation >= radius {
+        return (direction, 1.0);
+    }
+    if elevation <= -radius {
+        return (direction, 0.0);
+    }
+    // Unit circle segment above y = -h. Its first moment is 2/3 (1-h²)^1.5.
+    // Use doubles to keep the centroid stable near the last visible sliver.
+    let h = (elevation / radius) as f64;
+    let chord = (1.0 - h * h).max(0.0).sqrt();
+    let area = (-h).acos() + h * chord;
+    let centroid = (2.0 / 3.0 * chord.powi(3) / area.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    let (z, horizontal) = (elevation + radius * centroid as f32).max(0.0).sin_cos();
+    let d = (direction.truncate().normalize_or_zero() * horizontal).extend(z);
+    (d, (area / std::f64::consts::PI) as f32)
+}
+
+fn smooth_fraction(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn linear_to_srgb(c: Vec3) -> Vec3 {
+    let f = |x: f32| {
+        if x <= 0.0031308 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    Vec3::new(f(c.x), f(c.y), f(c.z))
+}
+
+struct SurfaceLight {
+    direction: Vec3,
+    solar: bool,
+    handoff: f32,
+    /// Colour consumed by classic and explicit-zero-probe EEP shading.
+    srgb: Vec3,
+    /// Linear radiance consumed by HDR materials and auxiliary receivers.
+    radiance: Vec3,
+}
+
+/// Preserve WindLight's surface calibration above the low-angle band. At the
+/// horizon use the finite optical column seen by the sky disc (horizon_disc_source).
+/// Apply extinction, fractional area and shadow handoff to linear light.
+fn surface_light(
+    sky: &SkyFrame,
+    sun: Vec3,
+    moon: Vec3,
+    optical_depth: Vec3,
+    transmittance: Vec3,
+    legacy_srgb: Vec3,
+    legacy_radiance: Vec3,
+) -> SurfaceLight {
+    // The fallback sun uses an analytic disc when its image is absent. A
+    // zero image scale can still be used with a nonzero EEP directional light.
+    let sun_tan = if sky.sun_id.is_nil() || sky.sun_scale <= 0.0 {
+        0.0274
+    } else {
+        0.025 * sky.sun_scale
+    };
+    let solar_radius = sun_tan.atan();
+    let (solar_dir, solar_area) = visible_disc(sun, solar_radius);
+    let solar = solar_area > 0.0;
+    let (direction, area, handoff) = if solar {
+        (solar_dir, solar_area, 1.0)
+    } else {
+        let moon_tan = if sky.moon_scale > 0.0 { 0.035 * sky.moon_scale } else { 0.035 };
+        let (lunar_dir, lunar_area) = visible_disc(moon, moon_tan.atan());
+        // One directional shadow atlas. Let the old light reach zero before
+        // introducing an independently rotated moon under its own shadow map.
+        let ramp = smooth_fraction((-sun.z.clamp(-1.0, 1.0).asin() - solar_radius) / solar_radius);
+        (lunar_dir, lunar_area, ramp)
+    };
+    if area <= 0.0 {
+        return SurfaceLight {
+            direction: Vec3::NEG_Z,
+            solar: false,
+            handoff: 0.0,
+            srgb: Vec3::ZERO,
+            radiance: Vec3::ZERO,
+        };
+    }
+    // The same 6° and 18° boundaries as horizon_body_weight in common.wgsl.
+    const LOW_Z: f32 = 0.10453;
+    const HIGH_Z: f32 = 0.30902;
+    let visible = area * handoff;
+    if direction.z >= HIGH_Z {
+        return SurfaceLight {
+            direction,
+            solar,
+            handoff,
+            srgb: if visible == 1.0 {
+                legacy_srgb
+            } else {
+                linear_to_srgb(srgb_to_linear(legacy_srgb) * visible)
+            },
+            radiance: legacy_radiance * visible,
+        };
+    }
+    let moon_power = if solar { 1.0 } else { sky.moon_brightness.max(0.0) };
+    let toward = normalized_light(sky.sunlight);
+    let mass = (direction.z.clamp(0.0, LOW_Z).powi(2) + 0.005).sqrt().recip();
+    let mut beam = srgb_to_linear(toward) * exp3(-optical_depth.max(Vec3::ZERO) * mass) * moon_power;
+    let hdr = tone_mapped(sky.probe_ambiance);
+    let mut radiance = beam * (3.0 * (1.0 - sky.cloud_shadow * 0.35));
+    if direction.z > LOW_Z {
+        // Join the two calibrated endpoints. Crossfading the moving curves
+        // introduces a local maximum: the low-angle curve climbs faster
+        // than the upper-sky calibration it is approaching.
+        let fraction = smooth_fraction((direction.z - LOW_Z) / (HIGH_Z - LOW_Z));
+        let upper = exp3(-optical_depth / HIGH_Z);
+        beam = beam.lerp(srgb_to_linear(toward * upper), fraction);
+        if !hdr {
+            let body_gain = if solar { 1.0 } else { 0.6 * moon_power };
+            let upper_diffuse = sky.sunlight * upper * transmittance * body_gain;
+            radiance = radiance.lerp(classic_radiance(upper_diffuse, sky.cloud_shadow), fraction);
+        }
+    }
+    let linear = beam * visible;
+    let srgb = linear_to_srgb(linear);
+    let radiance = if hdr { linear * 3.0 } else { radiance * visible };
+    SurfaceLight {
+        direction,
+        solar,
+        handoff,
+        srgb,
+        radiance,
+    }
 }
 
 /// Number of local time of day presets (`Panels::time_of_day` 1..=5).
@@ -224,7 +376,8 @@ impl Environment {
         } else {
             Vec3::ZERO
         };
-        let (sun_color, zenith, horizon, ground) = if tone_mapped(sky.probe_ambiance) {
+        let legacy_srgb = object_sunlight * exp3(-light_atten / light_norm.z.max(1e-6));
+        let (legacy_radiance, zenith, horizon, ground) = if tone_mapped(sky.probe_ambiance) {
             // A sky with a reflection probe ambiance lights surfaces as
             // softenLightF's non-classic branch (calcAtmosphericVarsLinear,
             // RenderHDRSkySunlightScale and RenderSkyAmbientScale 1): the
@@ -233,16 +386,15 @@ impl Environment {
             // does); the sky ambient is amblit's grey luminance, what the
             // probes mix with by their ambiance. The automatic exposure makes
             // up for the absolute level, as in the Legacy Viewer.
-            let sunlit = srgb_to_linear(object_sunlight * exp3(-light_atten / light_norm.z.max(1e-6)));
+            let sunlit = srgb_to_linear(legacy_srgb);
             let amblit = srgb_to_linear(tmp_ambient.max(Vec3::ZERO).powf(0.9) * 0.57);
             let grey = Vec3::splat(amblit.dot(Vec3::new(0.2126, 0.7152, 0.0722)));
             (sunlit * 3.0, grey, grey, grey)
         } else {
             // Absolute scale of the classic (sRGB-like) light colors without
             // tone mapping: the default noon sun normalised to a radiance of ~3.
-            let sun_scale = 15.0;
             let diffuse = if sun_up { sun_diffuse } else { moon_diffuse * 0.6 };
-            let sun_color = srgb_to_linear(diffuse.min(Vec3::splat(3.0))) * sun_scale * (1.0 - sky.cloud_shadow * 0.35);
+            let sun_color = classic_radiance(diffuse, sky.cloud_shadow);
             let amb = srgb_to_linear(tmp_ambient.min(Vec3::splat(3.0))) * 3.2;
             // tint the upper hemisphere with the sky's blue
             let tint = srgb_to_linear((sky.blue_horizon * sky.blue_density * 1.6).min(Vec3::splat(2.0)));
@@ -258,6 +410,8 @@ impl Environment {
             )
         };
         let diffuse = if sun_up { sun_diffuse } else { moon_diffuse * 0.6 };
+
+        let direct = surface_light(sky, sun, moon, light_atten, transmittance, legacy_srgb, legacy_radiance);
 
         // haze color and density (calcAtmosphericVars)
         let mut haze = sky.blue_horizon * sky.blue_density * (diffuse * (1.0 - sky.cloud_shadow) + tmp_ambient)
@@ -278,6 +432,9 @@ impl Environment {
             // skyV.glsl: "magic 0.7 to match legacy color" for the moon
             sunlight: if sun_up { sky.sunlight } else { sky.sunlight * 0.7 },
             object_sunlight,
+            surface_sunlight: direct.srgb,
+            surface_light_is_sun: direct.solar,
+            surface_shadow_weight: direct.handoff,
             gamma: sky.gamma,
             ambient: sky.ambient,
             blue_horizon: sky.blue_horizon,
@@ -298,6 +455,9 @@ impl Environment {
             cloud_shadow: sky.cloud_shadow,
             cloud_color: sky.cloud_color,
             cloud_scale: sky.cloud_scale,
+            cloud_origin_phase: [0.0; 2],
+            cloud_track_base: 0.0,
+            cloud_edge_reference: false,
             cloud_variance: sky.cloud_variance,
             // SL-13084: the x scroll is negated (custom cloud textures are flipped)
             cloud_pos_density1: sky.cloud_pos_density1 + Vec3::new(-scroll.x, scroll.y, 0.0),
@@ -343,11 +503,12 @@ impl Environment {
             normal_scale: water.normal_scale,
             wave1: water.wave1,
             wave2: water.wave2,
+            fft_normal_scroll: None,
             normal_texture: 0,
         };
         Environment {
-            sun_dir: light,
-            sun_color,
+            sun_dir: direct.direction,
+            sun_color: direct.radiance,
             sun_visible: day,
             zenith,
             horizon,
@@ -508,6 +669,189 @@ mod tests {
         assert!(classic.zenith.z > classic.zenith.x, "{:?}", classic.zenith);
     }
 
+    fn scene_light(sun_degrees: f32, moon_degrees: f32, sky: &SkyFrame) -> Environment {
+        // The two emitters have independent headings, as in an authored EEP sky.
+        let direction = |h: Vec3, degrees: f32| {
+            let (z, xy) = degrees.to_radians().sin_cos();
+            h * xy + Vec3::Z * z
+        };
+        let sky = SkyFrame {
+            sun_rotation: glam::Quat::from_rotation_arc(Vec3::X, direction(Vec3::X, sun_degrees)),
+            moon_rotation: glam::Quat::from_rotation_arc(Vec3::X, direction(Vec3::Y, moon_degrees)),
+            ..*sky
+        };
+        Environment::from_eep(&sky, &WaterFrame::default(), glam::Vec2::ZERO, 96.0)
+    }
+
+    #[test]
+    fn horizon_beam_keeps_its_tint_and_does_not_lift_ambient() {
+        for ambiance in [0.0, 1.0] {
+            let sky = SkyFrame {
+                probe_ambiance: ambiance,
+                ..Default::default()
+            };
+            let dark = SkyFrame {
+                sunlight: Vec3::ZERO,
+                ..sky
+            };
+            let lit = scene_light(1.0, -45.0, &sky);
+            let shade = scene_light(1.0, -45.0, &dark);
+            assert!(lit.sky.surface_sunlight.min_element() > 0.01);
+            assert!(lit.sky.surface_sunlight.x > lit.sky.surface_sunlight.z);
+            assert!(lit.sun_dir.x > 0.99 && lit.sky.surface_light_is_sun);
+            assert_eq!(shade.sky.surface_sunlight, Vec3::ZERO);
+            assert_eq!(shade.sun_color, Vec3::ZERO);
+            assert_eq!((lit.zenith, lit.horizon, lit.ground), (shade.zenith, shade.horizon, shade.ground));
+
+            let clear_air = scene_light(
+                4.0,
+                -45.0,
+                &SkyFrame {
+                    density_multiplier: 0.0,
+                    ..sky
+                },
+            );
+            let dense_air = scene_light(
+                4.0,
+                -45.0,
+                &SkyFrame {
+                    density_multiplier: 0.0006,
+                    ..sky
+                },
+            );
+            assert!((clear_air.sky.surface_sunlight - normalized_light(sky.sunlight)).length() < 1e-5);
+            assert!(dense_air.sun_color.max_element() < lit.sun_color.max_element());
+            let hidden_disc = scene_light(4.0, -45.0, &SkyFrame { sun_scale: 0.0, ..sky });
+            assert!(hidden_disc.sun_color.x > 0.01);
+
+            let tau = (sky.blue_density + Vec3::splat(0.25 * sky.haze_density)) * sky.density_multiplier * sky.max_y;
+            for high in [18.1, 35.0, 75.0] {
+                let env = scene_light(high, -45.0, &sky);
+                let legacy = normalized_light(sky.sunlight) * exp3(-tau / env.sun_dir.z);
+                assert!((env.sky.surface_sunlight - legacy).length() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn low_beam_joins_the_daylight_calibration_without_a_brightness_reversal() {
+        for (ambiance, auto_adjust) in [(1.0, false), (0.0, true), (0.0, false)] {
+            for (density, brightness) in [(0.0001799, 0.5), (0.0, 0.0), (0.0006, 0.2), (0.00009, 2.0)] {
+                let sky = SkyFrame {
+                    probe_ambiance: ambiance,
+                    can_auto_adjust: auto_adjust,
+                    density_multiplier: density,
+                    moon_brightness: brightness,
+                    ..Default::default()
+                };
+                for solar in [true, false] {
+                    let beams = |degrees| {
+                        let e = if solar {
+                            scene_light(degrees, -40.0, &sky)
+                        } else {
+                            scene_light(-40.0, degrees, &sky)
+                        };
+                        [srgb_to_linear(e.sky.surface_sunlight), e.sun_color]
+                    };
+                    let first = beams(6.0);
+                    let last = beams(18.0);
+                    let mut prev = first;
+                    for step in 1..=120 {
+                        let next = beams(6.0 + step as f32 * 0.1);
+                        for i in 0..2 {
+                            let d = (next[i] - prev[i]) * (last[i] - first[i]).signum();
+                            assert!(
+                                d.min_element() >= -0.00001,
+                                "beam reversed at step {step}, mode {ambiance}, solar {solar}: {d}"
+                            );
+                        }
+                        prev = next;
+                    }
+                    for (degrees, anchor) in [(5.999, first), (18.001, last)] {
+                        let outside = beams(degrees);
+                        for i in 0..2 {
+                            assert!(outside[i].abs_diff_eq(anchor[i], 0.001), "discontinuity at {degrees}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_moon_keeps_each_presets_original_surface_calibration() {
+        for (ambiance, auto_adjust) in [(1.0, false), (0.0, false), (0.0, true)] {
+            let sky = SkyFrame {
+                probe_ambiance: ambiance,
+                can_auto_adjust: auto_adjust,
+                moon_brightness: 0.2,
+                ..Default::default()
+            };
+            let env = scene_light(-45.0, 35.0, &sky);
+            let tau = (sky.blue_density + Vec3::splat(0.25 * sky.haze_density)) * sky.density_multiplier * sky.max_y;
+            let along_light = exp3(-tau / env.sky.moon_dir.z);
+            let legacy_srgb = normalized_light(sky.sunlight) * along_light;
+            assert!((env.sky.surface_sunlight - legacy_srgb).length() < 1e-5);
+            let legacy_radiance = if ambiance > 0.0 {
+                srgb_to_linear(legacy_srgb) * 3.0
+            } else {
+                let trans = exp3(-(sky.blue_density + Vec3::splat(sky.haze_density)) * (sky.density_multiplier * sky.max_y));
+                let diffuse = sky.sunlight * along_light * trans * sky.moon_brightness * 0.6;
+                srgb_to_linear(diffuse.min(Vec3::splat(3.0))) * 15.0 * (1.0 - sky.cloud_shadow * 0.35)
+            };
+            assert!((env.sun_color - legacy_radiance).length() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn disappearing_solar_limb_hands_a_single_shadow_map_to_an_independent_moon() {
+        let sky = SkyFrame {
+            sun_id: uuid::Uuid::from_u128(1),
+            ..Default::default()
+        };
+        let radius = 0.025_f32.atan().to_degrees();
+        let at_centre = scene_light(0.0, 70.0, &sky);
+        assert!(at_centre.sun_dir.x > 0.99);
+        assert!((at_centre.sun_dir.z - 0.025 * 4.0 / (3.0 * std::f32::consts::PI)).abs() < 0.0001);
+        let above = scene_light(-radius + 0.01, 70.0, &sky);
+        let below = scene_light(-radius - 0.01, 70.0, &sky);
+        assert!(above.sky.surface_light_is_sun && above.sun_dir.x > 0.99 && above.sun_dir.z > 0.0);
+        assert!(!below.sky.surface_light_is_sun && below.sun_dir.y > 0.3 && below.sun_dir.z > 0.9);
+        assert!(above.sun_color.max_element() < 0.002 && below.sun_color.max_element() < 0.002);
+        assert_eq!(above.sky.surface_shadow_weight, 1.0);
+        assert!(below.sky.surface_shadow_weight < 0.001);
+        let halfway = scene_light(-1.5 * radius, 70.0, &sky);
+        assert!((halfway.sky.surface_shadow_weight - 0.5).abs() < 0.001);
+        let moon = scene_light(-6.0, 1.0, &sky);
+        let half = scene_light(
+            -6.0,
+            1.0,
+            &SkyFrame {
+                moon_brightness: sky.moon_brightness * 0.5,
+                ..sky
+            },
+        );
+        assert!(!moon.sky.surface_light_is_sun && moon.sun_dir.y > 0.99 && moon.sun_color.x > 0.01);
+        assert!((half.sun_color - moon.sun_color * 0.5).length() < 1e-5);
+        let off = scene_light(
+            -6.0,
+            1.0,
+            &SkyFrame {
+                moon_brightness: 0.0,
+                ..sky
+            },
+        );
+        assert_eq!(off.sky.surface_sunlight, Vec3::ZERO);
+        assert_eq!(off.sun_color, Vec3::ZERO);
+        let moon_cap = scene_light(-45.0, -0.5, &sky);
+        assert!(moon_cap.sun_dir.y > 0.99 && moon_cap.sun_dir.z > 0.0 && moon_cap.sun_color.x > 0.0);
+        let night = scene_light(-45.0, -6.0, &sky);
+        assert_eq!(
+            (night.sun_dir, night.sky.surface_sunlight, night.sun_color),
+            (Vec3::NEG_Z, Vec3::ZERO, Vec3::ZERO)
+        );
+    }
+
     #[test]
     fn day_and_night() {
         let noon = Environment::from_sun(Vec3::new(0.0, 0.3, 0.95), 96.0);
@@ -556,6 +900,22 @@ mod tests {
         assert!(log.due(t0 + Duration::from_secs(11), 2));
         assert!(!log.due(t0 + Duration::from_secs(40), 2));
         assert!(log.due(t0 + Duration::from_secs(41), 2));
+    }
+
+    #[test]
+    fn cloud_phase_is_continuous_across_region_origin_changes() {
+        let corner = (4_000_000_000, 3_000_000_000);
+        let neighbor = (corner.0 + 256, corner.1 - 256);
+        for scale in [0.001, 0.16, 0.4199, 1.0] {
+            let p = cloud_origin_phase(corner, scale);
+            let q = cloud_origin_phase(neighbor, scale);
+            for axis in 0..2 {
+                // The neighbour moves east and south, positive in both UV axes.
+                let diff = (q[axis] - p[axis] - 256.0 / (30_000.0 * scale) + 8.0).rem_euclid(16.0) - 8.0;
+                assert!(diff.abs() < 0.00001, "{scale}: {diff}");
+            }
+        }
+        assert_eq!(cloud_origin_phase(corner, 0.0), [0.0; 2]);
     }
 
     #[test]

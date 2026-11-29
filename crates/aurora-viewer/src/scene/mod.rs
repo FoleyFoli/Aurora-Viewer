@@ -82,6 +82,9 @@ pub mod thunder;
 mod tree_detail;
 mod world_overlays;
 pub use sync_plan::LodInfo;
+mod coastal;
+pub(crate) use coastal::inspection::EdgeGround;
+mod coastal_protection;
 pub mod sync_sets;
 pub mod tangents;
 mod terrain_surface;
@@ -91,10 +94,14 @@ pub mod texture_importance;
 mod texture_load;
 mod texture_ui;
 use terrain_surface::SurfaceGpu;
+mod ocean_support;
+mod shore_waves;
 pub mod textures;
 pub mod water;
+mod water_bed;
 mod water_contacts;
 mod water_effects;
+mod water_motion;
 pub mod wind_sound;
 
 use crate::fast_hash::{FastMap, FastSet};
@@ -905,6 +912,15 @@ pub struct Scene {
     regions: HashMap<u64, RegionGpu>,
     water: water::WaterGpu,
     water_effects: water_effects::Effects,
+    shore_receivers: [Vec<u32>; 2],
+    ocean_support: ocean_support::State,
+    ocean_far_support: ocean_support::FarState,
+    coast: coastal::Coast,
+    pub extend_ocean_terrain: bool,
+    /// Exterior triangles submitted to the main camera and their highest vertex relative to the source water plane.
+    pub(crate) coastal_view: (usize, Option<f32>),
+    pub distant_ocean_demo: bool,
+    pub ocean_compare: aurora_render::OceanCompare,
     /// Ban lines of the parcel we may not enter.
     pub banlines: banlines::BanLines,
     /// The easter egg's cat and its circle (`crate::oiia`).
@@ -1830,6 +1846,14 @@ impl Scene {
             regions: HashMap::new(),
             water: water::WaterGpu::default(),
             water_effects: Default::default(),
+            shore_receivers: Default::default(),
+            ocean_support: Default::default(),
+            ocean_far_support: Default::default(),
+            coast: Default::default(),
+            extend_ocean_terrain: false,
+            coastal_view: (0, None),
+            distant_ocean_demo: false,
+            ocean_compare: Default::default(),
             banlines: banlines::BanLines::default(),
             spinning_cat: Default::default(),
             portals: portals::Portals::default(),
@@ -2617,6 +2641,7 @@ impl Scene {
         }
         self.water.clear(renderer);
         self.studio_stage.clear(renderer);
+        self.coast.clear(renderer);
         self.banlines.clear(renderer);
         self.spinning_cat.clear(renderer);
         self.portals.clear(renderer);
@@ -3301,11 +3326,12 @@ impl Scene {
             renderer.cut_motion_history();
             renderer.rebase_world();
             self.water.clear(renderer);
+            self.coast.clear(renderer);
         }
 
         step(&mut slow, "origin");
         self.sync_terrain(renderer, world, view.eye);
-        self.water.sync(renderer, world, view.eye, self.planet_radius);
+        self.water.sync(renderer, world, view, self.planet_radius);
         step(&mut slow, "terrain");
 
         if self.gpu.len() < world.objects.slots.len() {
@@ -3626,6 +3652,9 @@ impl Scene {
             changed.clear();
         }
         self.alpha_changes_tmp = changed;
+        // Protection observes actual geometry, anchors, visibility and alpha passes.
+        self.sync_coast(renderer, world, view.eye);
+        self.certify_ocean_support(renderer, world);
         self.parts.lap(Part::SyncAlpha, t_part);
         if let Some(watch) = &mut self.sculpt_watch {
             watch.poll(world, &self.gpu, &self.textures, now);
@@ -5210,7 +5239,7 @@ impl Scene {
     /// a thirtieth of the objects for the texture usage, the selection,
     /// the pictured impostors and, in debug, everything. Without them (or
     /// AURORA_CPU_CULL=1) every object is visited and every list built here.
-    pub fn build_lists(&mut self, renderer: &mut Renderer, view: &CullView, shadows: bool) {
+    pub fn build_lists(&mut self, renderer: &mut Renderer, view: &CullView, shadows: bool, water_settings: aurora_render::WaterEffects) {
         let t0 = Instant::now();
         self.lists.clear();
         self.lists.portal_clipping = !self.portals.planes.is_empty();
@@ -5270,11 +5299,18 @@ impl Scene {
                 }
             }
         }
-        // (a hidden water draws neither itself nor its reflection pass)
+        self.coast_lists(view, shadows);
         if !self.hidden_types.water {
-            self.lists
-                .water
-                .extend(self.water.draws(view, self.water_effects.geometry, self.planet_radius));
+            // This frame's effective flags, not the contact update from last frame:
+            // build_lists precedes update_water_effects during normal rendering.
+            if water_settings.flags() & 2048 != 0 {
+                self.water
+                    .prepare_fft(renderer, view, water_settings.quality, self.distant_ocean_demo, &self.jobs);
+                self.lists.water.extend(self.water.fft_draws(view));
+            } else {
+                self.water.disable_fft(renderer);
+                self.lists.water.extend(self.water.draws(view, self.water_effects.geometry, self.planet_radius));
+            }
         }
 
         // nearest avatars in full (own avatar always), the others as
@@ -5519,6 +5555,9 @@ impl Scene {
         // the water's plane while the camera is above it: the blended
         // faces under it are drawn before the water (blend_order::water_sides)
         let under_water_plane = self.water.height.filter(|h| !self.studio_visible && view.eye.z >= *h);
+        let fft_alpha = water_settings.enabled && water_settings.experimental_ocean && water_settings.waves && !self.lists.water.is_empty();
+        let water_band = under_water_plane.map(|h| if fft_alpha { self.water.alpha_band } else { [h, h] });
+        self.lists.blend_water_band = water_band.unwrap_or_default();
         let face_sort = blend_order::face_sort_enabled();
         // Tests and secondary cameras may not supply the texture-importance
         // direction. The near plane faces into the same view frustum.
@@ -5871,7 +5910,7 @@ impl Scene {
                                 .as_ref()
                                 .map(|face| height.of(face.bounds))
                         });
-                        let (after, before) = blend_order::water_sides_of(sc.z, sr, height, under_water_plane);
+                        let (after, before) = blend_order::water_sides_of(sc.z, sr, height, water_band);
                         if before {
                             l.blend_under.push(entry);
                         }
