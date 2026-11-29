@@ -1168,6 +1168,11 @@ impl MaterialStreamer {
         self.entries.get(id).is_some_and(|e| e.material.is_some())
     }
 
+    /// The state used by a rendered face, without scheduling a new request.
+    pub(super) fn peek_status(&self, id: &Uuid) -> MaterialStatus {
+        self.entries.get(id).map(Self::status_of).unwrap_or(MaterialStatus::Pending)
+    }
+
     /// Where the material stands; requests it when it is new.
     pub fn resolve(&mut self, id: &Uuid) -> MaterialStatus {
         Self::status_of(self.entry(id))

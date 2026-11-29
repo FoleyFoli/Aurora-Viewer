@@ -189,6 +189,7 @@ fn the_demo_reports_from_task_id_for_an_object_rezzed_from_contents() {
     let handle = world.main_region.expect("region");
     let mut sim = super::demo_sim::DemoSim::default();
     let rez = BuildCmd::RezInventory(Box::new(aurora_net::inventory::rez::RezInventory {
+        placement_preview: false,
         handle,
         group: Uuid::nil(),
         item: aurora_net::inventory::InvItem {

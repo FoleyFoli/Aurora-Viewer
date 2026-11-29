@@ -16,6 +16,7 @@ const PERM_ALL: u32 = 0x7fff_ffff;
 
 #[derive(Default)]
 pub struct DemoSim {
+    pub(crate) placement_parcels: Option<crate::demo::placer::WorkshopParcels>,
     props: HashMap<Uuid, ObjectProps>,
     contents: HashMap<Uuid, (i16, Vec<TaskItem>)>,
     running: HashMap<(Uuid, Uuid), (bool, aurora_net::scripts::CompileTarget)>,
@@ -182,6 +183,9 @@ impl DemoSim {
             entry.0 = entry.0.wrapping_add(1);
         }
         self.running.insert((target.object, target.item), (running, compile));
+    }
+    pub(super) fn pristine_placer_rez(&self, id: Uuid, item: Uuid) -> bool {
+        self.rezzed_item.get(&id) == Some(&item) && !self.history.contains_key(&id)
     }
     fn props_of(&mut self, world: &World, id: Uuid) -> &mut ObjectProps {
         let folder_id = self.rezzed_from.get(&id).copied().unwrap_or_default();
@@ -482,12 +486,45 @@ impl DemoSim {
                         continue;
                     };
                     let history = self.history.entry(id).or_default();
+                    if *handle == crate::demo::HANDLE
+                        && o.parent_id == 0
+                        && let Some(parcels) = &self.placement_parcels
+                        && let Some(to) = update.position
+                    {
+                        let from = history.placed.map_or(o.position, |pose| pose.0);
+                        if !parcels.entry_allowed(from, to) {
+                            let mut previous = super::replace::demo_update(o);
+                            (previous.position, previous.rotation, previous.scale) =
+                                history.placed.unwrap_or((o.position, o.rotation, o.scale));
+                            objects.push(previous);
+                            continue;
+                        }
+                    }
                     let now = Instant::now();
                     if history.last.is_none_or(|at| now - at > EDIT_GAP) {
                         history.undo.push(history.placed.unwrap_or((o.position, o.rotation, o.scale)));
                         history.redo.clear();
                     }
                     history.last = Some(now);
+                    // A whole-linkset uniform stretch in MultipleObjectUpdate scales
+                    // every child about the root, as the native Build preview does.
+                    if update.linked
+                        && update.uniform
+                        && let Some(size) = update.scale
+                        && o.parent_id == 0
+                        && o.scale.min_element() > 0.
+                        && let Some(root) = world.objects.index_of_uuid(&id)
+                    {
+                        let factor = size / o.scale;
+                        for index in super::family(world, root).into_iter().skip(1) {
+                            if let Some(child) = world.objects.get(index) {
+                                let mut child = super::replace::demo_update(child);
+                                child.position *= factor;
+                                child.scale *= factor;
+                                objects.push(child);
+                            }
+                        }
+                    }
                     let mut o = super::replace::demo_update(o);
                     if let Some(p) = update.position {
                         o.position = p;
@@ -908,6 +945,41 @@ impl DemoSim {
                     compile: Some(compile),
                 }]
             }
+            BuildCmd::ParcelRequest {
+                handle,
+                sequence,
+                west,
+                south,
+                ..
+            } if *handle == crate::demo::HANDLE && self.placement_parcels.is_some() => {
+                // Count the simulator's last accepted pose, even when its object
+                // update is still travelling to the viewer.
+                let roots = self.rezzed_item.keys().filter_map(|id| {
+                    let o = world.objects.get(world.objects.index_of_uuid(id)?)?;
+                    (o.parent_id == 0 && o.key.region == *handle).then(|| {
+                        (
+                            o.owner_id,
+                            self.history.get(id).and_then(|h| h.placed).map_or(o.position, |pose| pose.0),
+                        )
+                    })
+                });
+                self.placement_parcels
+                    .as_ref()
+                    .and_then(|p| p.report_at(glam::Vec3::new(*west, *south, 0.), roots))
+                    .map(|parcel| {
+                        if *sequence == aurora_net::land::HOVERED_PARCEL_SEQ_ID {
+                            NetEvent::HoverParcel { handle: *handle, parcel }
+                        } else {
+                            NetEvent::SelectedParcel {
+                                handle: *handle,
+                                sequence: *sequence,
+                                parcel,
+                            }
+                        }
+                    })
+                    .into_iter()
+                    .collect()
+            }
             // the hover tips' parcel under the pointer
             BuildCmd::ParcelRequest {
                 handle,
@@ -956,6 +1028,19 @@ impl DemoSim {
                 ..
             } => match world.parcel.clone() {
                 Some(mut p) => {
+                    // Demo inventory rez creates a single 1-LI box. Count
+                    // only roots still present on the requested demo region.
+                    if *sequence >= super::placer_surface::PLACER_PARCEL_SEQ {
+                        let additional = self
+                            .rezzed_item
+                            .keys()
+                            .filter_map(|id| world.objects.index_of_uuid(id))
+                            .filter_map(|index| world.objects.get(index))
+                            .filter(|object| object.parent_id == 0 && object.key.region == *handle)
+                            .count() as i32;
+                        let counts = std::sync::Arc::make_mut(&mut p);
+                        counts.sim_total_prims = counts.sim_total_prims.saturating_add(additional);
+                    }
                     // Explicit offline aggregate fixture: no unique owner, and
                     // an area matching the rectangle must not disable Join.
                     if *sequence >= aurora_net::build::BUILD_PARCEL_SEQ + 1000

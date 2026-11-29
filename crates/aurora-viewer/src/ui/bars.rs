@@ -2021,6 +2021,9 @@ fn build_menu(
             *action = BarAction::Build(mode);
         }
     }
+    if menu::command(ui, p, "placer-title").item_if("package-import", aurora_i18n::tr!("arrange-title"), !locked) {
+        *action = BarAction::Build(6);
+    }
     // menu_viewer.xml: Build › Object › Edit Particles, greyed out until an
     // object we own is selected (LLEnableEditParticleSource)
     if menu::command(ui, p, "ui-bars-edit-particles").toolbar_command_tip(

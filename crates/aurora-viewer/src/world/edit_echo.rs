@@ -52,6 +52,10 @@ pub struct SentEdits {
 }
 
 impl SentEdits {
+    pub(super) fn awaiting(&self, key: ObjKey) -> bool {
+        self.sent.contains_key(&key)
+    }
+
     /// `values` were sent for `key` at `now`: they replace what was sent
     /// before (whose reports are now late).
     pub fn note(&mut self, key: ObjKey, values: Transform, now: Instant) {

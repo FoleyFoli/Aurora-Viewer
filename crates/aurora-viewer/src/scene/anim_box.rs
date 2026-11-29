@@ -50,7 +50,11 @@ impl Scene {
                 continue;
             }
             let Some(&slot) = self.palette_slots.get(owner) else { continue };
-            let Some((pos, rot, false)) = Self::object_transform_in(world, owner_idx, now, 0, None) else {
+            let Some((pos, rot, false)) = self
+                .xf_cache
+                .get(owner_idx)
+                .or_else(|| Self::object_transform_in(world, owner_idx, now, 0, Some(&self.xf_cache)))
+            else {
                 continue;
             };
             // the rigged meshes drawn now, with their geometry

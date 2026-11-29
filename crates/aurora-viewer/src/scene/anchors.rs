@@ -889,7 +889,10 @@ impl Scene {
                     if let Some(g) = self.gpu.get(idx).filter(|g| !skinned(g))
                         && let Some(record) = g.faces.first().and_then(|f| renderer.records.get(f.record))
                         && let Some(mat) = self.palettes.get(a.matrix as usize)
-                        && let Some((p, r, _)) = Self::object_transform_in(world, idx, now, 0, Some(&self.xf_cache))
+                        && let Some((p, r, _)) = self
+                            .xf_cache
+                            .get(idx)
+                            .or_else(|| Self::object_transform_in(world, idx, now, 0, Some(&self.xf_cache)))
                     {
                         let gpu = Mat4::from_cols_array_2d(mat) * Mat4::from_cols_array_2d(&record.model);
                         let (_, gr, gp) = gpu.to_scale_rotation_translation();

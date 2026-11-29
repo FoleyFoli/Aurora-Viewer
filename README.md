@@ -391,6 +391,11 @@ are planned or in progress: they are not in the viewer yet.
   only what it wholly surrounds (one switch to take all it touches), objects
   rez and copy with your active group, BOM textures go in all four PBR maps,
   and grayscale or 16-bit PNG textures upload as they are.
+- **Build › Asset Placement** follows the cursor with a real copy of an inventory
+  object. Choose an individual object or a pack, adjust the preview, then click
+  to place it and continue. Crossing a parcel line keeps the held copy. **Select objects** moves existing linksets together.
+  Each can stay upright or follow its own supporting surface. Both Build layouts use the same tool.
+  [Asset Placement guide](docs/OBJECT_PLACER_CLIENT.md).
 - **Snap to objects and place on surface**: set Snap to Objects and what you
   move goes flush against the objects around it, with purple guides on the
   faces that meet, never pushing through them. Press P to place the

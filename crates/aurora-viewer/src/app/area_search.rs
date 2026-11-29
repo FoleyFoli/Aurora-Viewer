@@ -412,7 +412,7 @@ impl App {
     /// Keep the 3D view of the wide window up to date with the selection.
     fn area_search_stage(&mut self, ctx: &egui::Context, now: Instant) {
         let w = &self.world;
-        let group = |root: &Uuid| super::inspect::stage_group(w, root);
+        let group = |root: &Uuid| crate::object_stage::stage_group(w, root);
         let ui = &mut self.area_search_ui;
         let roots = ui.staged().to_vec();
         ui.stage.stage.update(w, &self.scene, &roots, group, Place::World, ctx, now);
@@ -496,19 +496,7 @@ impl App {
                 self.flush_build();
             }
             Action::Return(ids) => self.ask_return_objects(&ids),
-            Action::Delete(ids) => {
-                // LLSelectMgr::selectDelete's question, on all their linksets
-                let flags: Vec<u32> = ids
-                    .iter()
-                    .filter_map(|id| self.world.objects.index_of_uuid(id))
-                    .flat_map(|idx| crate::build::family(&self.world, context_menu::linkset_root(&self.world, idx)))
-                    .filter_map(|i| self.world.objects.get(i).map(|o| o.update_flags))
-                    .collect();
-                match ui::context::delete_warning(&flags) {
-                    Some(text) => self.delete_confirm = Some((ids, text)),
-                    None => self.delete_objects(&ids),
-                }
-            }
+            Action::Delete(ids) => self.ask_delete_objects(ids),
             Action::Blacklist(ids) => {
                 for id in ids {
                     self.derender(id, true);
@@ -539,6 +527,21 @@ impl App {
     fn area_search_select(&mut self, ids: &[Uuid]) {
         let idxs: Vec<usize> = ids.iter().filter_map(|id| self.world.objects.index_of_uuid(id)).collect();
         self.build.select_many(&mut self.world, &self.settings.build, &idxs);
+    }
+
+    /// Use the normal linkset confirmation for an explicit list of world roots.
+    pub(super) fn ask_delete_objects(&mut self, ids: Vec<Uuid>) {
+        // LLSelectMgr::selectDelete's question, on all their linksets
+        let flags: Vec<u32> = ids
+            .iter()
+            .filter_map(|id| self.world.objects.index_of_uuid(id))
+            .flat_map(|idx| crate::build::family(&self.world, context_menu::linkset_root(&self.world, idx)))
+            .filter_map(|i| self.world.objects.get(i).map(|o| o.update_flags))
+            .collect();
+        match ui::context::delete_warning(&flags) {
+            Some(text) => self.delete_confirm = Some((ids, text)),
+            None => self.delete_objects(&ids),
+        }
     }
 
     /// Delete to the trash, confirmed: the objects of several rows together.

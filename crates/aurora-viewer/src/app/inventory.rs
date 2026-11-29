@@ -336,18 +336,18 @@ impl App {
     }
 
     pub(super) fn submit_inventory_change(&mut self, change: aurora_net::inventory::operations::Mutation) {
-        self.submit_inventory_edit(change, None, Uuid::nil(), Undo::Skip);
+        self.submit_inventory_edit(change, None, Uuid::nil(), Undo::Skip, None);
     }
 
     pub(super) fn submit_marketplace_paste(&mut self, change: aurora_net::inventory::operations::Mutation, cut: bool, editor: Uuid) {
         self.inventory_ui.consume_clipboard = cut;
-        self.submit_inventory_edit(change, None, editor, Undo::Skip);
+        self.submit_inventory_edit(change, None, editor, Undo::Skip, None);
     }
 
     pub(super) fn submit_inventory_delete(&mut self, deletion: ui::inventory::DeleteRequest) {
         self.inventory_ui.consume_clipboard = false;
         let editor = deletion.selection.window();
-        self.submit_inventory_edit(deletion.change, Some(deletion.selection), editor, Undo::Record);
+        self.submit_inventory_edit(deletion.change, Some(deletion.selection), editor, Undo::Record, None);
     }
 
     /// Ctrl+Z / Ctrl+Y and the menus' Undo and Redo (`undo` false for a
@@ -366,8 +366,82 @@ impl App {
             worn: &worn,
         };
         match self.world.inventory.plan_history(undo, &rules_of, named) {
-            Ok((change, step)) => self.submit_inventory_edit(change, None, editor, Undo::Step(undo, step)),
+            Ok((change, step)) => self.submit_inventory_edit(change, None, editor, Undo::Step(undo, step), None),
             Err(reason) => self.inventory_pane(editor).message = reason,
+        }
+    }
+
+    pub(super) fn placer_manager_open(&self) -> bool {
+        self.build.open
+            && self.build.tool == crate::build::Tool::ObjectPlacer
+            && matches!(
+                self.build.object_placer.sources.picker,
+                Some(crate::build::object_placer_source::Picker::Packs(_))
+            )
+            && !self.world.rlva.has("showinv")
+    }
+
+    /// One-time sample installation. The existing inventory writer owns copy
+    /// permissions, AIS ID remapping, completion and authoritative readback.
+    pub(super) fn tick_placement_example(&mut self, now: std::time::Instant) {
+        use crate::build::{
+            Tool,
+            object_placer_source::pack_root,
+            placement_example::{self, Setup},
+        };
+        if self.demo
+            || !self.build.open
+            || self.build.tool != Tool::ObjectPlacer
+            || self.world.rlva.has("showinv")
+            || self.inventory_ui.pending.is_some()
+            || !self.world.inventory_writable()
+        {
+            return;
+        }
+        let root = self.world.inventory.root;
+        let state = self.settings.build.placement_examples.get(&root);
+        let sources = &mut self.build.object_placer.sources;
+        if state == Some(&Setup::Finished)
+            || sources.pending()
+            || sources.picker.is_some()
+            || sources.next_example_check.is_some_and(|at| now < at)
+        {
+            return;
+        }
+        sources.next_example_check = Some(now + std::time::Duration::from_secs(1));
+        let busy = self.bridge_runtime.makes_brand_folder(&self.world);
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let inv = &mut self.world.inventory;
+        let deadline = sources
+            .example_library_deadline
+            .get_or_insert(now + std::time::Duration::from_secs(15));
+        let Some(step) = placement_example::next(inv, state, busy, clock, now >= *deadline) else {
+            return;
+        };
+        if let Some(pack) = step.focus
+            && (sources.selected.is_none() || sources.selected == pack_root(inv))
+        {
+            sources.select_default(inv, pack);
+        }
+        self.settings.build.placement_examples.insert(root, step.state);
+        self.settings.save();
+        if let Some(change) = step.change {
+            self.submit_inventory_edit(change, None, Uuid::nil(), Undo::Skip, None);
+        }
+    }
+
+    /// Pack edits create only folders and inventory links inside the resident's
+    /// pack tree. The shared inventory writer still owns permissions and undo.
+    pub(super) fn submit_placer_pack(&mut self, change: aurora_net::inventory::operations::Mutation, focus: Uuid) {
+        let editor = Uuid::nil();
+        if let Some(change) = self
+            .listings_ui
+            .guard_inventory_change(&self.world.inventory, change, false, false, editor)
+        {
+            self.submit_inventory_edit(change, None, editor, Undo::Record, Some(focus));
         }
     }
 
@@ -380,6 +454,7 @@ impl App {
         selection: Option<ui::inventory::DeleteSelection>,
         editor: Uuid,
         undo: Undo,
+        placer_focus: Option<Uuid>,
     ) {
         // a "+" New Folder's mark goes with this change only, sent or not
         let in_all = std::mem::take(&mut self.inventory_pane(editor).new_folder_in_all);
@@ -403,6 +478,12 @@ impl App {
             change.copies.len()
         );
         self.inventory_ui.begin_mutation(request, &change);
+        // The offline simulator and a permission refusal can both deliver
+        // InventoryEdited synchronously from send().
+        if let Some(focus) = placer_focus {
+            self.build.object_placer.sources.begin_write(request, focus);
+            self.build.status.clear();
+        }
         let inv = &mut self.world.inventory;
         let moves = crate::world::inventory::trash_origins::TrashOrigins::moves(inv, &change);
         inv.trash_origins.begin(request, moves);
@@ -444,7 +525,7 @@ impl App {
             .guard_inventory_change(&self.world.inventory, change, cut, drag, editor)
         {
             self.inventory_ui.consume_clipboard = cut;
-            self.submit_inventory_edit(change, None, editor, Undo::Record);
+            self.submit_inventory_edit(change, None, editor, Undo::Record, None);
         }
     }
 
@@ -558,6 +639,43 @@ impl App {
                 let pane = pane_of(&mut self.inventory_ui, &mut self.dual_inventory_ui, editor);
                 if let Some(command) = ui::inventory::context_notecards::load(pane, inv, item) {
                     self.send(command);
+                }
+            }
+            InvAction::NewPlacerFolder(folder) => {
+                if self.placer_manager_open() && crate::build::object_placer_source::pack_folder(&self.world.inventory, folder) {
+                    let sources = &mut self.build.object_placer.sources;
+                    sources.picker_item = Some(folder);
+                    sources.creating = true;
+                    sources.new_name.clear();
+                }
+            }
+            InvAction::CopyPlacerRows { folder, items } => {
+                if self.placer_manager_open() && crate::build::object_placer_source::pack_folder(&self.world.inventory, folder) {
+                    self.build
+                        .object_placer
+                        .sources
+                        .queue(crate::build::object_placer_source::PackEdit::Duplicate { folder, items });
+                }
+            }
+            InvAction::AddPlacerLinks { folder, items } => {
+                if self.placer_manager_open() && crate::build::object_placer_source::pack_folder(&self.world.inventory, folder) {
+                    self.build
+                        .object_placer
+                        .sources
+                        .queue(crate::build::object_placer_source::PackEdit::Add {
+                            folder: Some(folder),
+                            items,
+                        });
+                }
+            }
+            InvAction::PlaceSource(id) => {
+                if self.world.rlva_can_build()
+                    && (crate::build::object_placer_source::pack_folder(&self.world.inventory, id)
+                        || crate::build::object_placer_source::object(&self.world.inventory, id).is_some())
+                {
+                    self.build.set_placement_group_enabled(&self.world, false);
+                    self.build.object_placer.sources.select(&self.world.inventory, id);
+                    self.build.open_build(crate::build::Tool::ObjectPlacer);
                 }
             }
             InvAction::TakeTask(request) => self.take_task_inventory(*request),

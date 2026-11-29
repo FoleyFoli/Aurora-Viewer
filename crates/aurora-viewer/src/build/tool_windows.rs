@@ -28,12 +28,12 @@ impl BuildTool {
         &self.tool_windows
     }
 
-    /// The tool the main window shows, while it is shown: the Aurora
-    /// style's is always Edit (the others have their own windows).
+    /// The main Build floater shows the active main-window mode; Edit is its
+    /// ordinary contents while a separate tool window has input focus.
     pub fn main_tool(&self) -> Option<Tool> {
         if !self.open || !self.main_open {
             None
-        } else if self.ui.legacy() {
+        } else if self.ui.legacy() || self.tool.uses_main_window() {
             Some(self.tool)
         } else {
             Some(Tool::Edit)
@@ -71,13 +71,14 @@ impl BuildTool {
     /// `fallback_tool`; with no window left the build tools close
     /// (LLFloaterTools::onClose).
     pub fn close_tool_window(&mut self, tool: Tool, world: &mut World, s: &mut BuildSettings) {
-        self.tool_windows.retain(|t| *t != tool);
-        if tool == Tool::Create {
+        let window = tool;
+        self.tool_windows.retain(|t| *t != window);
+        if window == Tool::Create {
             self.shape_capture = false;
         }
         if !self.main_open && self.tool_windows.is_empty() {
             self.close_all(world, s);
-        } else if self.tool == tool {
+        } else if self.tool == window {
             self.set_tool(self.fallback_tool());
         }
     }
@@ -90,11 +91,8 @@ impl BuildTool {
             return;
         }
         self.main_open = false;
-        if self.tool == Tool::Edit {
-            let next = self.fallback_tool();
-            if next != Tool::Edit {
-                self.set_tool(next);
-            }
+        if self.tool.uses_main_window() {
+            self.activate(self.fallback_tool());
         }
     }
 
@@ -128,6 +126,13 @@ impl BuildTool {
     /// still change and close.
     pub fn bar_click(&mut self, mode: Option<Tool>, toggle: bool, can_build: bool, world: &mut World, s: &mut BuildSettings) {
         let allowed = self.open || can_build;
+        // Explicit placement opens the main Build floater from Inventory or the Build menu.
+        if mode == Some(Tool::ObjectPlacer) {
+            if allowed {
+                self.open_build(Tool::ObjectPlacer);
+            }
+            return;
+        }
         if self.ui.legacy() {
             match mode {
                 None if self.open => self.close(world, s),
@@ -156,8 +161,9 @@ impl BuildTool {
         }
         match mode {
             None => self.ui.legacy() || self.main_open,
+            Some(Tool::ObjectPlacer) => self.tool == Tool::ObjectPlacer,
             Some(tool) if self.ui.legacy() => self.tool == tool,
-            Some(Tool::Edit) => self.main_open,
+            Some(Tool::Edit) => self.main_open && self.tool != Tool::ObjectPlacer,
             Some(tool) => self.tool_window_open(tool),
         }
     }

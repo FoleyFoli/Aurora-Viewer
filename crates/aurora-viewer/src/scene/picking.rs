@@ -9,6 +9,10 @@ use glam::Vec2;
 use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
 
+#[path = "placement_pick.rs"]
+mod placement;
+pub(crate) use placement::PlacementMasks;
+
 pub struct PickFace {
     pub bounds: super::blend_order::FaceBounds,
     pub positions: Vec<[f32; 3]>,
@@ -610,6 +614,79 @@ impl Scene {
         best
     }
 
+    /// Supports for the placement camera ray and the Navmesh layer sweep.
+    /// Both rays ignore the staged linkset and use the same material policy.
+    pub(crate) fn placer_faces(
+        &self,
+        world: &World,
+        ray: (Vec3, Vec3),
+        far: f32,
+        stacked: bool,
+        candidates: &mut Vec<usize>,
+        excluded_root: Option<usize>,
+        masks: &mut PlacementMasks,
+        visit: impl FnMut(usize, f32, Vec3),
+    ) {
+        self.placer_faces_excluding(
+            world,
+            ray,
+            far,
+            stacked,
+            candidates,
+            |idx| excluded_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
+            masks,
+            visit,
+        );
+    }
+
+    pub(crate) fn placer_faces_excluding(
+        &self,
+        world: &World,
+        ray: (Vec3, Vec3),
+        far: f32,
+        stacked: bool,
+        candidates: &mut Vec<usize>,
+        excluded: impl Fn(usize) -> bool,
+        masks: &mut PlacementMasks,
+        mut visit: impl FnMut(usize, f32, Vec3),
+    ) {
+        self.pick.ray_candidates(ray, candidates);
+        let now = Instant::now();
+        for (idx, gpu) in self.pick_objects(Some(candidates)) {
+            if gpu.parcel_hidden || gpu.hud || gpu.rigged || gpu.is_avatar || gpu.owner_avatar.is_some() || !ray_may_hit(gpu, ray) {
+                continue;
+            }
+            let Some(object) = world.objects.get(idx) else { continue };
+            if object.pcode != aurora_prim::params::LL_PCODE_VOLUME || object.extra.reflection_probe.is_some() {
+                continue;
+            }
+            if excluded(idx) {
+                continue;
+            }
+            let mut travelled = 0.0;
+            // A single mesh can contain a mezzanine and a floor. For Navmesh
+            // candidates keep looking below the top triangle in the same mesh.
+            // Bound the work even on dense, layered foliage.
+            for _ in 0..if stacked { 12 } else { 1 } {
+                let probe = (ray.0 + ray.1 * travelled, ray.1);
+                let Some(hit) = self.placement_hit(world, idx, probe, now, masks) else {
+                    break;
+                };
+                let t = travelled + hit.t;
+                if !hit.t.is_finite() || hit.t < 0. || t > far {
+                    break;
+                }
+                if hit.normal.is_finite() {
+                    visit(idx, t, hit.normal);
+                }
+                travelled = t + 0.025;
+                if travelled > far {
+                    break;
+                }
+            }
+        }
+    }
+
     /// LLToolPipette: sample the texture entry tint of the nearest volume face,
     /// independent of lighting, texture pixels, selection and modify rights.
     /// Candidate bounds and rendered triangles avoid a GPU readback.
@@ -824,6 +901,26 @@ impl Scene {
         self.pick.ray_candidates(ray, candidates);
         candidates.retain(|&idx| world.objects.get(idx).is_some_and(|o| !o.is_avatar() && !o.is_tree()));
         self.inventory_surface_among(world, ray, far, Some(candidates))
+    }
+
+    /// The visible camera ray hit the asset being placed. Recover the support
+    /// behind its entire linkset. An opaque GPU hit under a blended preview
+    /// can also describe posed geometry unavailable to the CPU.
+    pub(crate) fn camera_behind_placement(
+        &self,
+        world: &World,
+        ray: (Vec3, Vec3),
+        far: f32,
+        preview: usize,
+        opaque: Option<(Vec3, Option<usize>)>,
+    ) -> Option<(Vec3, Option<usize>)> {
+        let outside = |idx| world.objects.linkset_root(idx) != preview;
+        let opaque = opaque.filter(|(point, idx)| point.is_finite() && idx.is_none_or(outside));
+        let far = opaque.map_or(far, |(point, _)| (point - ray.0).dot(ray.1).max(0.0));
+        let mut candidates = Vec::new();
+        self.pick.ray_candidates(ray, &mut candidates);
+        candidates.retain(|&idx| outside(idx));
+        self.inventory_surface_among(world, ray, far, Some(&candidates)).or(opaque)
     }
 
     fn inventory_surface_among(
@@ -1468,6 +1565,48 @@ impl Scene {
     /// Same coordinate conventions as object.wgsl, evaluated only for a hit
     /// with a resident alpha mask. Material clones contain fixed-size fields.
     fn inventory_uv(&self, world: &World, o: &Object, hit: &pick::FaceHit, model: Mat4, ray: (Vec3, Vec3), now: Instant) -> Vec2 {
+        Self::transformed_hit_uv(o, hit, model, ray, now, |id| {
+            let loaded = self.materials.peek(&id);
+            let mut m = loaded.as_ref().map(|m| (**m).clone()).unwrap_or_default();
+            if loaded.is_some()
+                && let Some((_, ov)) = world
+                    .gltf_overrides
+                    .get(&o.key)
+                    .and_then(|s| s.iter().rev().find(|(fi, _)| *fi as usize == hit.face))
+            {
+                m.apply_override(ov);
+            }
+            m.transforms[0]
+        })
+    }
+
+    /// Use the same effective material as rebuild_faces, including an override
+    /// on a missing asset and a local replacement of the surface.
+    fn placement_uv(&self, world: &World, o: &Object, hit: &pick::FaceHit, model: Mat4, ray: (Vec3, Vec3), now: Instant) -> Vec2 {
+        Self::transformed_hit_uv(o, hit, model, ray, now, |id| {
+            let ov = world
+                .gltf_overrides
+                .get(&o.key)
+                .and_then(|s| s.iter().rev().find(|(fi, _)| *fi as usize == hit.face))
+                .map(|(_, ov)| ov)
+                .filter(|_| {
+                    o.local_appearance(hit.face)
+                        .and_then(crate::world::objects::LocalAppearance::surface)
+                        .is_none()
+                });
+            let m = meshes::render_material(&self.materials.peek_status(&id), ov);
+            m.transforms[0]
+        })
+    }
+
+    fn transformed_hit_uv(
+        o: &Object,
+        hit: &pick::FaceHit,
+        model: Mat4,
+        ray: (Vec3, Vec3),
+        now: Instant,
+        base_transform: impl FnOnce(Uuid) -> aurora_assets::material::TextureTransform,
+    ) -> Vec2 {
         use aurora_render::tex_anim::{AnimClock, TexAnimParams, TexXform, clock_counter, frame_from_counter};
         let tf = super::plants::plant_face(o).unwrap_or_else(|| o.te.as_ref().map(|te| *te.face(hit.face)).unwrap_or_default());
         let mut st = hit.uv;
@@ -1513,17 +1652,7 @@ impl Scene {
             );
         }
         if let Some(id) = material {
-            let loaded = self.materials.peek(&id);
-            let mut m = loaded.as_ref().map(|m| (**m).clone()).unwrap_or_default();
-            if loaded.is_some()
-                && let Some((_, ov)) = world
-                    .gltf_overrides
-                    .get(&o.key)
-                    .and_then(|s| s.iter().rev().find(|(fi, _)| *fi as usize == hit.face))
-            {
-                m.apply_override(ov);
-            }
-            let t = m.transforms[0];
+            let t = base_transform(id);
             let v = Vec2::new(st.x, 1.0 - st.y) * Vec2::from_array(t.scale);
             let (sin, cos) = t.rotation.sin_cos();
             let uv = Vec2::new(cos * v.x + sin * v.y, -sin * v.x + cos * v.y) + Vec2::from_array(t.offset);
@@ -3321,6 +3450,57 @@ pub(crate) mod tests {
         (world, scene, front, back)
     }
 
+    #[test]
+    fn placer_rays_pass_through_the_live_root_and_its_children() {
+        let (mut world, scene, front, back) = indexed_scene_with_two_objects();
+        let ray = (Vec3::new(0.0, 0.0, 50.0), Vec3::X);
+        let hits = |world: &World, excluded, stacked| {
+            let mut hits = Vec::new();
+            scene.placer_faces(
+                world,
+                ray,
+                100.0,
+                stacked,
+                &mut Vec::new(),
+                excluded,
+                &mut PlacementMasks::default(),
+                |idx, _, _| hits.push(idx),
+            );
+            hits.sort_unstable();
+            hits.dedup();
+            hits
+        };
+        // The preview is in front of an unrelated object. Only the latter
+        // can support a placement, including when probing navmesh layers.
+        for stacked in [false, true] {
+            assert_eq!(hits(&world, Some(front), stacked), [back]);
+            let ordinary = hits(&world, None, stacked);
+            assert!(ordinary.contains(&front) && ordinary.contains(&back));
+        }
+        // A child has its own geometry, local ID and UUID.
+        let parent = world.objects.get(front).unwrap().key.local_id;
+        world.objects.get_mut(back).unwrap().parent_id = parent;
+        for stacked in [false, true] {
+            assert!(hits(&world, Some(front), stacked).is_empty());
+        }
+    }
+
+    #[test]
+    fn placer_camera_focus_picks_through_a_root_and_children_to_solid_terrain_or_sky() {
+        let (mut world, scene, preview, behind) = indexed_scene_with_two_objects();
+        let ray = (Vec3::new(0.0, 0.0, 50.0), Vec3::X);
+        let result = scene.camera_behind_placement(&world, ray, 100.0, preview, None);
+        assert_eq!(result.map(|(_, idx)| idx), Some(Some(behind)));
+        let root = world.objects.get(preview).unwrap().key.local_id;
+        world.objects.get_mut(behind).unwrap().parent_id = root;
+        let child = Some((ray.0 + Vec3::X * 6.5, Some(behind)));
+        assert_eq!(scene.camera_behind_placement(&world, ray, 100.0, preview, child), None);
+        // A terrain record underneath the blended preview is a world point,
+        // never a tracking reference to a prim whose bounds contain it.
+        let terrain = Some((ray.0 + Vec3::X * 9.0, None));
+        assert_eq!(scene.camera_behind_placement(&world, ray, 100.0, preview, terrain), terrain);
+    }
+
     /// Runs `walk` on what `setup` builds, on a thread of its own, and fails
     /// when the walk has not returned within 10 s (it takes milliseconds):
     /// a walk that no longer ends (#5021) fails by name instead of holding
@@ -3417,6 +3597,7 @@ pub(crate) mod tests {
             aux_tex: [Uuid::nil(); 3],
             bump_height_source: Uuid::nil(),
             te_alpha: 1.0,
+            alpha_cutoff: 0.33,
             pbr_alpha: None,
             legacy_alpha: None,
             legacy_glare: false,
@@ -4310,13 +4491,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ordinary_inventory_and_placement_keep_their_own_blend_policies() {
+        let (world, mut scene, front, _) = indexed_scene_with_two_objects();
+        let id = Uuid::from_u128(7684);
+        scene.gpu[front].faces[0].pass = Pass::Blend;
+        scene.gpu[front].faces[0].tex_id = id;
+        scene.textures.pick_masks.insert(
+            id,
+            super::super::textures::PickMask::from_rgba(2, 1, &[0, 0, 0, 0, 255, 255, 255, 255]).unwrap(),
+        );
+        let ray = (Vec3::new(0.0, 0.25, 50.0), Vec3::X);
+        let now = Instant::now();
+        // The ordinary inventory gesture keeps the legacy 2x2 mask, whose
+        // first texel here is clear. Only the placement brush owns the sheet.
+        assert!(scene.face_hit_mode(&world, front, ray, now, false, FacePick::Inventory).is_none());
+        let mut masks = PlacementMasks::default();
+        assert!(scene.placement_hit(&world, front, ray, now, &mut masks).is_some());
+        // Without raw pixels, a true cutout still uses the exact resident bit.
+        scene.gpu[front].faces[0].pass = Pass::Mask;
+        assert!(scene.placement_hit(&world, front, ray, now, &mut masks).is_some());
+        let hole = (Vec3::new(0.0, -0.25, 50.0), Vec3::X);
+        assert!(scene.placement_hit(&world, front, hole, now, &mut masks).is_none());
+    }
+
+    #[test]
     fn inventory_alpha_uv_matches_planar_projection_and_pbr_overrides() {
         let (mut world, mut scene, front, _) = scene_with_two_objects();
         let ray = (Vec3::new(0.0, -0.15, 50.15), Vec3::X);
         let now = Instant::now();
         let model = Mat4::from_translation(world.objects.get(front).unwrap().position);
         let hit = scene.face_hit(&world, front, ray, now, true).unwrap();
-        let uv = |world: &World, scene: &Scene| scene.inventory_uv(world, world.objects.get(front).unwrap(), &hit, model, ray, now);
+        let uv = |world: &World, scene: &Scene| {
+            let o = world.objects.get(front).unwrap();
+            let inventory = scene.inventory_uv(world, o, &hit, model, ray, now);
+            let placement = scene.placement_uv(world, o, &hit, model, ray, now);
+            assert!(inventory.abs_diff_eq(placement, 0.0001));
+            inventory
+        };
         assert!((uv(&world, &scene) - Vec2::new(0.35, 0.65)).length() < 0.0001);
         Arc::make_mut(world.objects.get_mut(front).unwrap().te.as_mut().unwrap()).faces[0].media_flags = 2;
         assert!((uv(&world, &scene) - Vec2::splat(0.8)).length() < 0.0001);
@@ -4351,6 +4562,7 @@ pub(crate) mod tests {
     fn inventory_placement_profile() {
         let (mut world, mut scene, front, back) = scene_with_two_objects();
         let template = aurora_net::inventory::rez::RezInventory {
+            placement_preview: false,
             handle: world.main_region.unwrap(),
             group: Uuid::nil(),
             item: Default::default(),

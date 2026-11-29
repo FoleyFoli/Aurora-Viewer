@@ -71,6 +71,7 @@ fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, canvas: Rect) {
         (Tool::Grab, "hand-grab", aurora_i18n::tr!("build-compact-grab")),
         (Tool::Edit, "pointer-filled", aurora_i18n::tr!("common-edit")),
         (Tool::Create, "wand", aurora_i18n::tr!("build-compact-create")),
+        (Tool::ObjectPlacer, "package-import", aurora_i18n::tr!("arrange-title")),
         (Tool::Land, "mountain-filled", aurora_i18n::tr!("build-compact-land")),
     ]
     .into_iter()
@@ -284,10 +285,24 @@ pub(super) fn body(
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
             let scale = canvas_scale(ui, ui.available_width());
             let (canvas, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), (if s.expanded { 237.0 } else { 178.0 }) * scale.y),
+                vec2(
+                    ui.available_width(),
+                    (if tool.tool == Tool::ObjectPlacer {
+                        30.0
+                    } else if s.expanded {
+                        237.0
+                    } else {
+                        178.0
+                    }) * scale.y,
+                ),
                 egui::Sense::hover(),
             );
             toolbar(ui, p, tool, canvas);
+            if tool.tool == Tool::ObjectPlacer {
+                ui.strong(aurora_i18n::tr!("arrange-title"));
+                super::placer::panel(ui, p, tool, world, env);
+                return false;
+            }
             let mut status = slot(ui, canvas, [8.0, 28.0, 280.0, 24.0], "legacy-tool-status");
             status.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             common::small(&mut status, p, tools::status_text(tool, s, mods));
@@ -304,7 +319,7 @@ pub(super) fn body(
                         Tool::Grab => tools::grab_panel(&mut options, p, tool, mods),
                         Tool::Create => tools::create_legacy_panel(&mut options, p, s),
                         Tool::Land => tools::land_panel(&mut options, p, tool, world, s),
-                        Tool::Edit => unreachable!(),
+                        Tool::Edit | Tool::ObjectPlacer => unreachable!(),
                     }
                 }
             }

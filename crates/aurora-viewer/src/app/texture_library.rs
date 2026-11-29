@@ -1294,6 +1294,7 @@ impl App {
         }
         if !contents {
             let mut env = crate::build::ui::Env {
+                icons: &self.skin.icons,
                 images: &self.ui_images,
                 media: &mut self.media,
                 scene: &mut self.scene,

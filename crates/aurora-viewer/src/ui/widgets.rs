@@ -4530,7 +4530,7 @@ pub fn action_button_keyed(
     enabled: bool,
     key: Option<&crate::keybinds::Binding>,
 ) -> egui::Response {
-    action_button_inner(ui, p, icon, label, kind, size, enabled, key, 0.0)
+    action_button_inner(ui, p, icon, label, kind, size, enabled, key, 0.0, label)
 }
 
 /// `action_button` of a fixed `size` whose right `trailing` points hold a
@@ -4545,7 +4545,15 @@ pub fn action_button_trailing(
     size: Vec2,
     trailing: f32,
 ) -> egui::Response {
-    action_button_inner(ui, p, icon, label, kind, size, true, None, trailing)
+    action_button_inner(ui, p, icon, label, kind, size, true, None, trailing, label)
+}
+
+/// Compact flat action with a centred icon. Keep its spoken label and tooltip
+/// when there is no room for a visible caption.
+pub fn action_icon(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, enabled: bool, size: Vec2) -> egui::Response {
+    action_button_inner(ui, p, icon, "", ActionKind::Flat, size, enabled, None, 0.0, label)
+        .on_hover_text(label)
+        .on_disabled_hover_text(label)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4559,6 +4567,7 @@ fn action_button_inner(
     enabled: bool,
     key: Option<&crate::keybinds::Binding>,
     trailing: f32,
+    accessible_name: &str,
 ) -> egui::Response {
     const ICON: f32 = KEYED_ICON;
     const GAP: f32 = KEYED_GAP;
@@ -4636,7 +4645,7 @@ fn action_button_inner(
     if elided {
         resp = resp.on_hover_text(label);
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_name));
     resp
 }
 

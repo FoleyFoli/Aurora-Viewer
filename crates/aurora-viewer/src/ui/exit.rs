@@ -57,6 +57,13 @@ impl ExitPrompt {
         self.pending = Some((action, now));
         true
     }
+    /// The response timeout starts when LogoutRequest actually leaves the viewer.
+    pub(crate) fn logout_sent(&mut self, now: Instant) {
+        if let Some((_, since)) = self.pending.as_mut() {
+            *since = now;
+        }
+    }
+
     pub fn finish(&mut self, disconnected: bool, now: Instant) -> Option<Action> {
         let (action, started) = self.pending?;
         if !disconnected && now.duration_since(started) < Duration::from_secs(6) {
@@ -338,6 +345,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn placer_cleanup_precedes_the_logout_reply_timeout() {
+        let start = Instant::now();
+        let mut prompt = ExitPrompt::default();
+        assert!(prompt.confirm(Action::Logout, start));
+        let sent = start + Duration::from_secs(8);
+        prompt.logout_sent(sent);
+        assert_eq!(prompt.finish(false, sent), None);
+        assert_eq!(prompt.finish(true, sent + Duration::from_millis(80)), Some(Action::Logout));
     }
 
     #[test]

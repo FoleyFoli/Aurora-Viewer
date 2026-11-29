@@ -387,6 +387,20 @@ fn build_mode(
     // goes to its type's own folder (a nil parent, `App::apply_inventory_
     // action`), as the Legacy Viewer's creation with no real folder
     // selected (LLPanelMainInventory, findCategoryUUIDForType)
+    let usable = !background
+        && single
+        && ready
+        && (crate::build::object_placer_source::pack_folder(inv, id) || crate::build::object_placer_source::object(inv, id).is_some());
+    if all || usable {
+        c.invoke(
+            "object-placer",
+            TEXT,
+            "package-import",
+            aurora_i18n::tr!("placer-context"),
+            usable,
+            InvAction::PlaceSource(id),
+        );
+    }
     let shortcut = background && st.tab != 0;
     let to = if shortcut {
         Some(Uuid::nil())

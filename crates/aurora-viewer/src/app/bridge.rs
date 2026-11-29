@@ -27,6 +27,7 @@ impl App {
         self.update_bridge();
     }
     pub(super) fn update_bridge(&mut self) {
+        let placer_demo = self.demo && crate::demo::placer::enabled();
         let folder_names = self.demo && matches!(self.ao_demo.as_deref(), Some("folder-names" | "folder-names-wait"));
         if self.demo && self.frame_count < 300 {
             return;
@@ -37,14 +38,30 @@ impl App {
                 || std::env::var_os("AURORA_DEMO_MOVEMENT").is_some()
                 || std::env::var_os("AURORA_DEMO_BRIDGE_QUERY").is_some()
                 || crate::ao::water_demo::mode().is_some()
+                || placer_demo
                 || folder_names)
         {
             crate::world::bridge::demo::seed(&mut self.world);
             if self.ao_demo.is_none() {
                 crate::ao::demo::inventory_services(&mut self.world, true);
             }
-            self.movelock_ui.open =
-                crate::ao::water_demo::mode().is_none() && !folder_names && std::env::var_os("AURORA_DEMO_BRIDGE_QUERY").is_none();
+            if placer_demo {
+                self.settings.use_bridge = true;
+                let boundary = crate::demo::placer::seed(&mut self.world, &mut self.build, &mut self.build_demo);
+                self.panels.chat = false;
+                self.panels.inventory = false;
+                self.panels.people = false;
+                if let Some(focus) = boundary {
+                    self.camera
+                        .set_view(focus + Vec3::new(-4., -9., 6.), focus, &mut self.world.agent, &self.settings.camera);
+                } else {
+                    self.camera.demo_orbit(0.0, 0.6, Some(9.0), &self.settings.camera);
+                }
+            }
+            self.movelock_ui.open = !placer_demo
+                && crate::ao::water_demo::mode().is_none()
+                && !folder_names
+                && std::env::var_os("AURORA_DEMO_BRIDGE_QUERY").is_none();
             if std::env::var("AURORA_DEMO_BRIDGE_QUERY").is_ok_and(|m| m == "radar") {
                 crate::world::bridge::demo::seed_queries(&mut self.world);
                 self.panels.people = true;
@@ -83,6 +100,7 @@ impl App {
                 || std::env::var_os("AURORA_DEMO_MOVEMENT").is_some()
                 || std::env::var_os("AURORA_DEMO_BRIDGE_QUERY").is_some()
                 || crate::ao::water_demo::mode().is_some()
+                || placer_demo
                 || folder_names);
         if !online {
             return;
@@ -117,6 +135,23 @@ impl App {
             self.send(command);
         }
         let endpoint = self.sync_bridge_queries();
+        if let Some((handle, request, position)) = self.build.take_placer_navquery() {
+            if self.world.main_region == Some(handle)
+                && self.settings.use_bridge
+                && let Some(endpoint) = endpoint.clone()
+            {
+                self.send(NetCommand::BridgeQuery {
+                    request,
+                    endpoint,
+                    query: aurora_net::bridge::query::Query::NavPoint {
+                        region: handle,
+                        point: position.to_array(),
+                    },
+                });
+            } else {
+                self.build.on_placer_navpoint(handle, request, None);
+            }
+        }
         let (command, message) = self.bridge_services.update(endpoint.as_ref(), Instant::now());
         if let Some(command) = command {
             self.send(command);

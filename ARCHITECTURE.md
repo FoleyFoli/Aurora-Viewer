@@ -2288,6 +2288,41 @@ Selection, permission checks, drafts and simulator commands remain in the existi
 panels. `build/ui/common.rs` applies the monitor's local 12/11/13-point hierarchy
 while retaining theme fonts and global scaling.
 
+In either layout, selecting Asset Placement gives the main Build window to
+`build/ui/placer.rs`. Its pack tree and numeric controls live in
+`build/ui/placer_tree.rs` and `build/ui/placer_precision.rs`.
+`build/object_placer_source.rs` resolves folder links and the active source.
+`build/pack_edit.rs` and `ui/inventory/pack_commands.rs` use ordinary inventory
+mutations to edit the collection. `build/placement_example.rs` prepares the
+first-use Library samples. `build/placement_offsets.rs` keeps each original's
+offset in local account and grid storage.
+
+`app/asset_placement.rs` coordinates simulator commands, cleanup and logout while a copy is pending.
+`build/object_placer.rs` tracks one pending or held inventory copy, its
+parcel permissions and measured cost, from rez through commit or cleanup.
+The receipt retains the source capacity pool. A second parcel in the same region
+gets a local preview of that root. A click sends the checked destination transform.
+The viewer waits for the simulator pose on that UUID before advancing the pack or
+recording a placement. It can reserve the destination pool even if the pointer
+has moved away when that update arrives.
+`build/placer_surface.rs` resolves the cursor hit for the selected placement
+mode. The shared placement picker in `scene/placement_pick.rs` intersects drawn
+triangles, tests cutouts at their material cutoff, and treats a visible blended
+sheet as a continuous surface. Its bounded alpha cache runs texture decoding on
+the existing worker pool. `app/placement_input.rs` and its `alt_taps` module route camera gestures,
+placement clicks, transforms and position locking. `build/placement_gizmos.rs`
+draws the guides. `build/placement_aim.rs` retains the last world ray across camera gestures
+and cursor restitution. `build/placement_group_input.rs` distinguishes selection clicks, group
+drags and panel edits. `build/placement_group.rs` captures original linksets, excludes
+them from surface picks and computes a local transform for each piece. Scene uses these
+poses for drawing and selection outlines while the authoritative object store retains
+the simulator values. Apply revalidates each linkset and queues native linked transforms
+in batches of at most 24 changed roots. `build/placement_group_history.rs` retains
+32 confirmed edits and validates the complete linkset before reversing one. The `history` and `preview_history` modules under
+`build/object_placer/` handle placed objects and edits to the current preview.
+`demo_placer.rs` supplies the offline workshop described in the
+[Asset Placement guide](docs/OBJECT_PLACER_CLIENT.md).
+
 Aurora Viewer is a complete Second Life viewer written in Rust: login,
 UDP and HTTP networking, world (objects, terrain, avatars, environment),
 modern rendering (wgpu on Vulkan, on Metal on macOS), sound, voice, media and interface (egui).

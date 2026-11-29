@@ -231,6 +231,7 @@ fn lod_scale_bias(volume: &aurora_prim::params::VolumeParams) -> Vec3 {
 /// Read-only view of the world and the scene for placing objects; shared
 /// by the rayon workers of the sync's planning.
 pub(super) struct SyncCtx<'a> {
+    placement: &'a super::PlacementPoses,
     world: &'a World,
     meshes: &'a MeshStreamer,
     geoms: &'a FastMap<GeomKey, GeomEntry>,
@@ -345,7 +346,9 @@ impl SyncCtx<'_> {
     pub(super) fn placement(&self, idx: usize, o: &Object, xf: Xf, geom_key: GeomKey, geom: &GpuGeom) -> Placement {
         let world = self.world;
         let (pos, rot, _) = xf;
-        let scale = (o.visual_scale_at(self.now) * if xf.2 { world.hud_scale(idx) } else { 1.0 }).max(Vec3::splat(0.001));
+        let placed_scale = self.placement.scale(idx, o.full_id);
+        let size = placed_scale.unwrap_or_else(|| o.visual_scale_at(self.now));
+        let scale = (size * if xf.2 { world.hud_scale(idx) } else { 1.0 }).max(Vec3::splat(0.001));
         let skinned = matches!(geom_key, GeomKey::Mesh { id, .. } if self.meshes.meta(&id).is_some_and(|m| m.skin.is_some()));
         let skeleton_owner = skinned.then(|| Scene::skeleton_owner(world, idx)).flatten();
         // A skinned mesh is drawn rigged only on a skeleton (worn, or an
@@ -387,7 +390,7 @@ impl SyncCtx<'_> {
         // that moves by itself and what is linked below it: placed relative
         // to it once, the GPU does the rest
         // (a Linden plant keeps its own placement, worn or not)
-        let plant = super::plants::plant_model(geom_key, o, pos, rot);
+        let plant = super::plants::plant_model(geom_key, o, pos, rot, placed_scale);
         let point_anchor = (!rigged && on_gpu && plant.is_none())
             .then(|| {
                 anchors::anchored_or_moving(
@@ -628,6 +631,7 @@ impl Scene {
     /// parallel planning of the frame's objects and the full sync.
     pub(super) fn sync_ctx<'a>(&'a self, world: &'a World, records: &'a RecordStore, eye: Vec3, now: Instant) -> SyncCtx<'a> {
         SyncCtx {
+            placement: &self.placement,
             world,
             meshes: &self.meshes,
             geoms: &self.geoms,

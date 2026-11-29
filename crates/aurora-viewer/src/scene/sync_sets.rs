@@ -553,6 +553,7 @@ impl FullSyncBudget {
 pub struct SyncSets {
     /// Objects moving by themselves (validated each frame, removed lazily).
     pub own_moving: IndexSet,
+    pub(super) placement_changed: Vec<usize>,
     pub dirty: IndexSet,
     pub pending: IndexSet,
     /// Pending objects waiting for a geometry being built or downloaded,
@@ -709,6 +710,13 @@ impl SyncSets {
         self.expanded.next_frame(n);
         self.expanded_whole.next_frame(n);
         let mut list = FrameList::default();
+        let mut changed = std::mem::take(&mut self.placement_changed);
+        for root in changed.drain(..) {
+            if objects.get(root).is_some() {
+                self.push_whole(objects, root, &mut list);
+            }
+        }
+        self.placement_changed = changed;
         let mut i = 0;
         while i < self.own_moving.len() {
             let idx = self.own_moving.items[i];

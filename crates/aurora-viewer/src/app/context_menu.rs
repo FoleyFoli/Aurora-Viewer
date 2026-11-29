@@ -6,6 +6,35 @@ use crate::interaction::{self, Action};
 use crate::ui::context::{CtxAction, Facts, ObjectFacts, Target};
 use uuid::Uuid;
 
+/// The native list or pie menu sees its ordinary egui events. Its whole
+/// primary gesture is reserved from the world, even if an action closes the
+/// menu before button-up or changes tools while the button is still down.
+#[derive(Default)]
+pub(super) struct PlacementMenuInput {
+    pub(super) primary: bool,
+    escape: bool,
+}
+
+impl PlacementMenuInput {
+    pub(super) fn take_primary(&mut self, pressed: bool, menu_open: bool) -> bool {
+        if pressed {
+            self.primary |= menu_open;
+            self.primary
+        } else {
+            std::mem::take(&mut self.primary)
+        }
+    }
+
+    fn take_escape(&mut self, pressed: bool, menu_open: bool) -> bool {
+        if pressed {
+            self.escape |= menu_open;
+            self.escape
+        } else {
+            std::mem::take(&mut self.escape)
+        }
+    }
+}
+
 impl App {
     /// Open a web link already checked (`open_web_link`) where the browser
     /// choice sends it: the system browser, the Marketplace window for a
@@ -53,6 +82,55 @@ impl App {
             Trust::Unknown if self.settings.warn_external_links => self.url_confirm = Some((url, false, None, entry)),
             _ => self.route_web_link(url, entry),
         }
+    }
+
+    pub(super) fn placement_menu_open(&self) -> bool {
+        self.build.open
+            && self.build.tool == crate::build::Tool::ObjectPlacer
+            && (self.context_menu.is_some() || self.delete_confirm.is_some() || self.clicks.waiting_for_menu())
+    }
+
+    pub(super) fn placement_menu_primary(&mut self, pressed: bool) -> bool {
+        let open = self.placement_menu_open();
+        if !self.placement_menu_input.take_primary(pressed, open) {
+            return false;
+        }
+        if pressed {
+            self.cancel_pending_placement_menu();
+            self.build.object_placer.pause_for_world_menu();
+            self.double_click.reset();
+            self.double_press = false;
+        }
+        true
+    }
+
+    pub(super) fn placement_menu_escape(&mut self, event: &WindowEvent) -> bool {
+        let WindowEvent::KeyboardInput { event: key, .. } = event else {
+            return false;
+        };
+        if key.physical_key != PhysicalKey::Code(KeyCode::Escape) {
+            return false;
+        }
+        let pressed = key.state == ElementState::Pressed;
+        if !self.placement_menu_input.take_escape(pressed, self.placement_menu_open()) {
+            return false;
+        }
+        if pressed && !key.repeat {
+            self.cancel_pending_placement_menu();
+            self.delete_confirm = None;
+            self.build.object_placer.pause_for_world_menu();
+            self.dismiss_placement_world_menu();
+        }
+        true
+    }
+
+    pub(super) fn dismiss_placement_world_menu(&mut self) {
+        self.context_menu = None;
+        self.context_customization
+            .close(&self.egui_ctx, &mut self.settings.world_context_menus);
+        self.build.release_menu_selection(&self.world);
+        self.flush_build();
+        self.egui_ctx.request_repaint();
     }
 
     /// Right click on the world: the menu of what is under the cursor.
@@ -140,6 +218,16 @@ impl App {
         let Some((picked, point)) = self.menu_pick() else {
             return;
         };
+        // The simulator has already rezzed the moving preview. It only
+        // becomes a normal menu target once the placement relinquishes it.
+        // Suppress the hit itself, including the Ctrl+right-click Edit shortcut.
+        if picked.is_some_and(|idx| self.protected_placement_menu_target(idx)) {
+            if self.context_menu.take().is_some() {
+                self.build.release_menu_selection(&self.world);
+                self.flush_build();
+            }
+            return;
+        }
         // the copies of us (the animation editor's mirror, the Fit lab's
         // mannequins) are no one: no menu on them nor
         // on what it wears
@@ -309,6 +397,25 @@ impl App {
         }
     }
 
+    /// The object's identity may have arrived after a context menu opened.
+    /// Close it before dispatching an action on the newly identified preview.
+    pub(super) fn menu_on_placement_preview(&self) -> bool {
+        let Some(Target::Object { full_id, .. }) = self.context_menu.as_ref().map(|m| &m.target) else {
+            return false;
+        };
+        self.world
+            .objects
+            .index_of_uuid(full_id)
+            .is_some_and(|idx| self.protected_placement_menu_target(idx))
+    }
+
+    fn protected_placement_menu_target(&self, idx: usize) -> bool {
+        [self.build.staged_placer_root(), self.build.replaying_placer_root()]
+            .into_iter()
+            .flatten()
+            .any(|root| is_placement_menu_target(&self.world, idx, root))
+    }
+
     /// What the open menu's entries depend on, this frame.
     pub(super) fn context_facts(&self) -> Facts {
         let w = &self.world;
@@ -328,6 +435,7 @@ impl App {
             voice: self.settings.audio.voice_enabled,
             particle_sources: self.particle_menu_sources(),
             particle_only: self.object_menu.particle_only,
+            arrange_region: w.main_region.filter(|_| self.build.arrange_can_start_here(w)),
             ..Facts::default()
         };
         // the same check as the send, so a greyed entry never disagrees
@@ -663,6 +771,16 @@ impl App {
 
     pub(super) fn on_ctx_action(&mut self, act: CtxAction) {
         match act {
+            CtxAction::ArrangeStartHere(point, region) => {
+                if self.world.main_region == Some(region)
+                    && let Some(cursor) = self.build.cam.project_px(point)
+                    && self
+                        .build
+                        .arrange_start_here(&self.world, &self.settings.build, &self.scene, cursor)
+                {
+                    self.flush_build();
+                }
+            }
             CtxAction::ObjectProfile(id) => self.open_object_profile(id),
             CtxAction::FindInInventory(id) => self.show_rezzed_in_inventory(id),
             CtxAction::SaveAs(id, format) => self.open_object_export(id, format),
@@ -1272,6 +1390,13 @@ impl App {
     }
 }
 
+fn is_placement_menu_target(world: &World, index: usize, held_root: Uuid) -> bool {
+    world
+        .objects
+        .get(linkset_root(world, index))
+        .is_some_and(|object| object.full_id == held_root)
+}
+
 /// The root prim of object `idx`'s linkset (not the avatar it is worn by).
 pub(super) fn linkset_root(world: &World, idx: usize) -> usize {
     let mut i = idx;
@@ -1293,6 +1418,49 @@ pub(super) fn linkset_root(world: &World, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_menu_dismissal_owns_the_whole_gesture_even_when_the_menu_disappears_on_press() {
+        let mut input = PlacementMenuInput::default();
+        assert!(input.take_primary(true, true));
+        assert!(input.take_primary(true, false), "a repeated press still belongs to the menu");
+        assert!(input.take_primary(false, false), "the release cannot commit a preview");
+        assert!(!input.take_primary(true, false), "the next deliberate press is a placement");
+        assert!(!input.take_primary(false, false));
+        assert!(input.take_escape(true, true));
+        assert!(input.take_escape(true, false), "ignore auto-repeat after dismissal");
+        assert!(input.take_escape(false, false));
+        assert!(!input.take_escape(true, false), "ordinary Escape is available again");
+    }
+
+    #[test]
+    fn placement_context_menu_blocks_only_the_current_world_copy_and_its_children() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let prim = |local, parent| {
+            let mut object = crate::demo::action_avatar(false);
+            object.full_id = crate::demo::action_id(local);
+            object.local_id = local;
+            object.parent_id = parent;
+            object.pcode = aurora_prim::params::LL_PCODE_VOLUME;
+            object
+        };
+        let held = prim(99110, 0);
+        let child = prim(99111, 99110);
+        let other = prim(99112, 0);
+        let (held_id, child_id, other_id) = (held.full_id, child.full_id, other.full_id);
+        world.apply(aurora_net::NetEvent::ObjectUpdates {
+            handle: 1,
+            objects: vec![held, child, other],
+        });
+        let root = world.objects.index_of_uuid(&held_id).unwrap();
+        let child = world.objects.index_of_uuid(&child_id).unwrap();
+        let other = world.objects.index_of_uuid(&other_id).unwrap();
+        assert!(is_placement_menu_target(&world, root, held_id));
+        assert!(is_placement_menu_target(&world, child, held_id));
+        assert!(!is_placement_menu_target(&world, other, held_id));
+        assert!(!is_placement_menu_target(&world, root, other_id));
+        assert!(!is_placement_menu_target(&world, child, other_id));
+    }
 
     #[test]
     fn script_information_of_a_seated_avatar_does_not_inspect_its_seat() {

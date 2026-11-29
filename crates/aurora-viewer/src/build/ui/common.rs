@@ -41,7 +41,7 @@ pub(super) fn set_wheel_on_hover(ctx: &egui::Context, on: bool) {
 /// other fields scrolls it and edits nothing. Once something is typed there
 /// the wheel leaves the draft alone too, until Enter or a click elsewhere.
 /// A context the build window never drew keeps the Legacy Viewer's rule.
-fn wheel_targets(ui: &egui::Ui, r: &egui::Response) -> (bool, bool) {
+pub(super) fn wheel_targets(ui: &egui::Ui, r: &egui::Response) -> (bool, bool) {
     let on_hover = ui.data(|d| d.get_temp::<bool>(wheel_on_hover_id())).unwrap_or(true);
     if on_hover {
         return (true, r.has_focus());

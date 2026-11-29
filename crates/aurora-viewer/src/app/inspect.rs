@@ -3,7 +3,8 @@
 //! sends for selected prims, the scene for geometry and textures. Follows
 //! LLFloaterInspect::onOpen / refresh (indra/newview/llfloaterinspect.cpp).
 use super::*;
-use crate::object_stage::{Group, Place};
+use crate::object_stage::Place;
+pub(super) use crate::object_stage::stage_group;
 use crate::ui::inspect::{Action, Person, Row, Subject, Totals};
 use crate::world::names::NameScope;
 use aurora_net::RegionHandle;
@@ -656,16 +657,6 @@ fn wearer_of(world: &crate::world::World, roots: &[Uuid]) -> Option<usize> {
         wearer = Some(parent);
     }
     wearer
-}
-
-/// An object and its prims, for the 3D views of Inspect and Area Search.
-pub(super) fn stage_group(world: &crate::world::World, root: &Uuid) -> Option<Group> {
-    let idx = world.objects.index_of_uuid(root)?;
-    let prims = crate::build::family(world, idx)
-        .into_iter()
-        .filter(|i| *i == idx || world.objects.get(*i).is_some_and(|o| !o.is_avatar()))
-        .collect();
-    Some(Group { root: *root, prims })
 }
 
 /// The resident who owns a prim as its row names them, and whose profile

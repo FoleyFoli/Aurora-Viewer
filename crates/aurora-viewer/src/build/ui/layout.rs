@@ -97,6 +97,7 @@ pub(super) fn title(item: Item) -> &'static str {
         Item::Edit => aurora_i18n::tr!("common-edit"),
         Item::Create => aurora_i18n::tr!("build-compact-create"),
         Item::Land => aurora_i18n::tr!("build-compact-land"),
+        Item::ObjectPlacer => aurora_i18n::tr!("arrange-title"),
     }
 }
 
@@ -117,6 +118,7 @@ pub(super) fn mode(item: Item) -> Option<Tool> {
         Item::Edit => Some(Tool::Edit),
         Item::Create => Some(Tool::Create),
         Item::Land => Some(Tool::Land),
+        Item::ObjectPlacer => Some(Tool::ObjectPlacer),
         _ => None,
     }
 }
@@ -142,6 +144,7 @@ pub(super) fn icon(item: Item) -> &'static str {
         Item::Edit => "pointer-filled",
         Item::Create => "wand",
         Item::Land => "mountain-filled",
+        Item::ObjectPlacer => "package-import",
         _ => "arrows-move",
     }
 }
@@ -235,7 +238,7 @@ pub(super) fn row(
                         // the Aurora style's Camera, Move, Create and Land:
                         // their window is shown; Edit: the tool in use
                         || mode(item).is_some_and(|mode| {
-                            if s.legacy_window || mode == Tool::Edit {
+                            if s.legacy_window || mode.uses_main_window() {
                                 tool.tool == mode
                             } else {
                                 tool.tool_window_open(mode)
@@ -275,7 +278,7 @@ pub(super) fn row(
                         super::second_tab::click(tool, tab, mods.shift);
                     }
                 } else if let Some(mode) = mode(item) {
-                    if s.legacy_window || mode == Tool::Edit {
+                    if s.legacy_window || mode.uses_main_window() {
                         tool.activate(mode);
                     } else {
                         // a window of its own, opened or closed
@@ -1037,7 +1040,7 @@ pub(super) fn navigation(
     tools: bool,
 ) {
     let bar = if tools { Panel::Tools } else { Panel::Navigation };
-    let items = s.layout.in_panel(bar);
+    let items = bar_items(tool, s, bar);
     let start = ui.cursor().min;
     if items.is_empty() {
         // An empty bar shows only while a button is carried, as the place
@@ -1092,10 +1095,18 @@ pub(super) fn navigation(
         .push((bar, Rect::from_min_max(start, egui::pos2(ui.max_rect().right(), end))));
 }
 
+fn bar_items(tool: &BuildTool, s: &BuildSettings, bar: Panel) -> Vec<Item> {
+    let mut entries = s.layout.in_panel(bar);
+    if tool.main_tool() == Some(Tool::ObjectPlacer) && !tool.ui.layout.organizing {
+        entries.retain(|item| item.tool());
+    }
+    entries
+}
+
 /// Whether the bar `bar` is drawn: it has buttons, or one is carried while
 /// the window is being organized and it would take it.
 pub(super) fn bar_drop_open(tool: &BuildTool, s: &BuildSettings, bar: Panel) -> bool {
-    !s.layout.in_panel(bar).is_empty()
+    !bar_items(tool, s, bar).is_empty()
         || (tool.ui.layout.organizing && tool.ui.layout.drag.is_some_and(|item| item.navigation() && item.accepts(bar)))
 }
 

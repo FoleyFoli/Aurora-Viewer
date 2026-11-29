@@ -26,6 +26,7 @@ pub fn status_text(tool: &BuildTool, s: &BuildSettings, mods: Mods) -> &'static 
             EditMode::Move => aurora_i18n::tr!("build-ui-tools-drag-to-move-shift-drag-to-copy"),
         },
         Tool::Create => aurora_i18n::tr!("build-ui-tools-click-in-the-world-to-build"),
+        Tool::ObjectPlacer => aurora_i18n::tr!("placer-place-hint"),
         Tool::Land => {
             if s.land_action > land_action::REVERT {
                 aurora_i18n::tr!("build-ui-tools-click-and-drag-to-select-land")
@@ -648,6 +649,17 @@ pub fn parcel_panel(
 impl BuildTool {
     /// LLFloaterTools::setTool.
     pub fn set_tool(&mut self, t: Tool) {
+        if t != self.tool && (t == Tool::ObjectPlacer || self.tool == Tool::ObjectPlacer) {
+            self.placement_aim = Default::default();
+            self.status.clear();
+        }
+        if self.tool == Tool::ObjectPlacer && t != self.tool {
+            self.object_placer.exit_tool();
+            self.reset_placement_group();
+        }
+        if t == Tool::ObjectPlacer {
+            self.shape_capture = false;
+        }
         self.manip.cancel();
         self.land.cancel();
         // the gesture belongs to the tool it started under

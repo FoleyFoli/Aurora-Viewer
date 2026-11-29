@@ -91,7 +91,7 @@ pub fn ray_faces_filtered<'a>(
     origin: Vec3,
     dir: Vec3,
     two_sided: impl Fn(usize) -> bool,
-    accepts: impl Fn(&FaceHit) -> bool,
+    mut accepts: impl FnMut(&FaceHit) -> bool,
 ) -> Option<FaceHit> {
     let inv = model.inverse();
     let o = inv.transform_point3(origin);

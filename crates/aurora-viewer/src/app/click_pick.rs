@@ -79,9 +79,10 @@ pub(super) enum Held {
         button: MouseButton,
         pressed: bool,
         over_ui: bool,
+        at: Restore,
     },
-    /// Mouse motion (camera drags), summed while nothing comes between.
-    Motion(f32, f32),
+    /// Relative camera motion, coalesced only within the same Ctrl/Shift chord.
+    Motion(f32, f32, [bool; 2]),
     Click(Click),
     LeftRelease(MouseRelease),
     /// The build tools' own release (demo script).
@@ -278,6 +279,30 @@ impl ClickWait {
         self.pending.is_some() || (!self.replaying_ordered && self.held.iter().any(|input| matches!(input, Held::UiTurn { .. })))
     }
 
+    pub(super) fn waiting_for_menu(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pick| pick.click == Click::Menu)
+    }
+
+    /// The Alt press is still waiting for its drawn surface. Its button and
+    /// modifier changes belong to that camera gesture until it is replayed.
+    pub(super) fn waiting_for_camera(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.mods[0] && matches!(p.click, Click::Press | Click::World))
+            || self.held.iter().any(|event| {
+                matches!(
+                    event,
+                    Held::UiTurn { mods: [true, _, _], .. }
+                        | Held::Button {
+                            button: MouseButton::Left,
+                            pressed: true,
+                            at: (_, [true, _, _]),
+                            ..
+                        }
+                )
+            })
+    }
+
     fn begin_replay(&mut self) -> bool {
         std::mem::replace(&mut self.replaying_ordered, true)
     }
@@ -303,7 +328,9 @@ impl ClickWait {
     }
 
     pub(super) fn hold(&mut self, input: Held) {
-        if let (Held::Motion(dx, dy), Some(Held::Motion(x, y))) = (&input, self.held.back_mut()) {
+        if let (Held::Motion(dx, dy, mods), Some(Held::Motion(x, y, previous))) = (&input, self.held.back_mut())
+            && mods == previous
+        {
             *x += dx;
             *y += dy;
         } else {
@@ -341,9 +368,22 @@ impl App {
         ui::widgets::pointer_over_ui(&self.egui_ctx, egui::pos2(self.cursor_pos.0 / ppp, self.cursor_pos.1 / ppp))
     }
 
+    /// Dismissing a not-yet-drawn menu must retire its GPU pick, too.
+    pub(super) fn cancel_pending_placement_menu(&mut self) {
+        if self.clicks.waiting_for_menu()
+            && let Some(pick) = self.clicks.pending.take()
+            && let Some(gfx) = self.gfx.as_mut()
+        {
+            pick.forget(&mut gfx.renderer);
+        }
+    }
+
     /// A mouse button of the window, pressed or released: handled now, or
     /// in its turn behind the click that waits for its depth.
     pub(super) fn mouse_input(&mut self, button: MouseButton, pressed: bool, over_ui: bool) {
+        if button == MouseButton::Left && self.placement_menu_primary(pressed) {
+            return;
+        }
         if self.studio_mouse(button, pressed, over_ui) {
             return;
         }
@@ -351,7 +391,13 @@ impl App {
         if button == MouseButton::Left && !pressed {
             self.with_mouse_mods(Self::on_left_release);
         } else if self.clicks.waiting() {
-            self.clicks.hold(Held::Button { button, pressed, over_ui });
+            let (alt, ctrl) = self.mouse_alt_ctrl();
+            self.clicks.hold(Held::Button {
+                button,
+                pressed,
+                over_ui,
+                at: (self.cursor_pos, [alt, ctrl, self.shift]),
+            });
         } else {
             self.with_mouse_mods(|app| app.mouse_button(button, pressed, over_ui));
         }
@@ -711,10 +757,26 @@ impl App {
 
     fn replay_input(&mut self, input: Held) {
         match input {
-            Held::Button { button, pressed, over_ui } => {
-                self.with_mouse_mods(|app| app.mouse_button(button, pressed, over_ui));
+            Held::Button {
+                button,
+                pressed,
+                over_ui,
+                at: (cursor, mods),
+            } => {
+                if button == MouseButton::Left && pressed && self.placement_menu_primary(true) {
+                    // This press was queued before the menu opened. egui
+                    // already saw it, so the new popup cannot dismiss itself.
+                    if !over_ui && self.context_menu.is_some() {
+                        self.dismiss_placement_world_menu();
+                    }
+                    return;
+                }
+                let now = (self.cursor_pos, [self.alt, self.ctrl, self.shift]);
+                (self.cursor_pos, [self.alt, self.ctrl, self.shift]) = (cursor, mods);
+                self.mouse_button(button, pressed, over_ui);
+                (self.cursor_pos, [self.alt, self.ctrl, self.shift]) = now;
             }
-            Held::Motion(dx, dy) => self.camera_mouse_delta(dx, dy),
+            Held::Motion(dx, dy, mods) => self.camera_mouse_delta_with_chord(dx, dy, mods),
             Held::Click(click) => self.run_click(click),
             Held::LeftRelease(release) => self.apply_left_release(release),
             Held::BuildRelease(release) => self.finish_build_release(release),
@@ -1254,6 +1316,7 @@ mod tests {
             button: MouseButton::Left,
             pressed: true,
             over_ui: false,
+            at: ((0.0, 0.0), [false; 3]),
         }
     }
 
@@ -1335,7 +1398,7 @@ mod tests {
     #[test]
     fn older_motion_and_release_stay_before_the_new_press() {
         let mut h = ReplayHarness::default();
-        h.clicks.hold(Held::Motion(5.0, -2.0));
+        h.clicks.hold(Held::Motion(5.0, -2.0, [false; 2]));
         h.clicks.hold(release());
         h.clicks.hold(ui_turn());
         h.clicks.hold(press());
@@ -1343,7 +1406,7 @@ mod tests {
         assert_eq!(
             h.seen,
             [
-                (Held::Motion(5.0, -2.0), None),
+                (Held::Motion(5.0, -2.0, [false; 2]), None),
                 (release(), None),
                 (press(), Some(((10.0, 20.0), [false, false, true])))
             ]
@@ -1429,6 +1492,7 @@ mod tests {
             button: MouseButton::Left,
             pressed,
             over_ui: false,
+            at: ((0.0, 0.0), [false; 3]),
         };
         let turn = |pass| Held::UiTurn {
             pass,
@@ -1480,19 +1544,57 @@ mod tests {
     }
 
     #[test]
+    fn placer_alt_camera_keeps_zoom_orbit_pan_and_release_in_arrival_order() {
+        let mut w = ClickWait::default();
+        let zoom = [false, false];
+        let orbit = [true, false];
+        let pan = [true, true];
+        let motion = |dy, mods| Held::Motion(0.0, dy, mods);
+        w.hold(motion(3.0, zoom));
+        w.hold(motion(4.0, orbit));
+        w.hold(motion(3.0, pan));
+        w.hold(motion(2.0, pan));
+        w.hold(motion(1.0, orbit));
+        w.hold(release());
+        assert_eq!(
+            w.held,
+            [
+                motion(3.0, zoom),
+                motion(4.0, orbit),
+                motion(5.0, pan),
+                motion(1.0, orbit),
+                release()
+            ]
+        );
+
+        w.hold(Held::Button {
+            button: MouseButton::Left,
+            pressed: true,
+            over_ui: false,
+            at: ((120.0, 30.0), [true, true, false]),
+        });
+        assert!(w.waiting_for_camera());
+    }
+
+    #[test]
     fn what_follows_a_waiting_click_keeps_its_order() {
         let mut w = ClickWait::default();
         assert!(!w.waiting());
-        w.hold(Held::Motion(1.0, 2.0));
-        w.hold(Held::Motion(3.0, -1.0));
+        w.hold(Held::Motion(1.0, 2.0, [false; 2]));
+        w.hold(Held::Motion(3.0, -1.0, [false; 2]));
         w.hold(release());
-        w.hold(Held::Motion(1.0, 1.0));
+        w.hold(Held::Motion(1.0, 1.0, [false; 2]));
         w.hold(Held::Click(Click::Menu));
         // motion is summed only while nothing comes between: a drag held
         // before the release must not move the camera after it
         assert_eq!(
             w.held,
-            [Held::Motion(4.0, 1.0), release(), Held::Motion(1.0, 1.0), Held::Click(Click::Menu)]
+            [
+                Held::Motion(4.0, 1.0, [false; 2]),
+                release(),
+                Held::Motion(1.0, 1.0, [false; 2]),
+                Held::Click(Click::Menu)
+            ]
         );
     }
 

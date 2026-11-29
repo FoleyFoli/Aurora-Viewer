@@ -217,6 +217,8 @@ pub struct Facts {
     /// RLVa keeps the build window closed (@edit and @rez together,
     /// LLToolMgr::canEdit): "Build" is greyed.
     pub build_blocked: bool,
+    /// Frame of reference of the clicked contact while Arrange is available.
+    pub arrange_region: Option<aurora_net::RegionHandle>,
     /// RLVa refuses a rezzed object on its default point ("Wear", "Add":
     /// any attachment lock) and on these points of "Attach to"
     /// (object_selected_and_point_valid, indra/newview/llviewermenu.cpp).
@@ -318,6 +320,7 @@ pub struct AttachChoice {
 pub enum CtxAction {
     /// Reopen this menu in the shared arrangement editor.
     CustomizeMenu(Box<ContextMenu>),
+    ArrangeStartHere(Vec3, aurora_net::RegionHandle),
     SitAt(Vec3),
     SitStand,
     LookAtAvatar(Uuid),

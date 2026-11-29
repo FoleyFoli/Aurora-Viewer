@@ -1277,6 +1277,7 @@ impl Job {
                         depth + 1
                     );
                     tool.send(BuildCmd::RezInventory(Box::new(aurora_net::inventory::rez::RezInventory {
+                        placement_preview: false,
                         handle: key.region,
                         group: world.group_for_rez(true),
                         ray_start: at,

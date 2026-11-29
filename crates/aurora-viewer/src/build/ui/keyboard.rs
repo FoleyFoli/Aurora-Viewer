@@ -150,6 +150,8 @@ impl Shortcut {
                             tool.send(command);
                         }
                     }
+                } else if tool.tool == Tool::ObjectPlacer {
+                    tool.placement_history_shortcut(world, history, std::time::Instant::now());
                 } else {
                     tool.undo(world, history == EditHistory::Redo);
                 }
@@ -166,8 +168,44 @@ impl Shortcut {
             }
             Self::GridOptions => tool.ui.grid_options_open = !tool.ui.grid_options_open,
             // Esc first turns "Place on surface" off
+            Self::Close if tool.tool == Tool::ObjectPlacer && tool.cancel_arrange_line() => {}
+            Self::Close if tool.tool == Tool::ObjectPlacer && tool.arrange_sample_cancel() => {}
+            Self::Close if tool.tool == Tool::ObjectPlacer && (tool.arrange_batch_active() || tool.brush_enabled()) => {
+                tool.stop_arrange_batch(world);
+                tool.arrange_ready(world);
+            }
+
+            Self::Close
+                if tool.tool == Tool::ObjectPlacer
+                    && (tool.arrange_placing() || tool.placement_group.enabled || tool.arrange_has_press()) =>
+            {
+                tool.arrange_ready(world)
+            }
             Self::Close if tool.place.active => tool.toggle_place(world),
             Self::Close => tool.close(world, settings),
+            Self::Delete if tool.tool == Tool::ObjectPlacer && tool.arrange_line.is_some() => tool.delete_line_point(),
+            Self::Delete if tool.tool == Tool::ObjectPlacer => {
+                if tool.placement_group.enabled
+                    && !tool.placement_group.active()
+                    && !tool.arrange_sample_busy()
+                    && !tool.brush_enabled()
+                    && !tool.arrange_batch_active()
+                {
+                    let roots = tool.placement_group.roots();
+                    if !roots.is_empty()
+                        && roots.iter().all(|id| {
+                            world.objects.index_of_uuid(id).is_some_and(|idx| {
+                                crate::build::placement_group::editable(world, idx, tool.placement_group.shared, false)
+                                    && world.rlva_can_delete_or_return_object(idx)
+                            })
+                        })
+                    {
+                        tool.ui.requests.push(super::Request::ArrangeDelete(roots.to_vec()));
+                    }
+                }
+            }
+            Self::Duplicate | Self::Link | Self::Unlink | Self::EditLinked | Self::SnapXy | Self::SelectPart { .. }
+                if tool.tool == Tool::ObjectPlacer => {}
             Self::Delete => tool.delete(world),
             Self::Duplicate => tool.duplicate(world, settings, Vec3::new(0.5, 0.5, 0.0), true),
             Self::Link => {

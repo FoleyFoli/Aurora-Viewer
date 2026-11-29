@@ -9,6 +9,7 @@ This tests event ordering and emitted traffic, not simulator physics or Mono's
 compiled memory budget. No network connection is made by the test harness.
 """
 
+import json
 import base64
 import unittest
 from pathlib import Path
@@ -252,7 +253,7 @@ class BridgeScripts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sim.messages, [])
                 await sim.probe()
                 self.assertEqual(len(sim.messages), 1)
-                self.assertIn("1.44|", sim.messages[0])
+                self.assertIn("1.45|", sim.messages[0])
                 await sim.probe()
                 self.assertEqual(len(sim.messages), 1, "duplicate probes must be throttled")
 
@@ -449,6 +450,31 @@ class BridgeScripts(unittest.IsolatedAsyncioTestCase):
         await sim.event("http_request", OTHER, "POST", f"query|{token}|portal|{NULL},e30=")
         self.assertEqual(sim.responses[-1][1], 400)
         self.assertEqual(sim.broadcasts, [])
+
+    async def test_placer_navpoint_stays_in_the_worn_region_and_uses_static_mesh(self):
+        sim = Simulator("query.lsl")
+        await sim.start()
+        await sim.grant()
+        await sim.probe()
+        calls = []
+        def navpoint(point, options):
+            calls.append((point, options))
+            return [lummao.Vector((15.0, 17.0, 22.125))]
+        sim.script.builtin_funcs["llGetRegionCorner"] = lambda: lummao.Vector((256, 512, 0))
+        sim.script.builtin_funcs["llGetClosestNavPoint"] = navpoint
+        sim.script.builtin_funcs["llList2Json"] = lambda _, data: json.dumps(data)
+        body = f"query|{sim.script.gToken}|navpoint|"
+        await sim.event("http_request", OTHER, "POST", body + "512,512,15,17,22")
+        self.assertEqual(sim.responses[-1][1], 409)
+        self.assertFalse(calls)
+        await sim.event("http_request", OTHER, "POST", body + "256,512,15,17,22")
+        self.assertEqual(sim.responses[-1][1], 200)
+        self.assertEqual(json.loads(sim.responses[-1][2]), [15, 17, 22.125])
+        self.assertEqual(calls[0][1][:3], [1, 1, 0])
+        self.assertAlmostEqual(calls[0][1][3], 0.7)
+        sim.script.builtin_funcs["llGetClosestNavPoint"] = lambda *_: []
+        await sim.event("http_request", OTHER, "POST", body + "256,512,15,17,22")
+        self.assertEqual(sim.responses[-1][2], "[]")
 
     async def test_pose_consent_is_a_dialog_the_resident_answers(self):
         sim = Simulator("query.lsl")

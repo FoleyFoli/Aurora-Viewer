@@ -112,13 +112,19 @@ fn legacy_build_radios_and_tool_buttons_follow_native_transitions() {
         .center();
     click(&mut inspector, pos);
     assert_eq!(inspector.tool.edit_mode, EditMode::Face);
-    for mode in [Tool::Grab, Tool::Focus, Tool::Create, Tool::Land, Tool::Edit] {
+    for mode in [Tool::Grab, Tool::Focus, Tool::Create, Tool::ObjectPlacer, Tool::Land, Tool::Edit] {
         let rect = inspector
             .ctx
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(("legacy-build-tool", mode as u8))))
             .unwrap();
         click(&mut inspector, rect.center());
         assert_eq!(inspector.tool.tool, mode);
+        if mode == Tool::ObjectPlacer {
+            let (_, texts) = inspector.show(vec![]);
+            assert!(texts.iter().any(|(text, _)| text == aurora_i18n::tr!("placer-random")));
+            assert!(!texts.iter().any(|(text, _)| text == aurora_i18n::tr!("build-compact-select-face")));
+            assert!(inspector.tool.tool_windows().is_empty());
+        }
     }
     let (_, texts) = inspector.show(vec![]);
     let pos = texts

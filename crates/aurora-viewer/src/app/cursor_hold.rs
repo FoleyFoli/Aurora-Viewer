@@ -152,6 +152,14 @@ impl CursorHold {
         Some(kind)
     }
 
+    /// A placement drag restores its world contact if the camera moved while
+    /// the cursor was captured. The existing platform give-back does the warp.
+    pub(super) fn return_drag_to(&mut self, position: (f32, f32)) {
+        if let Some(HoldKind::Drag { origin }) = &mut self.kind {
+            *origin = position;
+        }
+    }
+
     /// Give the cursor back; None when it was not held. `focus_lost`: the
     /// window lost the focus, the cursor stays where the system left it.
     pub(super) fn give_back(&mut self, focus_lost: bool) -> Option<Return> {
@@ -430,6 +438,9 @@ impl App {
             .window
             .set_cursor_position(winit::dpi::PhysicalPosition::new(f64::from(x), f64::from(y)));
         self.cursor_pos = (x, y);
+        if self.build.open && self.build.tool == crate::build::Tool::ObjectPlacer {
+            self.build.placement_aim.camera_warp((x, y));
+        }
     }
 }
 

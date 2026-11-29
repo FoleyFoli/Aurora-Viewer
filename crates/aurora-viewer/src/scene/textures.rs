@@ -1707,6 +1707,23 @@ impl TextureStreamer {
         }
     }
 
+    /// Local-file reloads provide their own current pixels. Streamed masks are
+    /// sampled on a worker, up to the requested side and the resident level.
+    pub(super) fn placement_local_image(&self, id: &Uuid) -> Option<&aurora_render::preview::Image> {
+        self.local_images.get(id).map(Arc::as_ref)
+    }
+
+    pub(super) fn placement_level(&self, id: &Uuid, side: u32) -> Option<u8> {
+        // Offline procedural alpha textures have a render slot and a native
+        // pick mask. Their source can regenerate the pixels on the worker.
+        if self.local_slots.contains_key(id) && self.pick_masks.contains_key(id) {
+            return Some(0);
+        }
+        let entry = self.entries.get(id)?;
+        let info = entry.info?;
+        Some(entry.decoded?.max(texture_cache::discard_for_side(info.width, info.height, side)))
+    }
+
     /// The texture has see-through pixels (None until it is decoded).
     pub fn has_alpha(&self, id: &Uuid) -> Option<bool> {
         if !self.is_loaded(id) {

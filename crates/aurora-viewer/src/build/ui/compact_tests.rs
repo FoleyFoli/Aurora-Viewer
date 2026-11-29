@@ -1,5 +1,6 @@
 //! Native presentation regressions: actual panel content and pointer selection.
 use super::*;
+use crate::build::ui::INSPECTOR_ID;
 use aurora_net::build::{ObjectProps, perm};
 use egui::vec2;
 use std::sync::Arc;
@@ -1469,6 +1470,7 @@ impl Inspector {
             }
             super::super::shortcuts(ui.ctx(), &mut self.tool, &mut self.world, &mut self.settings);
             let mut env = Env {
+                icons: &Default::default(),
                 images: &Default::default(),
                 media: &mut self.media,
                 scene: &mut self.scene,
@@ -4454,6 +4456,36 @@ fn the_rail_tool_buttons_open_and_close_their_own_windows() {
     assert!(!inspector.tool.tool_window_open(Tool::Create));
     assert_eq!(inspector.tool.tool, Tool::Edit);
     assert!(inspector.tool.open && inspector.tool.main_open);
+}
+
+#[test]
+fn placement_rail_replaces_edits_in_the_same_build_window() {
+    use crate::build::layout::Item;
+    let mut inspector = Inspector::new();
+    for _ in 0..4 {
+        inspector.show(vec![]);
+    }
+    let original = inspector.ctx.memory(|m| m.area_rect(egui::Id::unique(INSPECTOR_ID))).unwrap();
+    for (item, expected) in [(Item::ObjectPlacer, Tool::ObjectPlacer), (Item::Edit, Tool::Edit)] {
+        let target = inspector
+            .tool
+            .ui
+            .layout
+            .targets
+            .iter()
+            .find(|(entry, _, _)| *entry == item)
+            .unwrap()
+            .2;
+        click_at(&mut inspector, target.center());
+        let (_, texts) = inspector.show(vec![]);
+        assert_eq!(inspector.tool.main_tool(), Some(expected));
+        assert!(inspector.tool.tool_windows().is_empty());
+        let window = inspector.ctx.memory(|m| m.area_rect(egui::Id::unique(INSPECTOR_ID))).unwrap();
+        assert_eq!(original, window);
+        let visible = |label: &str| texts.iter().any(|(text, rect)| text == label && window.contains_rect(*rect));
+        assert_eq!(visible(aurora_i18n::tr!("placer-random")), expected == Tool::ObjectPlacer);
+        assert_eq!(visible(aurora_i18n::tr!("build-compact-select-face")), expected == Tool::Edit);
+    }
 }
 
 /// The Create window (human request, 2026-11-24): no "Click in the world

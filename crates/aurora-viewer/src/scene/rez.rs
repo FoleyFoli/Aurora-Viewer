@@ -205,6 +205,8 @@ pub struct Rez {
     /// Every start and end in the log (demo).
     pub log: bool,
     pub stats: RezStats,
+    /// World slots carry their UUIDs because a kill can immediately recycle a slot.
+    placement: PlacementAppearance,
     /// Objects synced for the first time since the last update.
     arrivals: Vec<usize>,
     /// Objects arriving that may get a glint: slot, id, arrival.
@@ -247,6 +249,32 @@ pub struct Rez {
     pub styles: HashMap<Uuid, u32>,
     /// Those of them followed, by slot (a derez finds its look there).
     styled: HashMap<usize, u32>,
+}
+
+#[derive(Default)]
+struct PlacementAppearance {
+    members: HashMap<usize, Uuid>,
+    next: HashMap<usize, Uuid>,
+    queue: Vec<usize>,
+    mode: u32,
+}
+
+impl PlacementAppearance {
+    fn collect(&mut self, world: &crate::world::World, root: Option<Uuid>) {
+        self.next.clear();
+        self.queue.clear();
+        if let Some(index) = root.and_then(|id| world.objects.index_of_uuid(&id))
+            && world.objects.get(index).is_some_and(|o| o.parent_id == 0 && !o.is_avatar())
+        {
+            self.queue.push(index);
+        }
+        while let Some(idx) = self.queue.pop() {
+            let Some(object) = world.objects.get(idx) else { continue };
+            if !object.is_avatar() && self.next.insert(idx, object.full_id).is_none() {
+                self.queue.extend(world.objects.children_of(&object.key));
+            }
+        }
+    }
 }
 
 /// The records' value of a phase: x its start on the animation clock, y
@@ -477,12 +505,16 @@ impl Rez {
     /// What the records of prim `idx` hold, and whether its faces glow for
     /// it, for faces built again.
     pub fn value_of(&self, idx: usize) -> Option<([u32; 4], bool)> {
+        if self.placement.members.contains_key(&idx) {
+            return Some(([0, self.placement.mode, 0, 0], false));
+        }
         let root = self.member_of.get(&idx)?;
         self.units.get(root).map(|u| (u.value, u.glow)).filter(|(v, _)| v[1] != 0)
     }
 
     /// Prim `idx` leaves the scene.
     pub fn forget(&mut self, idx: usize) {
+        self.placement.members.remove(&idx);
         self.styled.remove(&idx);
         self.revealed.remove(&idx);
         if let Some(root) = self.member_of.remove(&idx)
@@ -561,6 +593,56 @@ struct Frame<'a> {
 }
 
 impl Scene {
+    /// The real preview keeps its ordinary material. Only arrival, removal,
+    /// a toggle or a new link member needs a draw-record update.
+    pub(crate) fn update_placement_appearance(
+        &mut self,
+        renderer: &mut Renderer,
+        world: &crate::world::World,
+        preview: Option<(Uuid, bool)>,
+    ) {
+        if preview.is_none() && self.rez.placement.members.is_empty() {
+            return;
+        }
+        let mut p = std::mem::take(&mut self.rez.placement);
+        p.collect(world, preview.map(|(id, _)| id));
+        let mode = if preview.is_some_and(|(_, edge)| edge) {
+            rez_mode::PLACEMENT_EDGE
+        } else {
+            rez_mode::PLACEMENT_PLAIN
+        };
+        for (&idx, &id) in &p.members {
+            if p.next.get(&idx) != Some(&id) && world.objects.get(idx).is_some_and(|o| o.full_id == id) {
+                self.write_rez(renderer, &[idx], [0; 4], false);
+            }
+        }
+        let changed = p.members != p.next;
+        let mut cleared = false;
+        if changed {
+            // Finish all previous effects before styling any members. A root
+            // unit can contain children visited earlier in this hash map.
+            for (&idx, &id) in &p.next {
+                if self.rez.units.get(&idx).is_some_and(|u| u.id == id)
+                    && let Some(unit) = self.rez.remove_unit(idx)
+                {
+                    self.write_rez(renderer, &unit.members, [0; 4], false);
+                    cleared = true;
+                }
+            }
+            self.rez.glint_candidates.retain(|(idx, id, _)| p.next.get(idx) != Some(id));
+        }
+        if changed || mode != p.mode {
+            for (&idx, &id) in &p.next {
+                if cleared || p.mode != mode || p.members.get(&idx) != Some(&id) {
+                    self.write_rez(renderer, &[idx], [0, mode, 0, 0], false);
+                }
+            }
+        }
+        std::mem::swap(&mut p.members, &mut p.next);
+        p.mode = mode;
+        self.rez.placement = p;
+    }
+
     /// The records of `members` hold `value`; their faces glow for it when
     /// `glow` says so.
     fn write_rez(&mut self, renderer: &mut Renderer, members: &[usize], value: [u32; 4], glow: bool) {
@@ -785,6 +867,9 @@ impl Scene {
             let Some(&root) = members.first() else {
                 continue;
             };
+            if self.rez.placement.members.contains_key(&root) {
+                continue;
+            }
             let wearer = self.gpu.get(root).and_then(|g| g.owner_avatar);
             if wearer.is_some_and(|a| taken_off.get(&a).copied().unwrap_or(0) >= OUTFIT_ITEMS) {
                 continue;
@@ -879,6 +964,9 @@ impl Scene {
             users.clear();
             users.extend(self.slot_users.range((slot, 0)..=(slot, u32::MAX)).map(|&(_, i)| i as usize));
             for &idx in &users {
+                if self.rez.placement.members.contains_key(&idx) {
+                    continue;
+                }
                 if self.rez.member_of.contains_key(&idx) {
                     self.rez.note_ready(idx);
                     continue;
@@ -1103,7 +1191,9 @@ impl Scene {
     ) {
         let mut rez = std::mem::take(&mut self.rez);
         for m in rez.to_clear.drain(..) {
-            self.write_rez(renderer, &[m], [0; 4], false);
+            if !rez.placement.members.contains_key(&m) {
+                self.write_rez(renderer, &[m], [0; 4], false);
+            }
         }
         // faces done fading into their texture (a record built again or
         // taken by another face since holds something else: left alone)
@@ -1193,6 +1283,9 @@ impl Scene {
             let Some(o) = world.objects.get(idx).filter(|o| !crate::world::avatar_cache::is_copy(o.key)) else {
                 continue;
             };
+            if rez.placement.members.get(&idx) == Some(&o.full_id) {
+                continue;
+            }
             let region_since = *rez.regions.entry(o.key.region).or_insert(now);
             if rez.member_of.contains_key(&idx) || rez.units.contains_key(&idx) {
                 continue;
@@ -1528,6 +1621,20 @@ mod tests {
 
     const S: Duration = Duration::from_secs(1);
     const MS100: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn placer_highlights_are_static_and_release_slots_before_reuse() {
+        let mut rez = Rez::default();
+        let id = Uuid::new_v4();
+        rez.placement.members.insert(3, id);
+        for mode in [rez_mode::PLACEMENT_EDGE, rez_mode::PLACEMENT_PLAIN] {
+            rez.placement.mode = mode;
+            assert_eq!(rez.value_of(3), Some(([0, mode, 0, 0], false)));
+            assert_eq!(rez.value_of(4), None);
+        }
+        rez.forget(3);
+        assert_eq!(rez.value_of(3), None);
+    }
 
     #[test]
     fn an_avatar_the_world_hid_on_purpose_is_not_an_arrival_when_put_back() {

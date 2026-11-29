@@ -929,7 +929,6 @@ impl Manip {
         let stroke = (STROKE_PX.0 * f.size, STROKE_PX.1 * f.size);
         let g = f.grid.rotation;
         let active = drag.map(|d| d.part);
-        let to_cam = -cam.direction_to(c);
         let _ = (world, sel, now);
         if active.is_none() {
             // free-rotate sphere and roll ring (screen circles)
@@ -958,27 +957,11 @@ impl Manip {
                 }
                 let hl = self.hover == Some(part) || active == Some(part);
                 let a = g * unit(i);
-                let (u, v) = (a.any_orthonormal_vector(), a.cross(a.any_orthonormal_vector()));
                 let rr = r * if hl { self.ring_scale[i] } else { 1.0 };
-                const N: usize = 100;
-                let pt = |k: usize| {
-                    let t = k as f32 / N as f32 * std::f32::consts::TAU;
-                    c + (u * t.cos() + v * t.sin()) * rr
-                };
                 let color = if hl { pal.violet_light } else { axis_color(&pal, i) };
                 let width = if hl { stroke.1 + 0.5 } else { stroke.0 };
                 let back = if active.is_some() { 0.3 } else { 0.35 };
-                for k in 0..N {
-                    let (q0, q1) = (pt(k), pt(k + 1));
-                    let facing = ((q0 + q1) * 0.5 - c).dot(to_cam) >= -0.05 * rr;
-                    if casing {
-                        if facing {
-                            p.line(q0, q1, fade(pal.navy, 0.3), width + 2.0);
-                        }
-                    } else {
-                        p.line(q0, q1, fade(color, if facing { 1.0 } else { back }), width);
-                    }
-                }
+                rotation_ring(p, c, a, rr, Stroke::new(width, color), back, casing);
             }
         }
         // snap guides of a constrained drag (LLManipRotate::renderSnapGuides)
@@ -1031,37 +1014,11 @@ impl Manip {
     /// theme, flat square handles (pale corners, faces in the color of their
     /// axis), the accent under the cursor.
     fn draw_scale(&self, p: &mut Painter3d, s: &BuildSettings, f: &Frame, drag: Option<&Drag>) {
-        let cam = p.cam;
         let pal = p.pal;
         let b = &f.bounds;
         let active = drag.map(|d| d.part);
         if active.is_none() {
-            // translucent box faces, then its edges
-            let corner = |sg: Vec3| b.center + b.rotation * (b.half * sg);
-            for i in 0..3 {
-                for sgn in [-1.0f32, 1.0] {
-                    let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-                    let mk = |a: f32, bb: f32| {
-                        let mut v = Vec3::ZERO;
-                        v[i] = sgn;
-                        v[j] = a;
-                        v[k] = bb;
-                        corner(v)
-                    };
-                    let q = [mk(-1.0, -1.0), mk(1.0, -1.0), mk(1.0, 1.0), mk(-1.0, 1.0)];
-                    p.tri_plain(q[0], q[1], q[2], fade(pal.ink, 0.06));
-                    p.tri_plain(q[0], q[2], q[3], fade(pal.ink, 0.06));
-                }
-            }
-            p.flush();
-            for c in 0..8u8 {
-                for bit in [1u8, 2, 4] {
-                    if c & bit == 0 {
-                        let (from, to) = (corner(corner_signs(c)), corner(corner_signs(c | bit)));
-                        p.line(from, to, fade(pal.violet_light, 0.7), 2.0);
-                    }
-                }
-            }
+            stretch_box(p, b);
         }
         if let Some(d) = drag {
             // guideline from the fixed point through the handle
@@ -1074,36 +1031,111 @@ impl Manip {
                 draw_scale_ruler(p, s, start, line_dir, unit_m, value_scale, d.in_snap);
             }
         }
-        let mut handles: Vec<(f32, Part, Vec3)> = Vec::new();
-        for c in 0..8u8 {
-            handles.push((0.0, Part::Corner(c), handle_pos(b, Part::Corner(c))));
-        }
-        if f.prims == 1 {
-            for i in 0..3 {
-                for pos in [true, false] {
-                    handles.push((0.0, Part::Face(i, pos), handle_pos(b, Part::Face(i, pos))));
-                }
+        stretch_handles(
+            p,
+            b,
+            f.prims == 1,
+            f.size,
+            |part| active.is_none_or(|selected| part == selected),
+            |part| self.hover == Some(part) || active == Some(part),
+        );
+    }
+}
+
+/// One native manipulator ring pass. Draw casings before the foreground passes
+/// when several rings share a pivot.
+pub(super) fn rotation_ring(p: &Painter3d, c: Vec3, axis: Vec3, radius: f32, stroke: Stroke, back: f32, casing: bool) {
+    let u = axis.any_orthonormal_vector();
+    let v = axis.cross(u);
+    let to_cam = -p.cam.direction_to(c);
+    const N: usize = 100;
+    let vertex = |k: usize| {
+        let t = k as f32 / N as f32 * std::f32::consts::TAU;
+        c + (u * t.cos() + v * t.sin()) * radius
+    };
+    let mut q0 = vertex(0);
+    for k in 1..=N {
+        let q1 = vertex(k);
+        let facing = ((q0 + q1) * 0.5 - c).dot(to_cam) >= -0.05 * radius;
+        if casing {
+            if facing {
+                p.line(q0, q1, fade(p.pal.navy, 0.3), stroke.width + 2.0);
             }
+        } else {
+            p.line(q0, q1, fade(stroke.color, if facing { 1.0 } else { back }), stroke.width);
         }
-        for h in handles.iter_mut() {
-            h.0 = cam.depth(h.2);
-        }
-        handles.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, part, pos) in handles {
-            if active.is_some() && active != Some(part) {
-                continue;
-            }
-            let hl = self.hover == Some(part) || active == Some(part);
-            let (fill, outline) = match part {
-                Part::Corner(_) | Part::Face(..) if hl => (pal.violet_light, Stroke::new(2.5 * f.size, pal.ink)),
-                Part::Corner(_) => (fade(pal.ink, 0.9), Stroke::new(2.0 * f.size, fade(pal.navy, 0.5))),
-                Part::Face(i, _) => (axis_color(&pal, i), Stroke::new(2.0 * f.size, fade(pal.navy, 0.5))),
-                _ => continue,
+        q0 = q1;
+    }
+}
+
+pub(super) fn stretch_box(p: &mut Painter3d, b: &Bounds) {
+    let pal = p.pal;
+    // translucent box faces, then its edges
+    let corner = |sg: Vec3| b.center + b.rotation * (b.half * sg);
+    for i in 0..3 {
+        for sgn in [-1.0f32, 1.0] {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            let mk = |a: f32, bb: f32| {
+                let mut v = Vec3::ZERO;
+                v[i] = sgn;
+                v[j] = a;
+                v[k] = bb;
+                corner(v)
             };
-            // Slightly larger than LL's 10 px boxes; resting corners fit the pick radius.
-            let size = SCALE_BOX_PX * f.size * if hl { 1.2 } else { 1.0 };
-            p.square(pos, size, fill, outline);
+            let q = [mk(-1.0, -1.0), mk(1.0, -1.0), mk(1.0, 1.0), mk(-1.0, 1.0)];
+            p.tri_plain(q[0], q[1], q[2], fade(pal.ink, 0.06));
+            p.tri_plain(q[0], q[2], q[3], fade(pal.ink, 0.06));
         }
+    }
+    p.flush();
+    for c in 0..8u8 {
+        for bit in [1u8, 2, 4] {
+            if c & bit == 0 {
+                let (from, to) = (corner(corner_signs(c)), corner(corner_signs(c | bit)));
+                p.line(from, to, fade(pal.violet_light, 0.7), 2.0);
+            }
+        }
+    }
+}
+
+pub(super) fn stretch_handles(
+    p: &Painter3d,
+    b: &Bounds,
+    single: bool,
+    size: f32,
+    visible: impl Fn(Part) -> bool,
+    highlighted: impl Fn(Part) -> bool,
+) {
+    let pal = p.pal;
+    let mut handles: Vec<(f32, Part, Vec3)> = Vec::new();
+    for c in 0..8u8 {
+        handles.push((0.0, Part::Corner(c), handle_pos(b, Part::Corner(c))));
+    }
+    if single {
+        for i in 0..3 {
+            for pos in [true, false] {
+                handles.push((0.0, Part::Face(i, pos), handle_pos(b, Part::Face(i, pos))));
+            }
+        }
+    }
+    for h in handles.iter_mut() {
+        h.0 = p.cam.depth(h.2);
+    }
+    handles.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, part, pos) in handles {
+        if !visible(part) {
+            continue;
+        }
+        let hl = highlighted(part);
+        let (fill, outline) = match part {
+            Part::Corner(_) | Part::Face(..) if hl => (pal.violet_light, Stroke::new(2.5 * size, pal.ink)),
+            Part::Corner(_) => (fade(pal.ink, 0.9), Stroke::new(2.0 * size, fade(pal.navy, 0.5))),
+            Part::Face(i, _) => (axis_color(&pal, i), Stroke::new(2.0 * size, fade(pal.navy, 0.5))),
+            _ => continue,
+        };
+        // Slightly larger than LL's 10 px boxes; resting corners fit the pick radius.
+        let size = SCALE_BOX_PX * size * if hl { 1.2 } else { 1.0 };
+        p.square(pos, size, fill, outline);
     }
 }
 
@@ -1144,7 +1176,11 @@ pub(super) fn arrow_length(cam: &Cam, f: &Frame, at: Vec3) -> f32 {
 /// Rotation sphere radius (m) at `c`: LLManipRotate's 100 px times the
 /// display scale and the manipulator size.
 pub(super) fn ring_radius(cam: &Cam, f: &Frame, c: Vec3) -> f32 {
-    let px = RING_PX * f.size * cam.ppp;
+    rotation_radius(cam, f.size, c)
+}
+
+pub(super) fn rotation_radius(cam: &Cam, size: f32, c: Vec3) -> f32 {
+    let px = RING_PX * size * cam.ppp;
     if cam.hud.is_some() {
         return cam.meters_for_pixels(c, px);
     }

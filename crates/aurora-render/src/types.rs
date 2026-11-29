@@ -379,6 +379,9 @@ pub mod rez_mode {
     /// Arriving: the line passes over it and hides nothing (a face still
     /// loading stays the grid, the others show their surface).
     pub const GLINT: u32 = 5;
+    /// Surface placement shows the actual material, including while its textures stream.
+    pub const PLACEMENT_PLAIN: u32 = 6;
+    pub const PLACEMENT_EDGE: u32 = 7;
 }
 
 impl Default for DrawRecord {

@@ -126,11 +126,14 @@ pub enum Item {
     Create,
     #[serde(rename = "nav-tool-land")]
     Land,
+    /// Preserve the saved key used by early test builds.
+    #[serde(rename = "nav-tool-object-placer")]
+    ObjectPlacer,
 }
 
 pub const MANIPULATION_ITEMS: [Item; 4] = [Item::MoveMode, Item::RotateMode, Item::StretchMode, Item::AlignMode];
 
-pub const ITEMS: [Item; 29] = [
+pub const ITEMS: [Item; 30] = [
     Item::MoveMode,
     Item::ScaleBoth,
     Item::StretchTextures,
@@ -159,6 +162,7 @@ pub const ITEMS: [Item; 29] = [
     Item::Grab,
     Item::Edit,
     Item::Create,
+    Item::ObjectPlacer,
     Item::Land,
 ];
 
@@ -854,12 +858,34 @@ mod tests {
         old.bars_version = 0;
         old.normalize();
         assert!(old.in_panel(Panel::Navigation).iter().all(|item| !item.tool()));
-        assert_eq!(old.in_panel(Panel::Tools), [Item::Camera, Item::Grab, Item::Edit, Item::Create]);
+        assert_eq!(
+            old.in_panel(Panel::Tools),
+            [Item::Camera, Item::Grab, Item::Edit, Item::Create, Item::ObjectPlacer]
+        );
         assert_eq!(old.locations[&Item::Land], Panel::Hidden);
         // once moved, a tool put back in the top bar stays there
         assert!(old.place(Item::Grab, Panel::Navigation, Some(Item::General), false));
         old.normalize();
         assert_eq!(old.in_panel(Panel::Navigation)[0], Item::Grab);
+    }
+
+    #[test]
+    fn placement_appears_in_older_layouts_and_keeps_custom_positions() {
+        let original = Layout::default();
+        let mut old = original.clone();
+        old.order.retain(|item| *item != Item::ObjectPlacer);
+        old.locations.remove(&Item::ObjectPlacer);
+        old.normalize();
+        assert_eq!(old, original);
+        assert_eq!(
+            old.in_panel(Panel::Tools),
+            [Item::Camera, Item::Grab, Item::Edit, Item::Create, Item::ObjectPlacer, Item::Land]
+        );
+        old.place(Item::ObjectPlacer, Panel::Navigation, Some(Item::General), false);
+        old.set_display(Item::ObjectPlacer, ButtonDisplay::Both);
+        let mut restored: Layout = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        restored.normalize();
+        assert_eq!(restored, old);
     }
 
     #[test]
@@ -869,10 +895,10 @@ mod tests {
             assert!(layout.place(item, Panel::Tools, None, false), "{item:?}");
         }
         assert!(layout.in_panel(Panel::Navigation).is_empty());
-        assert_eq!(layout.in_panel(Panel::Tools).len(), 10);
+        assert_eq!(layout.in_panel(Panel::Tools).len(), 11);
         assert!(layout.place(Item::Contents, Panel::Navigation, None, false));
         assert_eq!(layout.in_panel(Panel::Navigation), [Item::Contents]);
-        assert_eq!(layout.in_bars().len(), 10);
+        assert_eq!(layout.in_bars().len(), 11);
         // options never go to a bar, buttons never to the options
         assert!(!layout.place(Item::Snap, Panel::Tools, None, false));
         assert!(!layout.place(Item::Edit, Panel::Footer, None, false));

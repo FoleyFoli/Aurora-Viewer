@@ -1,0 +1,1364 @@
+//! The preview card and its navigation have stable geometry across inventory updates.
+use super::{Env, Request, compact};
+use crate::build::BuildTool;
+use crate::build::object_placer::{MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, ObjectPlacer, PlacementAdjustment, PlacementScale};
+use crate::build::object_placer_source::{self as model, PackEdit, Picker};
+use crate::build::placement_gizmos::Guide;
+use crate::build::placer_surface::SurfaceMode;
+use crate::theme::Palette;
+use crate::ui::widgets;
+use crate::world::World;
+use crate::world::inventory::Inventory;
+use crate::world::land::BuildRight;
+use aurora_i18n::tr;
+use std::time::Instant;
+use uuid::Uuid;
+
+#[path = "placer_precision.rs"]
+mod precision;
+use precision::Unit;
+
+#[path = "arrange_layout.rs"]
+mod arrange_layout;
+
+#[path = "arrange_source.rs"]
+mod arrange_source;
+
+#[path = "placement_group.rs"]
+mod group;
+
+pub(super) fn dropped_pack_entries(
+    ui: &egui::Ui,
+    p: &Palette,
+    rect: egui::Rect,
+    inv: &Inventory,
+    dest: Option<Uuid>,
+    enabled: bool,
+) -> Option<PackEdit> {
+    if !ui.rect_contains_pointer(rect) {
+        return None;
+    }
+    let ids = crate::ui::inventory::drag::carried_ids(ui.ctx())?;
+    let accepted = enabled && ids.iter().any(|id| model::import_candidate(inv, *id));
+    crate::ui::inventory::tree::drop_outline(ui, p, rect, accepted);
+    crate::ui::inventory::drag::feedback(
+        ui.ctx(),
+        if accepted {
+            egui::CursorIcon::Copy
+        } else {
+            egui::CursorIcon::NotAllowed
+        },
+    );
+    if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        if accepted {
+            return Some(PackEdit::Add { folder: dest, items: ids });
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackAction {
+    AddFolder,
+    Import,
+    Cancel,
+    Confirm,
+}
+
+const FOOTER_HEIGHT: f32 = 27.;
+
+fn footer(ui: &mut egui::Ui, p: &Palette, picker: Picker, can_edit: bool, can_use: bool) -> Option<PackAction> {
+    use crate::ui::widgets::{ActionKind, action_button_fit, action_button_if};
+    let width = ui.available_width().max(1.);
+    let gap = 3.;
+    ui.spacing_mut().item_spacing.x = gap;
+    let side = (width / 4. - gap).clamp(10., 27.);
+    let icon_size = egui::vec2(side, FOOTER_HEIGHT);
+    let mut choice = None;
+    ui.horizontal(|ui| {
+        if matches!(picker, Picker::Packs(_)) {
+            let add = tr!("placer-add");
+            let folder = tr!("placer-add-folder");
+            let add_w = action_button_fit(ui, "package-import", add);
+            let folder_w = action_button_fit(ui, "folder-plus", folder);
+            let wide = width >= add_w + folder_w + 2. * side + 4. * gap;
+            let r = if wide {
+                action_button_if(
+                    ui,
+                    p,
+                    "folder-plus",
+                    folder,
+                    ActionKind::Flat,
+                    egui::vec2(folder_w, FOOTER_HEIGHT),
+                    can_edit,
+                )
+            } else {
+                widgets::action_icon(ui, p, "folder-plus", folder, can_edit, icon_size)
+            };
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::unique("pack-tree-add-folder"), r.rect));
+            if r.on_hover_text(folder).clicked() {
+                choice = Some(PackAction::AddFolder);
+            }
+            let room = ui.available_width() - 2. * side - 3. * gap;
+            let r = if room >= add_w {
+                action_button_if(
+                    ui,
+                    p,
+                    "package-import",
+                    add,
+                    ActionKind::Flat,
+                    egui::vec2(add_w, FOOTER_HEIGHT),
+                    can_edit,
+                )
+            } else {
+                widgets::action_icon(ui, p, "package-import", add, can_edit, icon_size)
+            };
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("pack-tree-import"), r.rect));
+            if r.on_hover_text(add).clicked() {
+                choice = Some(PackAction::Import);
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tip = if matches!(picker, Picker::Packs(_)) {
+                tr!("placer-confirm-selection")
+            } else {
+                tr!("placer-add-links")
+            };
+            let r = widgets::action_icon(ui, p, "check", tip, can_use, icon_size);
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("pack-tree-confirm"), r.rect));
+            if r.clicked() {
+                choice = Some(PackAction::Confirm);
+            }
+            if widgets::action_icon(ui, p, "x", tr!("common-cancel"), true, icon_size).clicked() {
+                choice = Some(PackAction::Cancel);
+            }
+        });
+    });
+    choice
+}
+
+fn importer(ui: &mut egui::Ui, p: &Palette, inv: &mut Inventory, s: &mut model::PlacerSources, folder: Uuid) {
+    s.refresh_picker(inv);
+    ui.horizontal(|ui| {
+        let parent = s.picker_parent(inv);
+        if widgets::action_icon(ui, p, "arrow-up", tr!("placer-up"), parent.is_some(), egui::vec2(22., 24.)).clicked()
+            && let Some(id) = parent
+        {
+            s.enter_picker_folder(inv, id);
+        }
+        ui.add(egui::Label::new(model::label(inv, folder)).truncate());
+    });
+    crate::ui::inventory::tree::frame(ui, p, |ui| {
+        if s.picker_rows.is_empty() {
+            ui.weak(
+                if inv
+                    .folders
+                    .get(&folder)
+                    .is_some_and(|f| f.state != crate::world::inventory::FetchState::Fetched)
+                {
+                    tr!("common-loading")
+                } else {
+                    tr!("placer-empty")
+                },
+            );
+        }
+        let row_height = 22.;
+        egui::ScrollArea::vertical()
+            .id_salt(("placer-import-rows", folder))
+            .auto_shrink([false, false])
+            .min_scrolled_height(ui.available_height().max(1.))
+            .show_rows(ui, row_height, s.picker_rows.len(), |ui, range| {
+                let mut enter = None;
+                for &id in &s.picker_rows[range] {
+                    ui.horizontal(|ui| {
+                        let folder = inv.folders.contains_key(&id);
+                        let mut checked = s.checked.contains(&id);
+                        let label = model::label(inv, id);
+                        let response = model::importable(inv, id).then(|| {
+                            let response = ui
+                                .add_enabled_ui(model::import_candidate(inv, id), |ui| {
+                                    widgets::checkbox(ui, p, &mut checked, if folder { "" } else { label })
+                                })
+                                .inner;
+                            if response.changed() {
+                                if checked {
+                                    s.checked.push(id);
+                                } else {
+                                    s.checked.retain(|v| *v != id);
+                                }
+                            }
+                            response
+                        });
+                        if folder {
+                            let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(17.), egui::Sense::hover());
+                            let (icon, tint) = pack_entry_icon(inv, Some(id), false, p);
+                            compact::glyph(ui, r, icon, tint);
+                            let open = ui.selectable_label(false, label);
+                            if let Some(select) = response {
+                                select.labelled_by(open.id);
+                            }
+                            if open.clicked() {
+                                enter = Some(id);
+                            }
+                        }
+                    });
+                }
+                if let Some(id) = enter {
+                    s.enter_picker_folder(inv, id);
+                }
+            });
+    });
+}
+
+fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory) {
+    tool.ui.placer_tree.layer = Some(ui.layer_id());
+    let s = &mut tool.object_placer.sources;
+    let Some(which) = s.picker else { return };
+    // Separate sibling rectangles anchor the command row to the bottom. Only
+    // the list scrolls (including when this is the Legacy Build window).
+    let avail = ui.available_rect_before_wrap();
+    let (rect, _) = ui.allocate_exact_size(avail.size().max(egui::Vec2::splat(1.)), egui::Sense::hover());
+    let foot_y = (rect.bottom() - FOOTER_HEIGHT).max(rect.top());
+    let edit_h = ui.spacing().interact_size.y.max(22.);
+    let status_y = (foot_y - 4. - edit_h).max(rect.top());
+    let list = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), (status_y - 3.).max(rect.top())));
+    let mut view = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pack-list")
+            .max_rect(list)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    view.set_clip_rect(view.clip_rect().intersect(list));
+    match which {
+        Picker::Packs(_) => super::placer_tree::show(&mut view, p, inv, s, &mut tool.ui.placer_tree, &mut tool.ui.requests),
+        Picker::Inventory { folder, .. } => importer(&mut view, p, inv, s, folder),
+    }
+    if s.picker != Some(which) {
+        return;
+    }
+    let to = super::placer_tree::destination(inv, s.picker_item);
+    let status = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), status_y),
+        egui::pos2(rect.right(), (foot_y - 3.).max(status_y)),
+    );
+    let editing = s.creating && matches!(which, Picker::Packs(_));
+    let mut line = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pack-status")
+            .max_rect(status)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    if editing {
+        let width = (line.available_width() - 53.).max(10.);
+        let field = line.add_sized(
+            egui::vec2(width, edit_h),
+            egui::TextEdit::singleline(&mut s.new_name)
+                .id(ui.scope_id().with("pack-new-name"))
+                .hint_text(tr!("common-name")),
+        );
+        let name = s.new_name.trim();
+        let accept = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let can_create = !s.pending() && !name.is_empty();
+        let clicked = widgets::action_icon(&mut line, p, "check", tr!("placer-create"), can_create, egui::Vec2::splat(22.)).clicked();
+        if can_create && (clicked || accept) {
+            s.queue(PackEdit::Create {
+                folder: to,
+                name: name.to_owned(),
+            });
+            s.creating = false;
+        }
+        if widgets::action_icon(&mut line, p, "x", tr!("common-cancel"), true, egui::Vec2::splat(22.)).clicked() {
+            s.creating = false;
+        }
+    } else if !tool.status.is_empty() {
+        single_line(&mut line, &tool.status, false, edit_h);
+    } else if matches!(which, Picker::Inventory { .. }) && !s.checked.is_empty() {
+        single_line(
+            &mut line,
+            &format!("{} ({})", tr!("placer-add-links"), s.checked.len()),
+            false,
+            edit_h,
+        );
+    }
+    let footer_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), foot_y), rect.max);
+    let mut bottom = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pack-footer")
+            .max_rect(footer_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let enabled = !s.pending() && !editing;
+    let can_use = enabled
+        && match which {
+            Picker::Packs(_) => s
+                .picker_item
+                .is_some_and(|id| model::pack_folder(inv, id) || model::object(inv, id).is_some()),
+            Picker::Inventory { .. } => !s.checked.is_empty(),
+        };
+    match footer(&mut bottom, p, which, enabled, can_use) {
+        Some(PackAction::Confirm) => match which {
+            Picker::Packs(_) => {
+                if let Some(id) = s.picker_item {
+                    s.confirm_pack_row(inv, id);
+                }
+            }
+            Picker::Inventory { to, .. } => s.queue(PackEdit::Add {
+                folder: to,
+                items: s.checked.clone(),
+            }),
+        },
+        Some(PackAction::Cancel) if editing => {
+            s.creating = false;
+        }
+        Some(PackAction::Cancel) => match which {
+            Picker::Packs(_) => s.close_picker(),
+            Picker::Inventory { .. } => s.return_to_packs(inv),
+        },
+        Some(PackAction::Import) => s.browse_inventory(inv, to),
+        Some(PackAction::AddFolder) => {
+            s.new_name.clear();
+            s.creating = true;
+            ui.memory_mut(|m| m.request_focus(ui.scope_id().with("pack-new-name")));
+        }
+        None => {}
+    }
+}
+
+pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, env: &mut Env) {
+    tool.poll_arrange_sample(world);
+    if tool.object_placer.sources.picker.is_none() {
+        arrange_layout::layout(ui, p, tool, world);
+        if tool.arrange_line.is_some() {
+            arrange_layout::line_panel(ui, p, tool, world, env.scene);
+            return;
+        }
+        if tool.brush_enabled() || tool.arrange_batch_active() {
+            super::arrange_brush::panel(ui, p, tool, world);
+            return;
+        }
+        arrange_source::toolbar(ui, p, tool, world);
+        if arrange_source::chooser(ui, p, tool, world) {
+            return;
+        }
+    }
+    if tool.placement_group.enabled {
+        group::panel(ui, p, tool, world, env.scene);
+        return;
+    }
+    let engine = &mut tool.object_placer;
+    if world.rlva.has("showinv") {
+        engine.sources.close_picker();
+        engine.sources.missing_targets.clear();
+        ui.weak(tr!("rlva-blocked"));
+        return;
+    }
+    engine.sources.refresh(&mut world.inventory);
+    let mut missing = std::mem::take(&mut engine.sources.missing_targets);
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        missing.dedup();
+        tool.out.push(aurora_net::NetCommand::FetchItems {
+            owner: world.agent_id,
+            items: missing,
+        });
+    }
+    if let Some(edit) = engine.sources.next_edit(Instant::now()) {
+        tool.ui.requests.push(Request::PlacerEdit(edit));
+    }
+    if engine.sources.picker.is_some() {
+        picker(ui, p, tool, &mut world.inventory);
+        return;
+    }
+    // Keep parcel feedback visible while the longer list of controls scrolls.
+    let height = parcel_footer_height(ui);
+    let scroll_height = (ui.available_height() - height - ui.spacing().item_spacing.y).max(0.0);
+    let width = crate::ui::widgets::scrolled_width(ui).max(1.0);
+    egui::ScrollArea::vertical()
+        .id_salt("build-asset-placement")
+        .min_scrolled_height(0.)
+        .max_height(scroll_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(width);
+            show(ui, p, tool, world, env);
+        });
+    let engine = &tool.object_placer;
+    let reading = engine.parcel.display_reading();
+    let estimate = engine.sources.current_item(world).and_then(|id| engine.estimate(id));
+    let lines = if tool.arrange_placing() {
+        budget_lines(reading, estimate, tool.placer_receipt_budget())
+    } else {
+        (
+            String::new(),
+            reading.map_or_else(|| "— / —".into(), |(used, cap)| format!("{used} / {cap}")),
+        )
+    };
+    parcel_footer(ui, p, engine.parcel.build_right(world, Instant::now()), &lines);
+}
+
+fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, env: &mut Env) {
+    let placing = tool.arrange_placing();
+    let ready_hint = tool.arrange_cursor_hint();
+    let engine = &mut tool.object_placer;
+    let inv = &world.inventory;
+    let now = Instant::now();
+    let room = engine
+        .parcel
+        .admission(now)
+        .map(|(used, cap)| cap.saturating_sub(used).max(0) as u32);
+    let gate = (engine.max_li, room, engine.allow_unmeasured);
+    if engine.sources.needs_filter(gate, now) {
+        let allowed = engine
+            .sources
+            .candidates
+            .iter()
+            .filter(|id| {
+                Some(**id) == engine.staged_item()
+                    || match engine.admission_estimate(**id) {
+                        Some(li) => engine.max_li.is_none_or(|cap| li <= cap) && room.is_none_or(|free| li <= free),
+                        None => {
+                            engine.allow_unmeasured
+                                && engine.max_li.is_none()
+                                && room.is_none_or(|free| free >= crate::build::object_placer::UNMEASURED_HEADROOM as u32)
+                        }
+                    }
+            })
+            .copied()
+            .collect();
+        engine.sources.apply_filter(allowed);
+    }
+    let item = engine.sources.current_item(world);
+    let s = &mut engine.sources;
+    let selected = s.selected;
+    let folder = selected.is_some_and(|id| inv.folders.contains_key(&id));
+    let offered = s.display_row(inv).or(item).or(selected);
+    let scope = s.pack_scope(inv);
+    let picture = if inv.can_preview(0) {
+        let shown = |id| crate::ui::inventory::thumbnail::tile_picture(inv, id);
+        offered.and_then(shown).or_else(|| item.and_then(shown))
+    } else {
+        None
+    };
+    let thumb = picture.and_then(|id| {
+        tool.ui.wanted_images.insert(id);
+        env.images.get(&id)
+    });
+    let name = offered.map_or(tr!("placer-choose"), |id| model::label(inv, id));
+    let pack = if item.is_some() { scope } else { s.parent(inv) };
+    let caption = if let Some(pack) = pack {
+        model::label(inv, pack).to_owned()
+    } else {
+        item.and_then(|id| inv.items.get(&id))
+            .map(|it| crate::ui::inventory::inventory_path(inv, it.parent))
+            .unwrap_or_default()
+    };
+    let icon = pack_entry_icon(inv, offered, false, p);
+    let pack_targets = [s.next_pack(inv, false), s.next_pack(inv, true)];
+    let asset_targets = [s.next_asset(inv, false), s.next_asset(inv, true)];
+    let can_open = folder
+        && selected.is_some_and(|id| {
+            let f = &inv.folders[&id];
+            f.state != crate::world::inventory::FetchState::Fetched || !f.children.is_empty() || !f.items.is_empty()
+        });
+    let frame = ui.scope(|ui| {
+        widgets::surface(ui, p, |ui| {
+            preview_card(ui, p, env.icons, thumb, icon, name, &caption);
+            navigation(
+                ui,
+                p,
+                pack_targets.map(|v| v.is_some()),
+                asset_targets.map(|v| v.is_some()),
+                &tool.ui.placement_cycle_keys,
+                can_open,
+                s.parent(inv).is_some(),
+            )
+        })
+    });
+    match frame.inner {
+        Some(Navigation::Pack(i)) => {
+            if let Some(id) = pack_targets[i] {
+                s.cycle_pack(inv, id);
+            }
+        }
+        Some(Navigation::Asset(i)) => {
+            if let Some(id) = asset_targets[i] {
+                s.choose_member(inv, id);
+            }
+        }
+        Some(Navigation::Manage) => s.browse(inv),
+        Some(Navigation::Up) => s.up(inv),
+        Some(Navigation::Open) => s.open(&mut world.inventory),
+        None => {}
+    }
+    let to = selected
+        .filter(|id| model::pack_folder(&world.inventory, *id))
+        .or_else(|| s.parent(&world.inventory))
+        .or_else(|| model::pack_root(&world.inventory));
+    if let Some(edit) = dropped_pack_entries(ui, p, frame.response.rect, &world.inventory, to, !s.pending()) {
+        s.queue(edit);
+    }
+    ui.add_enabled_ui(scope.is_some(), |ui| widgets::checkbox(ui, p, &mut s.random, tr!("placer-random")));
+    ui.indent("placer-subpacks", |ui| {
+        ui.add_enabled_ui(scope.is_some() && s.random, |ui| {
+            widgets::checkbox(ui, p, &mut s.include_subpacks, tr!("placer-assets-from-subfolders"))
+        });
+    });
+    ui.horizontal(|ui| {
+        let mut capped = engine.max_li.is_some();
+        let enable = number_caption(ui, |ui| widgets::checkbox(ui, p, &mut capped, tr!("placer-max-li")));
+        if enable.changed() {
+            engine.max_li = capped.then_some(8);
+        }
+        let current = f64::from(engine.max_li.unwrap_or(8));
+        let edited = ui
+            .add_enabled_ui(capped, |ui| precision::field(ui, current, Unit::Count, 1.0..=100_000.0, enable.id))
+            .inner;
+        if let Some(value) = edited {
+            engine.max_li = Some(value as u32);
+        }
+    });
+    ui.add_enabled_ui(engine.max_li.is_none(), |ui| {
+        widgets::checkbox(ui, p, &mut engine.allow_unmeasured, tr!("placer-allow-unknown"))
+    })
+    .inner
+    .on_hover_text(tr!("placer-allow-tip"));
+    widgets::divider(ui, p);
+    ui.horizontal(|ui| {
+        ui.label(tr!("placer-place-on"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut locked = engine.position_locked();
+            let tip_label = tr!("placer-lock-position");
+            let enough = ui.available_width()
+                >= ui
+                    .painter()
+                    .layout_no_wrap(
+                        tip_label.to_owned(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x
+                    + ui.spacing().icon_width
+                    + ui.spacing().icon_spacing;
+            let can_lock = engine.can_lock_position(world);
+            let response = if enough {
+                ui.add_enabled_ui(can_lock, |ui| widgets::checkbox(ui, p, &mut locked, tip_label))
+                    .inner
+            } else {
+                widgets::action_icon(ui, p, position_lock_icon(locked), tip_label, can_lock, egui::vec2(24., 22.))
+            };
+            if response.clicked() {
+                engine.toggle_position_lock(world);
+            }
+            let mut tip = tip_label.to_owned();
+            if !tool.ui.placement_lock_key.is_empty() {
+                tip.push_str(&format!(" ({})", tool.ui.placement_lock_key));
+            }
+            tip.push('\n');
+            tip.push_str(tr!("placer-lock-help"));
+            response.on_hover_text(&tip).on_disabled_hover_text(&tip);
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Scene, tr!("placer-scene"));
+        widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Terrain, tr!("placer-terrain"));
+        widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Navmesh, tr!("placer-navmesh"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        widgets::radio_value(ui, p, &mut engine.follow_slope, false, tr!("placer-upright"));
+        widgets::radio_value(ui, p, &mut engine.follow_slope, true, tr!("placer-slope"));
+    });
+    let before_edit = engine.preview_edit_state();
+    let offset = item.and_then(|id| engine.prepare_offset(id));
+    let field = ui.push_id(("placer-asset-offset", item), |ui| {
+        number_row(
+            ui,
+            tr!("placer-offset-amount"),
+            f64::from(offset.unwrap_or_default()),
+            Unit::Metres,
+            -128.0..=128.0,
+            offset.is_some(),
+            tr!("placer-offset-axis"),
+            None,
+        )
+        .0
+    });
+    if let (Some(id), Some(value)) = (item, field.inner) {
+        engine.set_current_offset(id, value as f32);
+        engine.show_panel_guide(Guide::Offset);
+    }
+    let (value, reset) = number_row(
+        ui,
+        tr!("placer-rotation"),
+        f64::from(engine.current_heading()),
+        Unit::Degrees,
+        -360.0..=360.0,
+        true,
+        "",
+        Some((p, tr!("placer-restore-rotation"), item.is_some() && engine.current_heading() != 0.0)),
+    );
+    if reset {
+        engine.reset_rotation();
+        engine.show_panel_guide(Guide::Rotation);
+    } else if let Some(value) = value {
+        engine.set_current_heading(value as f32);
+        engine.show_panel_guide(Guide::Rotation);
+    }
+    let scale = item.map_or(PlacementScale::Waiting, |item| engine.scale_availability(world, item));
+    let scale_help = match scale {
+        PlacementScale::Ready => tr!("placer-scale-gesture"),
+        PlacementScale::Waiting => tr!("placer-scale-waiting"),
+        PlacementScale::Linked => tr!("placer-scale-linked"),
+        PlacementScale::NativeGrass => tr!("placer-scale-grass"),
+        PlacementScale::Restricted => tr!("placer-scale-restricted"),
+    };
+    let can_scale = scale == PlacementScale::Ready;
+    let (value, reset) = number_row(
+        ui,
+        tr!("placer-held-scale"),
+        f64::from(engine.current_scale_percent()),
+        Unit::Percent,
+        f64::from(MIN_SCALE_PERCENT)..=f64::from(MAX_SCALE_PERCENT),
+        can_scale,
+        scale_help,
+        Some((
+            p,
+            tr!("placer-restore-scale"),
+            can_scale && item.is_some_and(|id| engine.scale_changed(id)),
+        )),
+    );
+    if reset {
+        engine.reset_scale();
+        engine.show_panel_guide(Guide::UniformScale);
+    } else if let Some(value) = value {
+        engine.set_current_scale_percent(value as u16);
+        engine.show_panel_guide(Guide::UniformScale);
+    }
+    axis_fields(ui, engine, world.prim_limits(), item, can_scale, scale_help);
+    // All intermediate values during one held numeric drag are a single undo step.
+    let press = ui.input(|i| i.pointer.press_start_time()).map(f64::to_bits);
+    engine.finish_preview_edit(before_edit, press);
+    if widgets::checkbox(ui, p, &mut engine.random_rotation, tr!("placer-random-rotation")).changed() {
+        engine.show_panel_guide(Guide::Rotation);
+    }
+    let old_range = (engine.random_scale, engine.min_scale_percent, engine.max_scale_percent);
+    random_scale_row(ui, p, engine);
+    if old_range != (engine.random_scale, engine.min_scale_percent, engine.max_scale_percent) && can_scale {
+        engine.show_panel_guide(Guide::UniformScale);
+    }
+    // Transient replies and errors share the hint row. Ellipsis and a tooltip
+    // preserve the full message without moving the capacity footer.
+    let nav_status = (engine.mode == SurfaceMode::Navmesh).then(|| engine.parcel.nav_status()).flatten();
+    let scaling = engine.adjustment_mode() == Some(PlacementAdjustment::Scale);
+    let status = if scaling {
+        tr!("placer-scale-active")
+    } else if tool.ui.placement_scale_requested && scale != PlacementScale::Ready {
+        scale_help
+    } else if tool.status.is_empty() {
+        if placing {
+            nav_status.unwrap_or(tr!("placer-adjust-hint"))
+        } else {
+            ready_hint
+        }
+    } else {
+        &tool.status
+    };
+    let row = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+    single_line(ui, status, false, row);
+}
+
+fn parcel_footer_height(ui: &egui::Ui) -> f32 {
+    let warning = ui.painter().layout(
+        tr!("placer-no-build-rights").to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().text_color(),
+        (ui.available_width() - 4.).max(1.),
+    );
+    let figures = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.text_style_height(&egui::TextStyle::Monospace))
+        * 2.
+        + ui.spacing().item_spacing.y;
+    (figures.max(warning.size().y) + 12.).ceil()
+}
+
+fn parcel_footer(ui: &mut egui::Ui, p: &Palette, right: BuildRight, lines: &(String, String)) {
+    let size = egui::vec2(ui.available_width().max(1.), parcel_footer_height(ui));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let light = widgets::divider_stroke(p);
+    ui.painter().hline(rect.x_range(), rect.top(), light);
+    let area = rect.shrink2(egui::vec2(2., 3.));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("placer-impact-footer")
+            .max_rect(area)
+            .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+    );
+    bar.set_clip_rect(ui.clip_rect().intersect(area));
+    if right == BuildRight::Denied {
+        let message = tr!("placer-no-build-rights");
+        bar.add(
+            egui::Label::new(egui::RichText::new(message).strong().color(p.danger))
+                .wrap()
+                .halign(egui::Align::Center),
+        )
+        .on_hover_text(message);
+        return;
+    }
+    // Center the title and both numbers as one group. The two totals share a centerline.
+    let width = |text: &str, style: egui::TextStyle| {
+        bar.painter()
+            .layout_no_wrap(text.to_owned(), style.resolve(bar.style()), bar.visuals().text_color())
+            .size()
+            .x
+            .ceil()
+    };
+    let title = tr!("placer-impact");
+    let total_width = width(&lines.0, egui::TextStyle::Monospace).max(width(&lines.1, egui::TextStyle::Body));
+    let gap = bar.spacing().item_spacing.x;
+    let title_width = width(title, egui::TextStyle::Body).min((area.width() - total_width - gap).max(1.));
+    let start = area.center().x - (title_width + gap + total_width) / 2.;
+    let title_rect = egui::Rect::from_min_max(egui::pos2(start, area.top()), egui::pos2(start + title_width, area.bottom()));
+    bar.put(title_rect, egui::Label::new(title).truncate()).on_hover_text(title);
+    let column = egui::Rect::from_min_max(
+        egui::pos2(title_rect.right() + gap, area.top()),
+        egui::pos2(title_rect.right() + gap + total_width, area.bottom()),
+    );
+    let mid = column.center().y;
+    bar.put(
+        column.with_max_y(mid),
+        egui::Label::new(egui::RichText::new(&lines.0).monospace()).truncate(),
+    );
+    bar.put(
+        column.with_min_y(mid),
+        egui::Label::new(egui::RichText::new(&lines.1).strong()).truncate(),
+    );
+}
+
+/// The two right-aligned endpoints share their row with the checkbox at all window widths.
+fn random_scale_row(ui: &mut egui::Ui, p: &Palette, engine: &mut ObjectPlacer) {
+    ui.horizontal(|ui| {
+        let width = ui.available_width();
+        ui.spacing_mut().item_spacing.x = 2.;
+        let sep = ui
+            .painter()
+            .layout_no_wrap("–".to_owned(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color())
+            .size()
+            .x;
+        let gap = 3. * ui.spacing().item_spacing.x + sep;
+        let scale = super::common::font_scale(ui);
+        let field_width = ((width - gap) * 0.27).clamp(64. * scale, 70. * scale);
+        let label_width = (width - gap - 2. * field_width).max(1.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, 22. * scale),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(label_width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                widgets::checkbox(ui, p, &mut engine.random_scale, tr!("placer-random-scale")).on_hover_text(format!(
+                    "{}\n{}",
+                    tr!("placer-random-scale"),
+                    tr!("placer-scale-range-help")
+                ))
+            },
+        );
+        if let Some(v) = ui
+            .scope(|ui| {
+                precision::field_sized(
+                    ui,
+                    field_width,
+                    f64::from(engine.min_scale_percent),
+                    Unit::Percent,
+                    f64::from(MIN_SCALE_PERCENT)..=f64::from(engine.max_scale_percent),
+                    precision::Caption::Name(tr!("placer-min-scale")),
+                )
+            })
+            .inner
+        {
+            engine.min_scale_percent = v as u16;
+        }
+        ui.label("–").on_hover_text(tr!("placer-scale-range-help"));
+        if let Some(v) = ui
+            .scope(|ui| {
+                precision::field_sized(
+                    ui,
+                    field_width,
+                    f64::from(engine.max_scale_percent),
+                    Unit::Percent,
+                    f64::from(engine.min_scale_percent)..=f64::from(MAX_SCALE_PERCENT),
+                    precision::Caption::Name(tr!("placer-max-scale")),
+                )
+            })
+            .inner
+        {
+            engine.max_scale_percent = v as u16;
+        }
+    });
+}
+
+fn axis_fields(
+    ui: &mut egui::Ui,
+    engine: &mut ObjectPlacer,
+    limits: crate::build::PrimLimits,
+    item: Option<Uuid>,
+    enabled: bool,
+    scale_help: &str,
+) {
+    let scale = super::common::font_scale(ui);
+    let mut cells = |ui: &mut egui::Ui, axis: usize, width: f32| {
+        let name = ["X", "Y", "Z"][axis];
+        let label = ui.label(name).on_hover_text(tr!("placer-local-size"));
+        let value = item.and_then(|id| engine.current_axis_metres(id, axis));
+        let field_space = (width - label.rect.width() - ui.spacing().item_spacing.x).max(1.);
+        if let Some((id, value)) = item.zip(value) {
+            let edit = ui.add_enabled_ui(enabled, |ui| {
+                precision::field_sized(
+                    ui,
+                    field_space,
+                    f64::from(value),
+                    Unit::Dimension,
+                    f64::from(limits.min)..=f64::from(limits.max),
+                    precision::Caption::Label(label.id),
+                )
+            });
+            if !enabled {
+                edit.response.on_hover_text(scale_help);
+            }
+            if let Some(n) = edit.inner {
+                engine.set_axis_metres(id, axis, n as f32);
+                engine.show_panel_guide(Guide::Dimension(axis));
+            }
+        } else {
+            ui.add_sized(
+                [field_space, 22. * scale],
+                egui::Label::new(egui::RichText::new("—").weak()).truncate(),
+            )
+            .on_hover_text(scale_help);
+        }
+    };
+    // Fixed breakpoint depends on the floater width and fonts, never the asset's dimensions.
+    let width = ui.available_width();
+    if width >= 270. * scale {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            let width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
+            for axis in 0..3 {
+                ui.push_id(("placer-axis", axis), |ui| cells(ui, axis, width));
+            }
+        });
+    } else {
+        for axis in 0..3 {
+            ui.horizontal(|ui| {
+                let label = ["X", "Y", "Z"][axis];
+                let space = (ui.available_width() - precision::width(ui) - 20. * scale).max(0.);
+                ui.add_space(space);
+                ui.push_id(("placer-axis", label), |ui| cells(ui, axis, precision::width(ui) + 15. * scale));
+            });
+        }
+    }
+}
+
+/// Keep the number column stationary as the current asset or scale permission changes.
+fn number_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: f64,
+    unit: Unit,
+    range: std::ops::RangeInclusive<f64>,
+    enabled: bool,
+    help: &str,
+    reset: Option<(&Palette, &str, bool)>,
+) -> (Option<f64>, bool) {
+    let mut reset_clicked = false;
+    let value = ui
+        .horizontal(|ui| {
+            let label = number_caption(ui, |ui| {
+                let space = ui.available_width();
+                let label_w = reset.map_or(space, |_| (space - 22. - ui.spacing().item_spacing.x).max(1.));
+                let label = ui
+                    .allocate_ui_with_layout(egui::vec2(label_w, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_width(label_w);
+                        ui.add(egui::Label::new(name).truncate())
+                    })
+                    .inner;
+                if let Some((palette, tip, can_reset)) = reset {
+                    let button = widgets::action_icon(ui, palette, "restore", tip, can_reset, egui::vec2(22., 22.));
+                    reset_clicked = button.clicked();
+                    button.on_disabled_hover_text(tip);
+                }
+                label
+            });
+            let label_id = label.id;
+            if !help.is_empty() {
+                label.on_hover_text(help);
+            }
+            let field = ui.add_enabled_ui(enabled, |ui| precision::field(ui, value, unit, range, label_id));
+            if !enabled && !help.is_empty() {
+                field.response.on_hover_text(help);
+            }
+            field.inner
+        })
+        .inner;
+    (value, reset_clicked)
+}
+
+fn number_caption(ui: &mut egui::Ui, caption: impl FnOnce(&mut egui::Ui) -> egui::Response) -> egui::Response {
+    let width = (ui.available_width() - precision::width(ui) - ui.spacing().item_spacing.x).max(1.);
+    ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_width(width);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        caption(ui)
+    })
+    .inner
+}
+
+/// A caption, async status or empty slot always consumes one line. The
+/// complete text remains available on hover when the panel is narrow.
+fn single_line(ui: &mut egui::Ui, text: &str, strong: bool, height: f32) -> egui::Response {
+    let name = text.replace(['\r', '\n'], " ");
+    let label = egui::RichText::new(name);
+    let label = if strong { label.strong() } else { label.weak() };
+    ui.add_sized([ui.available_width().max(1.0), height], egui::Label::new(label).truncate())
+}
+
+fn position_lock_icon(locked: bool) -> &'static str {
+    if locked { "lock-filled" } else { "lock-open" }
+}
+
+/// Use the same skin key, link marker and tint as the corresponding inventory row.
+pub(super) fn pack_entry_icon(inv: &Inventory, id: Option<Uuid>, open: bool, p: &Palette) -> (&'static str, egui::Color32) {
+    if let Some(folder) = id.and_then(|id| inv.folders.get(&id)) {
+        (
+            crate::ui::inventory::tree::folder_icon(folder.info.type_default, open),
+            p.violet_light,
+        )
+    } else if let Some(item) = id.and_then(|id| inv.items.get(&id)) {
+        crate::ui::inventory::inventory_item_icon(inv, item, p)
+    } else {
+        ("Inv_Object", p.muted)
+    }
+}
+
+fn preview_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icons: &crate::ui::icons::Icons,
+    thumb: Option<&egui::TextureHandle>,
+    icon: (&str, egui::Color32),
+    name: &str,
+    pack: &str,
+) {
+    let rect = preview_area(ui, p);
+    if let Some(thumb) = thumb {
+        thumbnail_picture(ui, rect, thumb);
+    } else {
+        let side = (rect.height() * 0.38).min(rect.width());
+        if let Some(texture) = icons.sized(ui.ctx(), icon.0, side) {
+            let bounds = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            ui.painter().image(texture.id(), bounds, uv, icon.1);
+        }
+    }
+    let row = ui.text_style_height(&egui::TextStyle::Body);
+    single_line(ui, name, true, row);
+    single_line(ui, pack, false, row);
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Navigation {
+    Pack(usize),
+    Asset(usize),
+    Manage,
+    Open,
+    Up,
+}
+
+fn navigation(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    packs: [bool; 2],
+    assets: [bool; 2],
+    asset_keys: &[String; 2],
+    can_open: bool,
+    can_go_up: bool,
+) -> Option<Navigation> {
+    use crate::ui::widgets::{ActionKind, action_button};
+    ui.horizontal(|ui| {
+        // Flat icon slots on a single line. The manager keeps its folder-plus
+        // glyph even at the narrowest width, where its caption is omitted.
+        let gap = 2.0;
+        ui.spacing_mut().item_spacing.x = gap;
+        let width = (ui.available_width() - 6.0 * gap).max(7.);
+        let cell = (width / 7.).min(28.);
+        let height = ui.spacing().interact_size.y.max(23.);
+        let button = egui::vec2(cell, height);
+        let manager_width = (width - 6. * cell).min(112.);
+        let caption = tr!("placer-manage-short");
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(caption.to_owned(), egui::TextStyle::Button.resolve(ui.style()), p.ink)
+            .size()
+            .x;
+        let mut choice = None;
+        for (action, icon, tip, enabled) in [
+            (Navigation::Pack(0), "chevrons-left", tr!("placer-prev-pack"), packs[0]),
+            (Navigation::Asset(0), "chevron-left", tr!("placer-prev-asset"), assets[0]),
+            (Navigation::Manage, "folder-plus", tr!("placer-manage-tip"), true),
+            (Navigation::Asset(1), "chevron-right", tr!("placer-next-asset"), assets[1]),
+            (Navigation::Pack(1), "chevrons-right", tr!("placer-next-pack"), packs[1]),
+            (Navigation::Open, "folder-open-filled", tr!("placer-open"), can_open),
+            (Navigation::Up, "arrow-up", tr!("placer-up"), can_go_up),
+        ] {
+            let bound_tip;
+            let tip = if let Navigation::Asset(index) = action
+                && !asset_keys[index].is_empty()
+            {
+                bound_tip = format!("{} ({})", tip, asset_keys[index]);
+                bound_tip.as_str()
+            } else {
+                tip
+            };
+            let response = if action == Navigation::Manage && manager_width >= text_width + 34. {
+                action_button(ui, p, icon, caption, ActionKind::Flat, egui::vec2(manager_width, height)).on_hover_text(tip)
+            } else {
+                widgets::action_icon(
+                    ui,
+                    p,
+                    icon,
+                    tip,
+                    enabled,
+                    if action == Navigation::Manage {
+                        egui::vec2(manager_width, height)
+                    } else {
+                        button
+                    },
+                )
+            };
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::unique(("placement-nav", action)), response.rect));
+            if response.clicked() {
+                choice = Some(action);
+            }
+        }
+        choice
+    })
+    .inner
+}
+
+/// Fitting the picture inside a preallocated tile never changes its layout.
+fn preview_area(ui: &mut egui::Ui, p: &Palette) -> egui::Rect {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, width.min(176.0)), egui::Sense::hover());
+    ui.painter().rect_filled(rect, ui.visuals().window_corner_radius, p.field);
+    rect
+}
+
+fn thumbnail_picture(ui: &egui::Ui, rect: egui::Rect, thumb: &egui::TextureHandle) {
+    let image = thumb.size_vec2().max(egui::Vec2::splat(1.0));
+    let fit = (rect.width() / image.x).min(rect.height() / image.y);
+    let bounds = egui::Rect::from_center_size(rect.center(), image * fit);
+    ui.painter().image(
+        thumb.id(),
+        bounds,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        crate::ui::widgets::PICTURE_TINT,
+    );
+}
+
+fn budget_lines(reading: Option<(i32, i32)>, estimate: Option<u32>, receipt: Option<(i32, Option<u32>)>) -> (String, String) {
+    let Some((used, cap)) = reading else {
+        return ("—".into(), "— / —".into());
+    };
+    if let Some((baseline, actual)) = receipt {
+        return match actual {
+            Some(li) => (
+                format!("{baseline} (+{li})"),
+                format!("{} / {cap}", i64::from(baseline) + i64::from(li)),
+            ),
+            None => (format!("{baseline} (+…)"), format!("{used} / {cap}")),
+        };
+    }
+    match estimate {
+        Some(li) => (format!("{used} (≈+{li})"), format!("≈{} / {cap}", i64::from(used) + i64::from(li))),
+        None => (format!("{used} (+—)"), format!("{used} / {cap}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{budget_lines, navigation, preview_card, single_line};
+
+    #[test]
+    fn placer_compact_lock_and_preview_use_embedded_inventory_skin_keys() {
+        use crate::build::object_placer_source::tests::{id, inventory};
+        use crate::ui::icons::embedded;
+
+        let mut inv = inventory();
+        let p = crate::theme::Theme::default().palette();
+        let icon = |inv: &super::Inventory, n, open| super::pack_entry_icon(inv, Some(id(n)), open, &p);
+        assert!(embedded(super::position_lock_icon(true)) && embedded(super::position_lock_icon(false)));
+        assert_eq!(icon(&inv, 4, false), ("Inv_FolderClosed", p.violet_light));
+        assert_eq!(icon(&inv, 4, true), ("Inv_FolderOpen", p.violet_light));
+        assert_eq!(icon(&inv, 10, false), ("Inv_Object", p.amber));
+        assert_eq!(icon(&inv, 20, false), ("Inv_Object_Link", p.amber));
+        inv.items.get_mut(&id(10)).unwrap().flags |= crate::ui::inventory::OBJECT_HAS_MULTIPLE_ITEMS;
+        assert_eq!(icon(&inv, 20, false), ("Inv_Object_Multi_Link", p.amber));
+        inv.items.remove(&id(10));
+        assert_eq!(icon(&inv, 20, false), ("Inv_LinkItem", p.muted));
+    }
+
+    #[test]
+    fn placer_preview_card_paints_the_skin_texture_at_the_drawn_size() {
+        let ctx = egui::Context::default();
+        let icons = crate::ui::icons::Icons::load(&ctx, None);
+        let p = crate::theme::Theme::default().palette();
+        for density in [1.0, 2.0] {
+            let mut input = egui::RawInput::default();
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(density);
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(320.0);
+                preview_card(ui, &p, &icons, None, ("Inv_Object_Link", p.amber), "Oak", "Juno - Trees");
+            });
+            output.textures_delta.clear();
+            let points = 176.0 * 0.38;
+            let sized = icons.sized(&ctx, "Inv_Object_Link", points).unwrap();
+            assert_eq!(sized.id() == icons.get("Inv_Object_Link").unwrap().id(), density == 1.0);
+            assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == sized.id() => (mesh.calc_bounds().width() - points).abs() < 0.01,
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn placement_range_stays_inline_and_parcel_feedback_uses_a_single_fixed_footer() {
+        use super::{BuildRight, ObjectPlacer, parcel_footer, random_scale_row};
+        use egui::{Rect, Shape};
+
+        let palette = crate::theme::Theme::default().palette();
+        let ctx = egui::Context::default();
+        let mut engine = ObjectPlacer::default();
+        engine.min_scale_percent = 999;
+        engine.max_scale_percent = 1000;
+        let tally = ("340 (+13)".to_owned(), "353 / 800".to_owned());
+        for width in [175., 286., 410.] {
+            let mut previous = None;
+            for right in [BuildRight::Allowed, BuildRight::Denied, BuildRight::Unknown] {
+                let mut footer = Rect::NOTHING;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    random_scale_row(ui, &palette, &mut engine);
+                    let top = ui.cursor().top();
+                    parcel_footer(ui, &palette, right, &tally);
+                    footer = ui.min_rect().with_min_y(top);
+                    assert!(footer.width() <= width + 1.);
+                });
+                out.textures_delta.clear();
+                let text = |needle: &str| {
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.job.text == needle => Some(t.pos),
+                        _ => None,
+                    })
+                };
+                let min = text("999").unwrap();
+                let max = text("1000").unwrap();
+                assert!(min.x < max.x && (min.y - max.y).abs() <= 1.);
+                assert_eq!(
+                    text(aurora_i18n::tr!("placer-no-build-rights")).is_some(),
+                    right == BuildRight::Denied
+                );
+                assert_eq!(text(&tally.0).is_some(), right != BuildRight::Denied);
+                assert_eq!(text(&tally.1).is_some(), right != BuildRight::Denied);
+                if let Some(prior) = previous {
+                    assert_eq!(prior, footer);
+                }
+                previous = Some(footer);
+            }
+        }
+    }
+
+    #[test]
+    fn placer_thumbnail_frames_the_whole_picture_at_its_original_aspect() {
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "tree",
+            egui::ColorImage::filled([64, 128], egui::Color32::WHITE),
+            Default::default(),
+        );
+        let p = crate::theme::Theme::default().palette();
+        for (width, expected) in [(300.0, egui::vec2(88.0, 176.0)), (96.0, egui::vec2(48.0, 96.0))] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                preview_card(
+                    ui,
+                    &p,
+                    &Default::default(),
+                    Some(&tex),
+                    ("Inv_Object", p.amber),
+                    "Oak",
+                    "Juno - Trees",
+                );
+            });
+            output.textures_delta.clear();
+            let painted = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == tex.id() => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .expect("the supplied inventory picture is drawn");
+            assert_eq!(painted.size(), expected);
+        }
+    }
+
+    #[test]
+    fn placement_card_and_navigation_keep_their_coordinates_as_sources_change() {
+        use super::Navigation;
+        let ctx = egui::Context::default();
+        let thumb = ctx.load_texture(
+            "wide image",
+            egui::ColorImage::filled([128, 32], egui::Color32::WHITE),
+            Default::default(),
+        );
+        let p = crate::theme::Theme::default().palette();
+        let actions = [
+            Navigation::Pack(0),
+            Navigation::Asset(0),
+            Navigation::Manage,
+            Navigation::Asset(1),
+            Navigation::Pack(1),
+            Navigation::Open,
+            Navigation::Up,
+        ];
+        for width in [175., 300., 410.] {
+            let mut original = None;
+            for (picture, name, pack, flag, status) in [
+                (None, "Choose an object or pack", "", false, ""),
+                (None, "Oak", "Juno - Trees", true, "Rezzing…"),
+                (
+                    Some(&thumb),
+                    "Long asset name ".repeat(40).as_str(),
+                    "Nested pack",
+                    true,
+                    "Long asynchronous reply ".repeat(20).as_str(),
+                ),
+                (None, "Line 1\nLine 2", "Long pack name ".repeat(35).as_str(), false, ""),
+            ] {
+                let mut frame = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    preview_card(
+                        ui,
+                        &p,
+                        &Default::default(),
+                        picture,
+                        (if flag { "Inv_Object" } else { "Inv_FolderClosed" }, p.muted),
+                        name,
+                        pack,
+                    );
+                    navigation(ui, &p, [flag; 2], [flag; 2], &Default::default(), flag, flag);
+                    let controls_y = ui.cursor().min.y;
+                    single_line(ui, status, false, 22.);
+                    let rects = actions.map(|a| {
+                        ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(("placement-nav", a))))
+                            .unwrap()
+                    });
+                    assert!(
+                        rects
+                            .windows(2)
+                            .all(|a| a[0].right() <= a[1].left() && a[0].center().y == a[1].center().y)
+                    );
+                    assert!(rects[6].right() - rects[0].left() <= width + 0.1);
+                    let layout = (rects, controls_y, ui.cursor().min.y);
+                    if let Some(expected) = original {
+                        assert_eq!(layout, expected);
+                    } else {
+                        original = Some(layout);
+                    }
+                });
+                frame.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn placement_navigation_slots_dispatch_only_the_enabled_action() {
+        use super::Navigation;
+        let ctx = egui::Context::default();
+        let p = crate::theme::Theme::default().palette();
+        let frame = |events, enabled| {
+            let mut click = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(300.);
+                    click = navigation(ui, &p, [enabled; 2], [enabled; 2], &Default::default(), enabled, enabled);
+                },
+            );
+            output.textures_delta.clear();
+            click
+        };
+        frame(vec![], true);
+        for enabled in [false, true] {
+            for action in [
+                Navigation::Pack(0),
+                Navigation::Asset(0),
+                Navigation::Manage,
+                Navigation::Asset(1),
+                Navigation::Pack(1),
+                Navigation::Open,
+                Navigation::Up,
+            ] {
+                let pos = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(("placement-nav", action))))
+                    .unwrap()
+                    .center();
+                frame(vec![egui::Event::PointerMoved(pos)], enabled);
+                let button = |pressed| {
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }]
+                };
+                assert_eq!(frame(button(true), enabled), None);
+                assert_eq!(
+                    frame(button(false), enabled),
+                    (enabled || action == Navigation::Manage).then_some(action)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parcel_refresh_includes_the_rezzed_object_exactly_once() {
+        assert_eq!(
+            budget_lines(Some((340, 800)), Some(13), None),
+            ("340 (≈+13)".into(), "≈353 / 800".into())
+        );
+        assert_eq!(
+            budget_lines(Some((353, 800)), Some(13), Some((340, Some(13)))),
+            ("340 (+13)".into(), "353 / 800".into())
+        );
+        assert_eq!(
+            budget_lines(Some((353, 800)), Some(13), Some((340, None))),
+            ("340 (+…)".into(), "353 / 800".into())
+        );
+        assert_eq!(budget_lines(Some((340, 800)), None, None), ("340 (+—)".into(), "340 / 800".into()));
+        assert_eq!(budget_lines(None, Some(13), Some((340, Some(13)))), ("—".into(), "— / —".into()));
+    }
+}
+
+#[cfg(test)]
+#[path = "placer_manager_tests.rs"]
+mod manager_tests;

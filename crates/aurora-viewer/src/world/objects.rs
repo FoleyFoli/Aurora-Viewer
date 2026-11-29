@@ -162,6 +162,9 @@ pub struct Object {
     pub tex_anim: Option<TextureAnim>,
     pub tex_anim_clock: TexAnimClock,
     pub update_flags: u32,
+    /// The simulator sent its transient create-selected flag for this exact world UUID.
+    /// A second full update can clear it before the next input/render frame.
+    pub created_selected: Option<Instant>,
     pub owner_id: Uuid,
     pub tree_species: Option<u8>,
     pub render: RenderState,
@@ -285,6 +288,10 @@ impl Object {
     }
 
     pub fn from_update(region: RegionHandle, u: ObjectUpdate) -> Object {
+        Self::from_update_at(region, u, Instant::now())
+    }
+
+    fn from_update_at(region: RegionHandle, u: ObjectUpdate, received: Instant) -> Object {
         Object {
             key: ObjKey {
                 region,
@@ -322,6 +329,7 @@ impl Object {
                 phase: 0.0,
             },
             update_flags: u.update_flags,
+            created_selected: (u.update_flags & crate::build::FLAGS_CREATE_SELECTED != 0).then_some(received),
             owner_id: u.owner_id,
             tree_species: u.tree_species,
             render: RenderState {
@@ -362,7 +370,11 @@ impl Object {
         self.click_action = action;
     }
 
-    pub fn apply_full(&mut self, mut u: ObjectUpdate) {
+    pub fn apply_full(&mut self, u: ObjectUpdate) {
+        self.apply_full_at(u, Instant::now());
+    }
+
+    fn apply_full_at(&mut self, mut u: ObjectUpdate, received: Instant) {
         // Like LLViewerObject::processUpdateMessage
         // (indra/newview/llviewerobject.cpp), retain an existing flexi
         // parameter entry when a later full update omits it while the path
@@ -412,6 +424,12 @@ impl Object {
         self.prim_material = u.material;
         if u.extra.sculpt != self.extra.sculpt {
             self.shape_dirty = true;
+        }
+        if self.full_id != u.full_id {
+            self.created_selected = None;
+        }
+        if u.update_flags & crate::build::FLAGS_CREATE_SELECTED != 0 {
+            self.created_selected.get_or_insert(received);
         }
         self.full_id = u.full_id;
         self.parent_id = u.parent_id;
@@ -1015,6 +1033,12 @@ impl ObjectStore {
         }
     }
 
+    /// While a sent edit awaits its echo, an object's stored pose can still
+    /// contain the optimistic values retained by the edit renderer.
+    pub(crate) fn awaiting_transform(&self, key: ObjKey) -> bool {
+        self.sent_edits.awaiting(key)
+    }
+
     /// Our transform edits sent to `region` (MultipleObjectUpdate): their
     /// values wait for the report that answers them (edit_echo.rs). The
     /// prims of a stretched linkset are moved and scaled by the simulator
@@ -1362,7 +1386,7 @@ impl ObjectStore {
         } else {
             Quat::IDENTITY
         };
-        o.apply_full(u);
+        o.apply_full_at(u, received.unwrap_or(now));
         o.angular_rotation = angular_rotation;
         o.parent_region = region;
         if let Some(sent) = sent {
@@ -1746,7 +1770,7 @@ impl ObjectStore {
             self.touch(old);
             return old;
         }
-        let mut obj = Object::from_update(region, u);
+        let mut obj = Object::from_update_at(region, u, received.unwrap_or(now));
         if received.is_some() {
             obj.motion_time = self.report_clock(region, received);
         }
@@ -2214,6 +2238,25 @@ mod tests {
             particles: Default::default(),
             sound: Default::default(),
         }
+    }
+
+    #[test]
+    fn placer_create_selected_survives_the_next_packet_but_never_local_id_reuse() {
+        let mut created = update(19, aurora_prim::params::LL_PCODE_VOLUME, "");
+        created.update_flags = crate::build::FLAGS_CREATE_SELECTED;
+        let now = Instant::now();
+        let received = now - std::time::Duration::from_secs(1);
+        let mut store = ObjectStore::default();
+        let idx = store.upsert_at(42, created.clone(), Some(received), now);
+        let object = store.get_mut(idx).unwrap();
+        assert_eq!(object.created_selected, Some(received));
+        created.update_flags = 0;
+        object.apply_full(created.clone());
+        assert_eq!(object.update_flags, 0);
+        assert_eq!(object.created_selected, Some(received));
+        created.full_id = Uuid::new_v4();
+        object.apply_full(created);
+        assert_eq!(object.created_selected, None);
     }
 
     #[test]

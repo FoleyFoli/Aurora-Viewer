@@ -332,7 +332,7 @@ pub const LINKS_PER_REQUEST: usize = 100;
 
 /// The CreateInventory requests that link `links` into `parent`, in order,
 /// `LINKS_PER_REQUEST` at most each.
-fn link_operations(parent: Uuid, links: Vec<OutfitLink>) -> Vec<Operation> {
+pub(crate) fn link_operations(parent: Uuid, links: Vec<OutfitLink>) -> Vec<Operation> {
     let mut links = links.into_iter().peekable();
     let mut out = Vec::new();
     while links.peek().is_some() {

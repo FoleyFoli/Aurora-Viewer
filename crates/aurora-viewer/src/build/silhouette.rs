@@ -138,7 +138,10 @@ impl Cache {
                 continue; // sculpts and meshes: renderer wireframe (Scene::selection_wire)
             }
             let c = color(root);
-            let scale = world.visual_scale(idx).max(Vec3::splat(0.001));
+            let (pos, rot, scale) = scene
+                .group_outline_pose(idx, o.full_id)
+                .unwrap_or_else(|| (pos, rot, world.visual_scale(idx)));
+            let scale = scale.max(Vec3::splat(0.001));
             if let Some((center, r, half)) = o.is_tree().then(|| scene.plant_box(world, idx, pos, rot)).flatten() {
                 obb(p, center, r, half, c);
                 continue;

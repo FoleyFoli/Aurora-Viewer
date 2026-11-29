@@ -109,6 +109,34 @@ fn aurora_each_tool_opens_and_closes_its_own_window_alone() {
 }
 
 #[test]
+fn placer_is_a_main_build_mode_in_both_styles() {
+    for legacy in [true, false] {
+        let mut b = Bench::new(legacy);
+        b.key(Tool::ObjectPlacer);
+        assert!(b.tool.main_open && b.tool.tool_windows().is_empty());
+        assert_eq!(b.tool.main_tool(), Some(Tool::ObjectPlacer));
+        assert!(b.tool.lit(Some(Tool::ObjectPlacer)) && !b.tool.lit(Some(Tool::Create)));
+        b.key(Tool::Edit);
+        assert_eq!(b.tool.main_tool(), Some(Tool::Edit));
+        b.key(Tool::ObjectPlacer);
+        b.button(None);
+        assert!(!b.tool.open);
+    }
+    let mut b = Bench::new(false);
+    b.key(Tool::Create);
+    b.key(Tool::ObjectPlacer);
+    assert_eq!(b.tool.main_tool(), Some(Tool::ObjectPlacer));
+    assert_eq!(b.tool.tool_windows(), [Tool::Create]);
+    b.button(None);
+    assert!(b.tool.open && !b.tool.main_open);
+    assert_ne!(
+        b.tool.tool,
+        Tool::ObjectPlacer,
+        "closing only the main window still exits placement"
+    );
+}
+
+#[test]
 fn aurora_tool_windows_stay_open_together_and_the_last_one_holds_the_tool() {
     let mut b = Bench::new(false);
     b.button(None);

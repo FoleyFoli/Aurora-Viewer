@@ -26,6 +26,11 @@ pub enum Query {
         target: Uuid,
         ask: Option<PoseDialog>,
     },
+    /// A short, static navmesh confirmation at a candidate support surface.
+    NavPoint {
+        region: u64,
+        point: [f32; 3],
+    },
     Altitudes(Vec<Uuid>),
     ScriptInfo(Uuid),
     ObjectInfo(Uuid),
@@ -167,6 +172,7 @@ pub struct ObjectInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     Pose,
+    NavPoint(Option<[f32; 3]>),
     Altitudes(Vec<Altitude>),
     ScriptInfo(ScriptInfo),
     ObjectInfo(Box<ObjectInfo>),
@@ -180,6 +186,9 @@ impl Query {
                     && !target.is_nil()
                     && ask.as_ref().is_none_or(PoseDialog::valid)
                     && self.body(Uuid::nil()).len() <= MAX_BODY
+            }
+            Self::NavPoint { point: [x, y, z], .. } => {
+                (0.0..256.0).contains(x) && (0.0..256.0).contains(y) && z.is_finite() && z.abs() <= 65536.0
             }
             Self::Altitudes(ids) => {
                 !ids.is_empty()
@@ -196,6 +205,10 @@ impl Query {
                 Some(dialog) => format!("query|{token}|pose|ask,{request},{target},{}", dialog.encode()),
                 None => format!("query|{token}|pose|forget,{request},{target}"),
             },
+            Self::NavPoint { region, point: [x, y, z] } => {
+                let (rx, ry) = crate::types::handle_to_origin(*region);
+                format!("query|{token}|navpoint|{rx},{ry},{x:.4},{y:.4},{z:.4}")
+            }
             Self::Altitudes(ids) => format!(
                 "query|{token}|altitudes|{}",
                 ids.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",")
@@ -212,6 +225,14 @@ impl Query {
         let values = value.as_array()?;
         match self {
             Self::Pose { .. } => values.is_empty().then_some(Reply::Pose),
+            Self::NavPoint { point, .. } => {
+                if values.is_empty() {
+                    return Some(Reply::NavPoint(None));
+                }
+                let hit: [f32; 3] = serde_json::from_value(value).ok()?;
+                let distance_sq: f32 = hit.iter().zip(point).map(|(v, p)| (v - p).powi(2)).sum();
+                (distance_sq <= 0.71_f32.powi(2)).then_some(Reply::NavPoint(Some(hit)))
+            }
             Self::Altitudes(requested) => {
                 if values.len() > requested.len() * 2 || values.len() % 2 != 0 {
                     return None;
@@ -358,6 +379,25 @@ mod tests {
     }
     fn dialog(question: &str) -> PoseDialog {
         PoseDialog::new(question, "Yes", "No", "You can stop at any time.", "Stop", "Posing stopped.")
+    }
+    #[test]
+    fn placer_navpoint_limits_region_and_distance() {
+        let query = Query::NavPoint {
+            region: crate::types::origin_to_handle(256, 512),
+            point: [18.0, 25.0, 30.0],
+        };
+        assert!(query.body(id(1)).ends_with("navpoint|256,512,18.0000,25.0000,30.0000"));
+        assert_eq!(query.decode(b"[]"), Some(Reply::NavPoint(None)));
+        assert_eq!(query.decode(b"[18.2,25,30]"), Some(Reply::NavPoint(Some([18.2, 25.0, 30.0]))));
+        assert!(query.decode(b"[18,25,32]").is_none());
+        assert!(query.decode(b"[18,25]").is_none());
+        assert!(
+            !Query::NavPoint {
+                region: 0,
+                point: [256.0, 1.0, 5.0]
+            }
+            .valid()
+        );
     }
     #[test]
     fn a_pose_ask_carries_the_dialog_texts_and_fits_the_bridge() {

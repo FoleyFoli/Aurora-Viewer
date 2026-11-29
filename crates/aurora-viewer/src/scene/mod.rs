@@ -361,6 +361,8 @@ pub struct FaceDraw {
     /// size follows this face even though the generated normal is local.
     pub bump_height_source: Uuid,
     pub te_alpha: f32,
+    /// Alpha cutoff of the draw record after material and local overrides.
+    pub alpha_cutoff: f32,
     pub pbr_alpha: Option<u8>, // 0 opaque, 1 blend, 2 mask
     /// Legacy material alpha mode (`legacy_mat::alpha_mode`).
     pub legacy_alpha: Option<u8>,
@@ -870,6 +872,76 @@ pub struct AvatarSample {
     pub animations_max: usize,
 }
 
+/// Local drawing pose of the real world copy held by Asset Placement.
+#[derive(Clone, Copy, PartialEq)]
+struct PlacementPose {
+    id: Uuid,
+    index: usize,
+    position: Vec3,
+    rotation: Quat,
+    scale: Vec3,
+}
+
+#[derive(Default)]
+struct PlacementPoses {
+    active: Option<PlacementPose>,
+    // Per-prim matrices include scaled child positions. Reuse both maps between frames.
+    group: HashMap<usize, (Mat4, PlacementPose)>,
+    group_next: HashMap<usize, (Mat4, PlacementPose)>,
+    group_revision: Option<u64>,
+    group_released: HashMap<usize, (PlacementPose, u32, Instant)>,
+    // A uniquely attributed creation can arrive before its transform is ready.
+    waiting_root: Option<Uuid>,
+    waiting_changed: bool,
+    // Several placed objects can still be waiting for the final simulator echo.
+    released: HashMap<usize, (PlacementPose, Instant)>,
+}
+
+impl PlacementPoses {
+    fn waiting_for_pose(&self, world: &World, index: usize) -> bool {
+        self.waiting_root.is_some_and(|id| {
+            world
+                .objects
+                .get(crate::build::root_of(world, index))
+                .is_some_and(|root| root.full_id == id)
+        })
+    }
+
+    fn scale(&self, index: usize, id: Uuid) -> Option<Vec3> {
+        self.active
+            .filter(|pose| pose.id == id)
+            .or_else(|| self.group.get(&index).map(|(_, pose)| *pose).filter(|p| p.id == id))
+            .or_else(|| self.group_released.get(&index).map(|(pose, _, _)| *pose).filter(|p| p.id == id))
+            .or_else(|| self.released.get(&index).map(|(pose, _)| *pose).filter(|pose| pose.id == id))
+            .map(|pose| pose.scale)
+    }
+}
+
+impl PlacementPose {
+    fn from_target(world: &World, index: usize, matrix: Mat4) -> Option<Self> {
+        let object = world.objects.get(index)?;
+        if object.parent_id != 0 {
+            return None;
+        }
+        Self::from_group(world, index, object.full_id, matrix)
+    }
+
+    fn from_group(world: &World, index: usize, id: Uuid, matrix: Mat4) -> Option<Self> {
+        let object = world.objects.get(index)?;
+        if object.full_id != id || object.is_avatar() || !matrix.is_finite() || matrix.determinant().abs() < 1e-10 {
+            return None;
+        }
+        let (scale, rotation, position) = matrix.to_scale_rotation_translation();
+        Some(Self {
+            id: object.full_id,
+            index,
+            position,
+            rotation,
+            scale,
+        })
+    }
+}
+
 pub struct Scene {
     /// Aurora Weather: the lying snow's detail texture.
     pub snow_detail: snow_detail::SnowDetail,
@@ -984,6 +1056,7 @@ pub struct Scene {
     sets: SyncSets,
     /// Transforms placed this frame (parents of the next levels).
     xf_cache: XfCache,
+    placement: PlacementPoses,
     /// Anchors of what the GPU places (worn objects, rigged meshes), and
     /// the joint boxes of the rigged geometries it poses.
     anchors: anchors::Anchors,
@@ -1871,6 +1944,7 @@ impl Scene {
             rlva_silhouettes: Default::default(),
             sets: SyncSets::default(),
             xf_cache: XfCache::default(),
+            placement: PlacementPoses::default(),
             anchors: Default::default(),
             joint_boxes: Default::default(),
             posed_slots: Vec::new(),
@@ -3057,11 +3131,15 @@ impl Scene {
         let iso = &world.photo_isolation;
         let types = self.hidden_types;
         // (hidden, unseen); a HUD is no rendering type: it stays
+        let waiting_changed = std::mem::take(&mut self.placement.waiting_changed);
         let preview = world.ao_preview().is_some();
         let left_out = |idx: usize, hud: bool| {
             // the AO preview's skeleton (world/ao_preview.rs): posed for the
             // preview's stage, drawn nowhere
-            if (!hud && types.hides_object(world, idx)) || (preview && world.on_ao_preview(idx)) {
+            if self.placement.waiting_for_pose(world, idx)
+                || (!hud && types.hides_object(world, idx))
+                || (preview && world.on_ao_preview(idx))
+            {
                 return (true, false);
             }
             match isolate::object_view(world, idx) {
@@ -3091,7 +3169,13 @@ impl Scene {
                     renderer.cull.objects.set(idx, g.cull_object(idx));
                 }
             }
-        } else if iso.hides() || types.any_object() || world.avatar_studio || preview {
+        } else if waiting_changed
+            || self.placement.waiting_root.is_some()
+            || iso.hides()
+            || types.any_object()
+            || world.avatar_studio
+            || preview
+        {
             for &idx in synced {
                 if let Some(g) = self.gpu.get_mut(idx) {
                     (g.hidden, g.unseen) = left_out(idx, g.hud);
@@ -3221,6 +3305,168 @@ impl Scene {
             distance_squared: distance * distance,
             visible: !gpu.hidden && !gpu.parcel_hidden && visible,
         })
+    }
+
+    fn cache_asset_placement_pose(&mut self, world: &World) {
+        for pose in self.placement.released.values().map(|(pose, _)| *pose).chain(self.placement.active) {
+            if world
+                .objects
+                .get(pose.index)
+                .is_some_and(|o| o.full_id == pose.id && o.parent_id == 0)
+            {
+                self.xf_cache.set(pose.index, (pose.position, pose.rotation, false));
+            }
+        }
+        for pose in self
+            .placement
+            .group_released
+            .values()
+            .map(|(pose, _, _)| pose)
+            .chain(self.placement.group.values().map(|(_, pose)| pose))
+        {
+            if world.objects.get(pose.index).is_some_and(|o| o.full_id == pose.id) {
+                self.xf_cache.set(pose.index, (pose.position, pose.rotation, false));
+            }
+        }
+    }
+
+    pub(crate) fn group_outline_pose(&self, index: usize, id: Uuid) -> Option<(Vec3, Quat, Vec3)> {
+        self.placement
+            .group
+            .get(&index)
+            .map(|(_, p)| p)
+            .or_else(|| self.placement.group_released.get(&index).map(|(p, _, _)| p))
+            .filter(|p| p.id == id)
+            .map(|p| (p.position, p.rotation, p.scale))
+    }
+
+    /// Mirror the selected geometry locally during a drag. Cancellation restores the
+    /// simulator pose immediately. Only a committed transform bridges its return trip.
+    pub(crate) fn set_group_placement_poses(
+        &mut self,
+        world: &World,
+        revision: u64,
+        targets: &[(usize, Uuid, Mat4)],
+        committed: &[(usize, Uuid, Mat4)],
+        now: Instant,
+    ) {
+        if self.placement.group_revision == Some(revision) && committed.is_empty() && self.placement.group_released.is_empty() {
+            return;
+        }
+        let state = &mut self.placement;
+        for &(index, id, matrix) in committed {
+            if let Some(pose) = PlacementPose::from_group(world, index, id, matrix)
+                && let Some(object) = world.objects.get(index)
+            {
+                state
+                    .group_released
+                    .insert(index, (pose, object.parent_id, now + std::time::Duration::from_secs(2)));
+                self.sets.placement_changed.push(index);
+            }
+        }
+        if state.group_revision != Some(revision) {
+            state.group_revision = Some(revision);
+            for &(index, id, matrix) in targets {
+                let old = state.group.remove(&index);
+                let entry = match old {
+                    Some((last, pose)) if last == matrix && pose.id == id => (last, pose),
+                    _ => {
+                        self.sets.placement_changed.push(index);
+                        let Some(pose) = PlacementPose::from_group(world, index, id, matrix) else {
+                            continue;
+                        };
+                        (matrix, pose)
+                    }
+                };
+                state.group_next.insert(index, entry);
+            }
+            self.sets.placement_changed.extend(state.group.drain().map(|(i, _)| i));
+            std::mem::swap(&mut state.group_next, &mut state.group);
+        }
+        state.group_released.retain(|index, (pose, parent, until)| {
+            let waiting = now < *until
+                && !state.group.contains_key(index)
+                && world.objects.get(*index).is_some_and(|o| {
+                    o.full_id == pose.id
+                        && o.parent_id == *parent
+                        && Self::object_transform(world, *index, now, 0).is_some_and(|(p, r, _)| {
+                            !p.abs_diff_eq(pose.position, 0.001)
+                                || r.angle_between(pose.rotation).abs() > 0.001
+                                || !o.visual_scale_at(now).abs_diff_eq(pose.scale, 0.001)
+                        })
+                });
+            if !waiting {
+                self.sets.placement_changed.push(*index);
+            }
+            waiting
+        });
+    }
+
+    /// Hold a newly arrived root and its children out of the draw lists until
+    /// the first placement pose is available. Normal render-type and photo
+    /// visibility still apply when they become visible.
+    pub(crate) fn wait_for_placement_pose(&mut self, world: &World, root: Option<Uuid>) {
+        if self.placement.waiting_root == root {
+            return;
+        }
+        for id in self.placement.waiting_root.into_iter().chain(root) {
+            if let Some(index) = world.objects.index_of_uuid(&id) {
+                self.sets.placement_changed.push(index);
+            }
+        }
+        self.placement.waiting_root = root;
+        self.placement.waiting_changed = true;
+    }
+
+    /// Keep the actual clicked transform visible until the simulator's rendered
+    /// pose catches up. More than one placed root can be awaiting that echo.
+    pub(crate) fn retain_committed_placement_pose(&mut self, world: &World, index: usize, matrix: Mat4, now: Instant) {
+        if let Some(pose) = PlacementPose::from_target(world, index, matrix) {
+            self.placement
+                .released
+                .insert(index, (pose, now + std::time::Duration::from_secs(5)));
+            self.sets.placement_changed.push(index);
+        }
+    }
+
+    /// Update only the existing root's draw transform. Linked prim positions
+    /// are composed through the normal per-frame parent cache. Server state
+    /// remains the source of truth for permissions, parcel accounting and rez.
+    pub(crate) fn set_asset_placement_pose(&mut self, world: &World, target: Option<(usize, Mat4)>, now: Instant) {
+        let next = target.and_then(|(index, matrix)| PlacementPose::from_target(world, index, matrix));
+        if let Some(old) = self.placement.active
+            && next.is_none_or(|p| p.id != old.id)
+        {
+            // Cancellation briefly bridges the normal derez. A commit may
+            // already have supplied a more recent pose than the last frame.
+            self.placement
+                .released
+                .entry(old.index)
+                .or_insert((old, now + std::time::Duration::from_millis(600)));
+        }
+        self.placement.released.retain(|index, (old, deadline)| {
+            let waiting = now < *deadline
+                && next.is_none_or(|p| p.id != old.id)
+                && world.objects.get(*index).is_some_and(|o| {
+                    o.full_id == old.id
+                        && o.parent_id == 0
+                        && Self::object_transform(world, *index, now, 0).is_some_and(|(pos, rot, _)| {
+                            !pos.abs_diff_eq(old.position, 0.001)
+                                || rot.angle_between(old.rotation).abs() > 0.001
+                                || !o.visual_scale_at(now).abs_diff_eq(old.scale, 0.001)
+                        })
+                });
+            if !waiting {
+                self.sets.placement_changed.push(*index);
+            }
+            waiting
+        });
+        if self.placement.active != next {
+            if let Some(p) = next {
+                self.sets.placement_changed.push(p.index);
+            }
+            self.placement.active = next;
+        }
     }
 
     /// Bring GPU records up to date, visiting only the objects that need it
@@ -3400,10 +3646,11 @@ impl Scene {
         let t_part = self.parts.lap(Part::SyncList, t0);
         step(&mut slow, "list");
 
-        // (the animated objects' boxes first: their rigged meshes' level)
+        self.xf_cache.next_frame(n);
+        self.cache_asset_placement_pose(world);
+        // Animated bounds use the same root pose as the draw records for this frame.
         self.update_anim_boxes(world, now);
         // placement in parallel, one level of the parent chains at a time
-        self.xf_cache.next_frame(n);
         let mut plans: Vec<(usize, Plan)> = Vec::with_capacity(list.items.len());
         for level in list.levels() {
             // (a few objects, as the avatars' level: this thread alone)
@@ -4055,14 +4302,21 @@ impl Scene {
             g.parcel_hidden = false;
         }
         self.note_light(world, idx);
-        let Some((pos, rot, hud)) = xf.or_else(|| Self::object_transform_in(world, idx, now, 0, Some(&self.xf_cache))) else {
+        let Some((pos, rot, hud)) = xf
+            .or_else(|| self.xf_cache.get(idx))
+            .or_else(|| Self::object_transform_in(world, idx, now, 0, Some(&self.xf_cache)))
+        else {
             return;
         };
         let Some(o) = world.objects.get(idx) else {
             return;
         };
         let is_avatar = o.is_avatar();
-        let scale = o.visual_scale_at(now).max(Vec3::splat(0.001));
+        let scale = self
+            .placement
+            .scale(idx, o.full_id)
+            .unwrap_or_else(|| o.visual_scale_at(now))
+            .max(Vec3::splat(0.001));
         let radius = (scale * 0.5).length().max(0.05);
 
         // ---- avatar
@@ -4707,6 +4961,7 @@ impl Scene {
                 aux_tex,
                 bump_height_source,
                 te_alpha: if invisible { 0.0 } else { rec.base_color[3] },
+                alpha_cutoff: rec.params[3],
                 pbr_alpha,
                 legacy_alpha,
                 legacy_glare,
@@ -5120,6 +5375,7 @@ impl Scene {
                     aux_tex: [Uuid::nil(); 3],
                     bump_height_source: Uuid::nil(),
                     te_alpha: if hidden { 0.0 } else { 1.0 },
+                    alpha_cutoff: rec.params[3],
                     pbr_alpha: None,
                     legacy_alpha: None,
                     legacy_glare: false,
@@ -8429,6 +8685,112 @@ mod tests {
     }
 
     #[test]
+    fn placer_draws_new_cursor_pose_between_network_updates_and_releases_it() {
+        let (mut world, mut scene, root, child) = picking::tests::indexed_scene_with_two_objects();
+        let id = world.objects.get(root).unwrap().key.local_id;
+        let root_before = world.objects.get(root).unwrap().position;
+        let child_id = world.objects.get(child).unwrap().full_id;
+        let (region, mut prim) = crate::demo::action_events()
+            .into_iter()
+            .find_map(|event| match event {
+                aurora_net::NetEvent::ObjectUpdates { handle, objects } => {
+                    objects.into_iter().find(|o| o.full_id == child_id).map(|o| (handle, o))
+                }
+                _ => None,
+            })
+            .unwrap();
+        prim.parent_id = id;
+        prim.position = Vec3::X;
+        prim.rotation = Quat::IDENTITY;
+        assert_eq!(world.objects.upsert(region, prim), child);
+        assert!(world.objects.subtree(root).contains(&child));
+        let root_uuid = world.objects.get(root).unwrap().full_id;
+        scene.wait_for_placement_pose(&world, Some(root_uuid));
+        assert!(scene.placement.waiting_for_pose(&world, root));
+        assert!(scene.placement.waiting_for_pose(&world, child));
+        scene.wait_for_placement_pose(&world, None);
+        assert!(!scene.placement.waiting_for_pose(&world, child));
+        let now = Instant::now();
+        let angles = Quat::from_rotation_z(0.5);
+        let at = Vec3::new(12., 15., 25.);
+        for pos in [at, at + Vec3::Y * 0.25] {
+            scene.set_asset_placement_pose(
+                &world,
+                Some((root, Mat4::from_scale_rotation_translation(Vec3::ONE, angles, pos))),
+                now,
+            );
+            scene.xf_cache.next_frame(world.objects.slots.len());
+            scene.cache_asset_placement_pose(&world);
+            let drawn = Scene::object_transform_in(&world, child, now, 0, Some(&scene.xf_cache)).unwrap();
+            assert!(drawn.0.abs_diff_eq(pos + angles * Vec3::X, 0.001));
+            assert_eq!(world.objects.get(root).unwrap().position, root_before);
+        }
+        scene.set_asset_placement_pose(&world, None, now);
+        assert!(scene.placement.released.contains_key(&root));
+        scene.set_asset_placement_pose(&world, None, now + std::time::Duration::from_secs(1));
+        assert!(scene.placement.released.is_empty() && scene.placement.active.is_none());
+    }
+
+    #[test]
+    fn placement_group_draws_scaled_children_locally_and_releases_the_confirmed_poses() {
+        let (mut world, mut scene, root, child) = picking::tests::indexed_scene_with_two_objects();
+        let original = world.objects.get(root).unwrap().position;
+        let parent = world.objects.get(root).unwrap().key.local_id;
+        let p = world.objects.get(child).unwrap();
+        let mut part = crate::build::replace::demo_update(p);
+        part.parent_id = parent;
+        part.position = Vec3::X;
+        world.objects.upsert(p.key.region, part);
+        let now = Instant::now();
+        let turn = Quat::from_rotation_z(0.7);
+        let at = Vec3::new(18., 12., 20.);
+        let poses = [(root, at), (child, at + turn * (Vec3::X * 2.))].map(|(idx, p)| {
+            (
+                idx,
+                world.objects.get(idx).unwrap().full_id,
+                Mat4::from_scale_rotation_translation(Vec3::splat(2.), turn, p),
+            )
+        });
+        scene.set_group_placement_poses(&world, 1, &poses, &[], now);
+        scene.xf_cache.next_frame(world.objects.slots.len());
+        scene.cache_asset_placement_pose(&world);
+        for &(idx, id, m) in &poses {
+            let drawn = Scene::object_transform_in(&world, idx, now, 0, Some(&scene.xf_cache)).unwrap();
+            assert!(drawn.0.abs_diff_eq(m.w_axis.truncate(), 0.001));
+            assert!(scene.placement.scale(idx, id).unwrap().abs_diff_eq(Vec3::splat(2.), 0.001));
+        }
+        assert_eq!(world.objects.get(root).unwrap().position, original);
+        scene.sets.placement_changed.clear();
+        scene.set_group_placement_poses(&world, 1, &poses, &[], now);
+        assert!(scene.sets.placement_changed.is_empty());
+        scene.set_group_placement_poses(&world, 2, &[], &[], now);
+        assert!(scene.placement.group.is_empty() && scene.placement.group_released.is_empty());
+        scene.set_group_placement_poses(&world, 3, &poses, &[], now);
+        scene.set_group_placement_poses(&world, 4, &[], &poses, now);
+        assert_eq!(scene.placement.group_released.len(), 2);
+        scene.set_group_placement_poses(&world, 4, &[], &[], now + std::time::Duration::from_secs(3));
+        assert!(scene.placement.group_released.is_empty());
+    }
+
+    #[test]
+    fn placer_commit_uses_last_edit_and_preserves_other_pending_poses() {
+        let (world, mut scene, first, second) = picking::tests::indexed_scene_with_two_objects();
+        let now = Instant::now();
+        let final_pose = Mat4::from_scale_rotation_translation(Vec3::splat(1.07), Quat::from_rotation_z(0.8), Vec3::new(11., 12., 14.));
+        scene.set_asset_placement_pose(&world, Some((first, Mat4::IDENTITY)), now);
+        scene.retain_committed_placement_pose(&world, first, final_pose, now);
+        scene.set_asset_placement_pose(&world, None, now);
+        scene.retain_committed_placement_pose(&world, second, final_pose, now);
+        scene.set_asset_placement_pose(&world, None, now + std::time::Duration::from_secs(2));
+        assert_eq!(scene.placement.released.len(), 2);
+        let (first_pose, _) = scene.placement.released[&first];
+        assert!(first_pose.scale.abs_diff_eq(Vec3::splat(1.07), 0.001));
+        assert!(first_pose.position.abs_diff_eq(final_pose.w_axis.truncate(), 0.001));
+        scene.set_asset_placement_pose(&world, None, now + std::time::Duration::from_secs(6));
+        assert!(scene.placement.released.is_empty());
+    }
+
+    #[test]
     fn cached_parent_transforms_give_the_same_placement() {
         let (world, [avatar, hat, child]) = posed_attachment();
         let now = Instant::now();
@@ -8506,6 +8868,7 @@ mod tests {
             aux_tex: [Uuid::nil(); 3],
             bump_height_source: Uuid::nil(),
             te_alpha: 1.0,
+            alpha_cutoff: 0.33,
             pbr_alpha: None,
             legacy_alpha: None,
             legacy_glare: false,

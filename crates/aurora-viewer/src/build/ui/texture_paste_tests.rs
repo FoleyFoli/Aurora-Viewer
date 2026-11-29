@@ -93,6 +93,7 @@ impl Fixture {
         let sel = selected(&self.tool, &self.world);
         assert!(copy_allowed(&self.tool, &self.world, &sel));
         let env = Env {
+            icons: &Default::default(),
             images: &Default::default(),
             media: &mut self.media,
             scene: &mut self.scene,
@@ -110,6 +111,7 @@ impl Fixture {
         self.tool.out.clear();
         let sel = selected(&self.tool, &self.world);
         let env = Env {
+            icons: &Default::default(),
             images: &Default::default(),
             media: &mut self.media,
             scene: &mut self.scene,

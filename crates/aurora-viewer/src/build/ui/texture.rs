@@ -1630,6 +1630,7 @@ mod empty_map_tests {
         let mut scene = crate::scene::Scene::new(std::env::temp_dir(), world.avatar_lib.clone());
         let mut media = Default::default();
         let mut env = Env {
+            icons: &Default::default(),
             images: &Default::default(),
             media: &mut media,
             scene: &mut scene,
@@ -2265,6 +2266,7 @@ mod local_alpha_tests {
         let mut media = crate::media::MediaManager::default();
         let mut lines = false;
         let env = Env {
+            icons: &Default::default(),
             images: &images,
             media: &mut media,
             scene: &mut scene,

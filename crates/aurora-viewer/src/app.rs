@@ -30,6 +30,7 @@ mod ao;
 mod ao_preview;
 mod app_links;
 mod area_search;
+mod asset_placement;
 mod attention;
 mod audio_mute;
 mod avatar_render_settings;
@@ -70,6 +71,7 @@ mod dev_toolbox;
 mod folders;
 mod hover_pick;
 mod legacy_lists;
+mod placement_input;
 mod texture_picker;
 mod typing_pointer;
 use folders::bind_chat_log_folder;
@@ -113,7 +115,7 @@ mod inspect;
 mod interest_list;
 mod interface_notice;
 mod inventory;
-mod inventory_drag;
+pub(crate) mod inventory_drag;
 mod inventory_hover;
 mod inventory_thumbnail;
 mod joystick;
@@ -615,6 +617,8 @@ pub struct App {
     sent_fov: f32,
     /// The system cursor hidden and locked by mouselook or a camera drag.
     cursor_hold: cursor_hold::CursorHold,
+    placement_input: placement_input::PlacementInput,
+    placement_menu_input: context_menu::PlacementMenuInput,
     /// Alt held in mouselook: the cursor given back, the view still.
     alt_cursor: cursor_hold::AltCursor,
     /// The pointer hidden while a text field takes typing (#3211).
@@ -781,6 +785,8 @@ pub struct App {
     empty_lists: DrawLists,
     quit_at: Option<Instant>,
     exit_prompt: ui::exit::ExitPrompt,
+    placement_io: asset_placement::PlacementIo,
+    placement_pointer_inside: bool,
     /// The spinning cat behind the Konami code (`crate::oiia`).
     oiia: crate::oiia::Oiia,
     /// saves the window layout shortly after it changes (ui/layout.rs)
@@ -1490,6 +1496,22 @@ fn fullscreen_shortcut(
         && !altgr_text
 }
 
+fn placer_picker_keeps_key(code: KeyCode, logical: &winit::keyboard::Key, mods: Mods, tree: bool, foremost: bool) -> bool {
+    if mods.alt || mods.shift {
+        return false;
+    }
+    if mods.ctrl {
+        return tree
+            && matches!(logical, winit::keyboard::Key::Character(text)
+            if ["c", "x", "v"].iter().any(|key| text.eq_ignore_ascii_case(key)));
+    }
+    match code {
+        KeyCode::Delete | KeyCode::Escape => tree || foremost,
+        KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::F2 | KeyCode::Enter => tree,
+        _ => false,
+    }
+}
+
 /// The shortcut wins over the focused widget, so egui must not also treat
 /// the key as editing. Find, the script editor and a document save still
 /// own their chords (the checks in the key handler).
@@ -2125,6 +2147,8 @@ impl App {
             right_drag: false,
             sent_fov: crate::camera::DEFAULT_FOV,
             cursor_hold: Default::default(),
+            placement_input: Default::default(),
+            placement_menu_input: Default::default(),
             alt_cursor: Default::default(),
             typing_pointer: Default::default(),
             numeric_drag: Default::default(),
@@ -2208,6 +2232,8 @@ impl App {
             empty_lists: DrawLists::default(),
             quit_at: None,
             exit_prompt: Default::default(),
+            placement_io: Default::default(),
+            placement_pointer_inside: false,
             oiia: Default::default(),
             layout_autosave: Default::default(),
             loading_stage: String::new(),
@@ -2594,7 +2620,11 @@ impl App {
         self.send_from(cmd, uuid::Uuid::nil());
     }
 
-    fn send_from(&mut self, mut cmd: NetCommand, actor: uuid::Uuid) {
+    fn send_from(&mut self, cmd: NetCommand, actor: uuid::Uuid) {
+        self.send_placement_routed(cmd, actor, false);
+    }
+
+    fn send_placement_routed(&mut self, mut cmd: NetCommand, actor: uuid::Uuid, released: bool) {
         // a link's original confirmed gone is not read again this session,
         // one given up after its attempts only after its pause
         // (`Inventory::drop_broken`): on a huge inventory, hundreds of dead
@@ -2686,6 +2716,9 @@ impl App {
         if let NetCommand::Build(aurora_net::build::BuildCmd::Transform { handle, updates }) = &cmd {
             self.world.objects.note_sent_transforms(*handle, updates, Instant::now());
         }
+        let Some(mut cmd) = self.placement_route(cmd, actor, released) else {
+            return;
+        };
         self.world.rlva_note_sent(&mut cmd, actor, Instant::now());
         self.world.rlva_filter_lure(&mut cmd);
         let cmd = if let NetCommand::Chat {
@@ -3798,6 +3831,14 @@ impl App {
     }
 
     fn back_to_login(&mut self, error: Option<String>) {
+        if self.build.placer_cleanup_pending() {
+            log::warn!(
+                "session ended before staged asset cleanup was confirmed; last known root {:?}",
+                self.build.staged_placer_root()
+            );
+        }
+        self.placement_io = Default::default();
+        self.build.object_placer = Default::default();
         // FSFloaterPoseStand::onClose for the departing account: its AO back on
         // before the settings are saved and the account state replaced
         self.close_pose_stand();
@@ -4061,6 +4102,16 @@ impl App {
             return;
         }
         if let NetEvent::BridgeQueryReply { request, result } = ev {
+            if let Some(region) = self.world.main_region {
+                match &result {
+                    Ok(aurora_net::bridge::query::Reply::NavPoint(point)) => {
+                        self.build.on_placer_navpoint(region, request, point.map(glam::Vec3::from_array));
+                        return;
+                    }
+                    Err(_) => self.build.on_placer_navpoint(region, request, None),
+                    _ => {}
+                }
+            }
             let _ = self.sync_bridge_queries();
             if self.bridge_services.owns(request) {
                 let error = result.as_ref().err().map(String::as_str);
@@ -4312,6 +4363,15 @@ impl App {
             return;
         }
         if let NetEvent::InventoryEdited { request, result } = ev {
+            if self
+                .build
+                .object_placer
+                .sources
+                .finish_write(request, result.as_ref().ok().map(|reply| &reply.created))
+                && let Err(reason) = &result
+            {
+                self.build.status.clone_from(reason);
+            }
             if self.toolbar_ui.notecards.removed(request, &result) {
                 if let Ok(reply) = result {
                     self.world.inventory.remove(&reply.removed);
@@ -4779,9 +4839,11 @@ impl App {
                     Default::default()
                 } else {
                     let grid = crate::world::chat_log::grid_name(&self.settings.grid, &self.settings.custom_login_uri, false);
-                    crate::world::parcel_env::Saves::load(
-                        crate::settings::account_dir(&l.agent_id).join(crate::world::parcel_env::file_name(&grid)),
-                    )
+                    let account_dir = crate::settings::account_dir(&l.agent_id);
+                    self.build
+                        .object_placer
+                        .load_account_offsets(l.agent_id, account_dir.clone(), &grid);
+                    crate::world::parcel_env::Saves::load(account_dir.join(crate::world::parcel_env::file_name(&grid)))
                 };
                 // the saved smart searches of the inventory; the demo keeps
                 // them in memory
@@ -4917,6 +4979,10 @@ impl App {
                 self.restore_local_environment();
             }
             NetEvent::TeleportLocal { .. } | NetEvent::TeleportStarted { .. } => {
+                // Server-initiated travel can precede the viewer's own command.
+                if self.build.placer_cleanup_pending() {
+                    self.leave_placement();
+                }
                 self.vr_rebase_after_travel();
             }
             NetEvent::TeleportFinished { .. } => {
@@ -5198,6 +5264,10 @@ impl App {
 
     /// Mouse motion: mouselook, camera drags (steering, Alt), right drag orbit.
     fn camera_mouse_delta(&mut self, dx: f32, dy: f32) {
+        self.camera_mouse_delta_with_chord(dx, dy, [self.mouse_alt_ctrl().1, self.shift]);
+    }
+
+    fn camera_mouse_delta_with_chord(&mut self, dx: f32, dy: f32, [ctrl, shift]: [bool; 2]) {
         if self.studio_transition.busy() {
             return;
         }
@@ -5236,7 +5306,7 @@ impl App {
         }
         if self.clicks.waiting() {
             // behind the click that will say what this motion drags
-            self.clicks.hold(click_pick::Held::Motion(dx, dy));
+            self.clicks.hold(click_pick::Held::Motion(dx, dy, [ctrl, shift]));
             return;
         }
         if self.hud_drag.is_some() {
@@ -5256,8 +5326,7 @@ impl App {
         } else if self.mouse_mode != MouseMode::None {
             // LLToolCamera: steering is the zoom tool on our avatar; the
             // modifiers held now choose the drag (AltGr: Ctrl + Alt)
-            let (_, ctrl) = self.mouse_alt_ctrl();
-            let focus_tool = self.build.open && self.build.tool == crate::build::Tool::Focus && !ctrl && !self.shift;
+            let focus_tool = self.build.open && self.build.tool == crate::build::Tool::Focus && !ctrl && !shift;
             let width = self.gfx.as_ref().map(|g| g.renderer.size().0 as f32).unwrap_or(1280.0);
             if self.mouse_mode == MouseMode::AvatarKeepOrbit {
                 self.camera.avatar_keep_orbit_drag(dx, dy, width, &mut self.world.agent);
@@ -5269,7 +5338,7 @@ impl App {
                         crate::build::FocusMode::Orbit => crate::camera::ToolMode::Orbit,
                         crate::build::FocusMode::Pan => crate::camera::ToolMode::Pan,
                     },
-                    _ => crate::camera::ToolMode::from_mods(ctrl, self.shift),
+                    _ => crate::camera::ToolMode::from_mods(ctrl, shift),
                 };
                 self.camera.drag(mode, dx, dy, width, &mut self.world.agent);
             }
@@ -6289,19 +6358,33 @@ impl App {
             // Alt+click (LLToolCamera): lock the camera on the clicked point
             // (our avatar too, to look at a part of it closely); keep holding
             // to zoom, Ctrl to orbit, Ctrl+Shift to pan
-            if let (Some(p), Some(ray)) = (hit, ray) {
+            if let (Some(point), Some(ray)) = (hit, picked.drawn.ray.or(ray)) {
+                let record = |d: aurora_render::DrawnFace| self.scene.record_object(d.record).map(|(idx, _)| idx);
                 let idx = match picked.drawn.blend.or(picked.drawn.opaque) {
-                    // Terrain has no object: do not bind the camera to an
-                    // invisible prim whose box happens to enclose its point.
-                    Some(d) => self.scene.record_object(d.record).map(|(idx, _)| idx),
+                    // A terrain draw has no object to track.
+                    Some(d) => record(d),
                     None if on_avatar => own_idx,
-                    None => self.scene.interaction_at(&self.world, p, now, self.build.open),
+                    None => self.scene.interaction_at(&self.world, point, now, self.build.open),
                 };
-                let object = idx.and_then(|i| crate::camera::pick_focus_object(&self.world, i, now));
-                self.camera.alt_focus(p, object, ray, &mut self.world.agent, &self.settings.camera);
-                self.camera.begin_drag(false);
-                self.mouse_mode = MouseMode::FocusOrbit;
-                self.hold_focus_cursor();
+                let preview = self.build.staged_placer_root().and_then(|id| self.world.objects.index_of_uuid(&id));
+                let focus = match preview {
+                    Some(root) if picked.depth_only() || idx.is_some_and(|i| self.world.objects.linkset_root(i) == root) => {
+                        let opaque = picked.drawn.opaque.map(|d| (d.point, record(d)));
+                        self.scene
+                            .camera_behind_placement(&self.world, ray, self.settings.draw_distance, root, opaque)
+                    }
+                    // Existing pieces can be inspected while carried. Focus
+                    // on the clicked world point as their placement continues.
+                    _ => Some((point, idx.filter(|i| !self.moving_placement_member(*i)))),
+                };
+                if let Some((point, idx)) = focus {
+                    let object = idx.and_then(|i| crate::camera::pick_focus_object(&self.world, i, now));
+                    self.camera
+                        .alt_focus(point, object, ray, &mut self.world.agent, &self.settings.camera);
+                    self.camera.begin_drag(false);
+                    self.mouse_mode = MouseMode::FocusOrbit;
+                    self.hold_focus_cursor();
+                }
             }
         } else if let (Some(p), Some(ray)) = (avatar_hit, ray) {
             // a press on our own plate: its click action waits for a
@@ -7598,6 +7681,7 @@ impl App {
             self.gpu_stall.close = true;
             return;
         }
+        self.build.object_placer.blur();
         self.exit_prompt.request();
         self.down.clear();
         self.right_drag = false;
@@ -7672,7 +7756,7 @@ impl App {
             self.record_inventory_logout();
             self.want_scene_capture = true;
             self.release_bridge();
-            self.net.send(NetCommand::Logout);
+            self.logout_after_placement();
         }
     }
 
@@ -7702,6 +7786,18 @@ impl App {
         // FSFloaterPoseStand::onClose(app_quitting): the AO back on
         self.close_pose_stand();
         if self.in_world() {
+            // Normal logout waits asynchronously. Direct exits (for example a
+            // renderer restart) still give an in-flight preview a round trip.
+            if self.build.placer_cleanup_pending() {
+                self.leave_placement();
+                let until = Instant::now() + Duration::from_secs(4);
+                while self.in_world() && self.build.placer_cleanup_pending() && Instant::now() < until {
+                    self.pump_network_events(Instant::now());
+                    self.build.cancel_placer_for_exit(&self.world);
+                    self.flush_build();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
             self.release_bridge();
             self.net.send(NetCommand::Logout);
             std::thread::sleep(Duration::from_millis(300));
@@ -7737,6 +7833,7 @@ impl App {
         self.world.flush_social_history();
         // the recent emojis of a message sent just before
         self.chat_ui.recent_emojis.finish(Duration::from_secs(1));
+        self.build.object_placer.flush_offsets();
         // and the files handed to the save threads theirs (the settings, the
         // layout, the inventory cache…), before a restarted viewer reads
         // them; a disk that does not answer keeps the viewer 5 s at most
@@ -8432,6 +8529,15 @@ impl App {
                 );
                 return;
             }
+            if crate::keybinds::is_placement(action) && !crate::keybinds::placement_accepts(&b) {
+                self.world.notifications.push(
+                    crate::world::notifications::Kind::Info,
+                    aurora_i18n::tr!("arrange-title").to_owned(),
+                    aurora_i18n::tr!("keybinds-placement-refused").to_owned(),
+                    crate::world::notifications::Data::None,
+                );
+                return;
+            }
             // the inventory lists' keys: one the list could never see, or
             // keeps fixed, is refused the same way (`inventory_accepts`)
             if crate::keybinds::is_inventory(action) && !crate::keybinds::inventory_accepts(action, &b) {
@@ -8507,7 +8613,55 @@ impl App {
                 }
             }
             Request::CopyContents { object, items } => self.copy_selected_contents(object, items),
+            Request::ArrangeDelete(ids) => self.ask_delete_objects(ids),
             Request::ZoomFraction(f) => self.camera.set_zoom_fraction(f),
+            Request::PlacerMenu { item, anchor } => {
+                if self.placer_manager_open() {
+                    self.inventory_ui.open_placer_menu(item, anchor);
+                }
+            }
+            Request::PlacerCommand { item, anchor, command } => {
+                if self.placer_manager_open() {
+                    self.inventory_ui.queue_placer_command(item, anchor, command);
+                }
+            }
+            Request::PlacerEdit(edit) => {
+                use crate::build::object_placer_source::{self as packs, EditError, PackEdit};
+                if !self.build.object_placer.sources.is_queued(&edit) {
+                    return;
+                }
+                if self.world.rlva.has("showinv") {
+                    self.build.object_placer.sources.close_picker();
+                } else if self.inventory_ui.pending.is_some() {
+                    self.build.status = aurora_i18n::tr!("placer-pack-loading").into();
+                } else if !(self.demo || self.world.inventory_writable()) {
+                    self.build.object_placer.sources.finish_edit();
+                    self.build.status = aurora_i18n::tr!("placer-packs-readonly").into();
+                } else {
+                    let busy = self.bridge_runtime.makes_brand_folder(&self.world);
+                    let sources = &mut self.build.object_placer.sources;
+                    let inv = &mut self.world.inventory;
+                    let plan = match edit {
+                        PackEdit::Create { folder, name } => packs::new_pack(inv, folder, &name, busy).map(Some),
+                        PackEdit::Add { folder, items } => packs::add_links(inv, folder, &items, sources, busy),
+                        PackEdit::Duplicate { folder, items } => {
+                            crate::build::pack_edit::duplicate_pack_rows(inv, folder, &items).map(Some)
+                        }
+                    };
+                    match plan {
+                        Err(EditError::Loading) => self.build.status = aurora_i18n::tr!("placer-pack-loading").into(),
+                        Err(EditError::Refused(reason)) => {
+                            sources.finish_edit();
+                            self.build.status = reason;
+                        }
+                        Ok(None) => {
+                            sources.finish_edit();
+                            self.build.status = aurora_i18n::tr!("placer-no-new-objects").into();
+                        }
+                        Ok(Some((change, focus))) => self.submit_placer_pack(change, focus),
+                    }
+                }
+            }
             Request::AboutLand => self.open_about_land(),
             // LLPanelLandInfo::onClickBuy: the land tool's selection
             Request::BuyLand => self.open_buy_land(buy_land::BuyLandSource::LandTool, false),
@@ -8870,6 +9024,20 @@ impl App {
         if self.gfx.is_none() {
             return false;
         }
+        if self.build.tool == crate::build::Tool::ObjectPlacer && self.placer_camera_owns_pointer() {
+            self.build.object_placer.release_capture();
+            self.build.placement_group_blocked_release();
+            return true;
+        }
+        if self.build.tool == crate::build::Tool::ObjectPlacer {
+            self.left_down = true;
+            let mods = self.build_mouse_mods();
+            // This fresh world press may follow a menu release within one frame.
+            self.build.object_placer.world_menu_paused = self.placement_menu_open() || self.placement_menu_input.primary;
+            self.build
+                .arrange_down(&self.world, &self.settings.build, &self.scene, self.cursor_pos, mods);
+            return true;
+        }
         let (x, y) = self.cursor_pos;
         // (under @interact a click selects no HUD: its pick is dropped like
         // the world's, LLViewerWindow::cursorIntersect)
@@ -8924,7 +9092,8 @@ impl App {
             let Some(picked) = self.click_pick() else {
                 return false;
             };
-            let searched = matches!(self.build.tool, crate::build::Tool::Edit | crate::build::Tool::Grab);
+            let searched = matches!(self.build.tool, crate::build::Tool::Edit | crate::build::Tool::Grab)
+                || (self.build.tool == crate::build::Tool::ObjectPlacer && self.build.placement_group.enabled);
             let (hit, target) = if searched {
                 self.scene.left_selection_pick(
                     &self.world,
@@ -9056,6 +9225,11 @@ impl App {
             self.begin_mouse_steer();
         }
         self.right_drag = pressed && (!over_ui || self.mouse_mode == MouseMode::Steer) && self.in_world();
+        if self.right_drag && self.build.open && self.build.tool == crate::build::Tool::ObjectPlacer {
+            self.build.placement_aim.camera_down(self.cursor_pos);
+            self.build.object_placer.release_capture();
+            self.build.placement_group_blocked_release();
+        }
         if pressed {
             // a walk, not a click on our own plate
             if let Some(click) = &mut self.own_plate_click {
@@ -9092,6 +9266,15 @@ impl App {
         // the end of an orbit gives the cursor back, unless the left button
         // still steers our avatar or mouselook has it
         if !pressed && self.right_gesture.orbit && self.mouse_mode == MouseMode::None && !self.camera.mouselook() {
+            if let Some(point) = self.camera_placement_contact()
+                && let Some(pixel) = self.build.cam.project_px(point)
+                && pixel.0 >= 0.0
+                && pixel.0 < self.build.cam.width
+                && pixel.1 >= 0.0
+                && pixel.1 < self.build.cam.height
+            {
+                self.cursor_hold.return_drag_to(pixel);
+            }
             self.set_mouselook_grab(false);
         }
     }
@@ -9189,6 +9372,14 @@ impl App {
     }
 
     fn finish_build_release(&mut self, release: click_pick::MouseRelease) {
+        if self.build.tool == crate::build::Tool::ObjectPlacer
+            && (release.mods.alt || self.placer_camera_owns_pointer() || self.placement_pointer_blocked() || self.ui_takes_pointer())
+        {
+            self.build.object_placer.release_capture();
+            self.build.placement_group_blocked_release();
+            self.flush_build();
+            return;
+        }
         self.build.mouse_up(
             &mut self.world,
             &self.settings.build,
@@ -9200,6 +9391,9 @@ impl App {
     }
 
     fn apply_left_release(&mut self, release: click_pick::MouseRelease) {
+        if self.placement_menu_input.take_primary(false, false) {
+            return;
+        }
         if self.left_down && self.texture_pipette() {
             if !self.egui_ctx.is_pointer_over_egui() {
                 self.sample_texture();
@@ -11337,7 +11531,16 @@ impl App {
         self.resolve_clicks();
         self.frame_profile.lap(Lap::Between);
         let now = Instant::now();
-        if let Some(action) = self.exit_prompt.finish(!self.in_world() || self.demo, now) {
+        self.sync_placement_gesture();
+        self.update_placement_shortcut_labels();
+        self.advance_placement_io(now);
+        if !self.placer_manager_open() {
+            self.inventory_ui.close_placer_commands();
+        }
+        self.tick_placement_example(now);
+        if !self.waiting_to_logout()
+            && let Some(action) = self.exit_prompt.finish(!self.in_world() || self.demo, now)
+        {
             match action {
                 ui::exit::Action::Quit => {
                     self.shutdown(event_loop);
@@ -12512,11 +12715,13 @@ impl App {
                     self.egui_ctx.pixels_per_point(),
                 );
             }
-            let over_ui = self.ui_takes_pointer();
+            self.build.object_placer.world_menu_paused = self.placement_menu_open() || self.placement_menu_input.primary;
+            let over_ui =
+                self.ui_takes_pointer() || (self.build.tool == crate::build::Tool::ObjectPlacer && self.placement_pointer_blocked());
             let mods = crate::build::Mods {
                 shift: self.shift,
                 ctrl: self.ctrl,
-                alt: self.alt,
+                alt: self.alt || (self.build.tool == crate::build::Tool::ObjectPlacer && self.placer_camera_owns_pointer()),
             };
             self.build.update(
                 &mut self.world,
@@ -12689,6 +12894,19 @@ impl App {
             if self.world.shape_tweens.active() {
                 self.world.shape_tweens.step(Instant::now());
             }
+            let pose_time = Instant::now();
+            if let Some((index, matrix)) = self.build.take_committed_placer_pose(&self.world) {
+                self.scene.retain_committed_placement_pose(&self.world, index, matrix, pose_time);
+            }
+            self.build.update_group_scene(&self.world, &mut self.scene, pose_time);
+            let held_pose = self.build.arrange_frame_pose(&self.world);
+            let waiting = if held_pose.is_none() {
+                self.build.placer_appearance(false).map(|(id, _)| id)
+            } else {
+                None
+            };
+            self.scene.wait_for_placement_pose(&self.world, waiting);
+            self.scene.set_asset_placement_pose(&self.world, held_pose, pose_time);
             self.scene.sync(&mut gfx.renderer, &mut self.world, &cull);
             self.frame_profile.lap(Lap::Sync);
             {
@@ -12772,6 +12990,11 @@ impl App {
             self.scene.rez.enabled = rez_env.unwrap_or(!self.settings.classic_rez_effect && !self.settings.reduce_motion);
             self.scene.rez.log = self.demo;
             let covered = matches!(self.screen, Screen::Loading { .. }) || self.tp_overlay.as_ref().is_some_and(|o| o.end.is_none());
+            self.scene.update_placement_appearance(
+                &mut gfx.renderer,
+                &self.world,
+                self.build.placer_appearance(self.settings.build.placement_highlights && !bare),
+            );
             self.scene.update_rez(&mut gfx.renderer, &self.world, &cull, covered, effects_now());
             // the demo avatars have no real bakes: no clouds offline unless
             // AURORA_DEMO_CLOUD is set
@@ -12867,6 +13090,11 @@ impl App {
                     (None, Some((MoveHologram::Start, m)), _) => (Some((m.prims.as_slice(), Ghost::start(&m.start, m.delta))), None),
                     (None, Some((_, m)), Some(now)) => (None, Some((m.prims.as_slice(), now))),
                     _ => (None, None),
+                };
+                let (copies, in_place) = if self.build.open && self.build.tool == crate::build::Tool::ObjectPlacer {
+                    (None, None)
+                } else {
+                    (copies, in_place)
                 };
                 self.scene.update_build_hologram(&mut gfx.renderer, copies, in_place);
             }
@@ -17279,6 +17507,7 @@ impl App {
                     3 => Some(crate::build::Tool::Land),
                     4 => Some(crate::build::Tool::Focus),
                     5 => Some(crate::build::Tool::Grab),
+                    6 => Some(crate::build::Tool::ObjectPlacer),
                     _ => None,
                 };
                 let can_build = self.world.rlva_can_build();
@@ -17290,7 +17519,7 @@ impl App {
                 self.ik_editor.stop_editing();
                 self.want_scene_capture = true;
                 self.release_bridge();
-                self.net.send(NetCommand::Logout);
+                self.logout_after_placement();
                 self.world.system_message(aurora_i18n::tr!("app-logging-out"));
             }
             BarAction::Quit => {
@@ -20450,19 +20679,24 @@ impl App {
                     // Focused web/media pages already received the native
                     // keys; their history must not also change world objects.
                     if self.media.focus.is_none() && !self.web_has_focus() {
-                        contents_actions.extend(ui::object_actions::contents_shortcuts(
-                            &ctx,
-                            &self.interactions,
-                            &self.world,
-                            &self.build,
-                        ));
-                        crate::build::ui::shortcuts(&ctx, &mut self.build, &mut self.world, &mut self.settings.build);
+                        if self.build.object_placer.sources.picker.is_none() {
+                            contents_actions.extend(ui::object_actions::contents_shortcuts(
+                                &ctx,
+                                &self.interactions,
+                                &self.world,
+                                &self.build,
+                            ));
+                        }
+                        if !self.inventory_ui.placer_commands_open() {
+                            crate::build::ui::shortcuts(&ctx, &mut self.build, &mut self.world, &mut self.settings.build);
+                        }
                     }
                     self.build
                         .draw_overlay(&ctx, &self.palette, &self.world, &self.scene, &self.settings.build, mods);
                     self.build
                         .draw_probe_volumes(&ctx, &self.palette, &self.world, &self.settings.build);
                     let mut env = crate::build::ui::Env {
+                        icons: &self.skin.icons,
                         images: &self.ui_images,
                         media: &mut self.media,
                         scene: &mut self.scene,
@@ -21405,8 +21639,11 @@ impl App {
                 self.wearable_window(&ctx, &p);
                 self.ao_window(&ctx, &p);
                 t = self.ui_parts.lap(Part::UiInventory, t);
-                let facts = self.context_facts();
                 let had_menu = self.context_menu.is_some();
+                if self.menu_on_placement_preview() {
+                    self.context_menu = None;
+                }
+                let facts = self.context_facts();
                 // Capture-only style override; leave the saved preference intact.
                 let use_pie = if self.demo {
                     match std::env::var("AURORA_DEMO_PIE").as_deref() {
@@ -26326,6 +26563,12 @@ impl ApplicationHandler for App {
             },
             _ => None,
         };
+        if !from_outside && self.placement_menu_escape(&event) {
+            return;
+        }
+        if self.placement_input_event(&event, from_outside) {
+            return;
+        }
         // a movement key the chat bar hands to the avatar never reaches its
         // text (LLViewerWindow::handleKey returns before the focused field)
         let chat_pass = matches!(bound_key, Some(code) if self.chat_bar_passes_key(code));
@@ -26335,6 +26578,22 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event: ke, .. } => self.key_mods(ke),
             _ => self.mods(),
         };
+        // The pack tree and its inventory dialogs receive these through egui.
+        // Reserve their presses before viewer accelerators and gesture bindings
+        // can intercept them. Other focused floaters keep their own bindings.
+        let pack_key = self.build.open
+            && self.build.tool == crate::build::Tool::ObjectPlacer
+            && self.build.object_placer.sources.picker.is_some()
+            && self.options_ui.capture.is_none()
+            && !self.options_ui.joystick_capturing()
+            && !self.toolbar_ui.shortcut_capturing()
+            && !self.web_has_focus()
+            && self.media.focus.is_none()
+            && self.windows_drawn()
+            && matches!((&event, bound_key), (WindowEvent::KeyboardInput {event: ke, ..}, Some(code))
+                if placer_picker_keeps_key(code, &ke.logical_key, key_mods,
+                    crate::build::ui::pack_tree_focused(&self.egui_ctx),
+                    self.inventory_ui.placer_commands_open() || crate::build::ui::pack_picker_foremost(&self.egui_ctx, &self.build)));
         // Tab navigates the focused browser's fields. Giving the press to
         // egui as well would focus a viewer widget and steal the next key.
         let web_tab = bound_key == Some(KeyCode::Tab)
@@ -26343,7 +26602,8 @@ impl ApplicationHandler for App {
             && !egui::Popup::is_any_open(&self.egui_ctx)
             && self.options_ui.capture.is_none()
             && !self.exit_prompt.open;
-        let lens_shortcut = matches!(bound_key, Some(code)
+        let lens_shortcut = !pack_key
+            && matches!(bound_key, Some(code)
             if matches!(self.settings.keybinds.triggered(&Input::key(code), key_mods),
                 Some(Action::LensZoomIn | Action::LensZoomOut | Action::LensZoomDefault))
                 && (!(self.egui_ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&self.egui_ctx))
@@ -26367,26 +26627,27 @@ impl ApplicationHandler for App {
         // the key, and egui selects all on any Command+A. A press the build
         // tools run goes to egui, where they read it (Ctrl+L: Link while
         // building, the address bar otherwise).
-        let claim_over_focus = matches!(
-            &event,
-            WindowEvent::KeyboardInput { event: ke, .. }
-                if ke.state == ElementState::Pressed
-                    && !ke.repeat
-                    && !self.exit_prompt.open
-                    && self.options_ui.capture.is_none()
-                    && !matches!(bound_key, Some(code) if self.build_takes_press(&ke.logical_key, code, key_mods))
-                    && matches!(bound_key, Some(code)
-                        if shortcut_claims_focus(
-                            &self.egui_ctx,
-                            code,
-                            &ke.logical_key,
-                            key_mods,
-                            self.shift,
-                            self.alt,
-                            self.settings.keybinds.triggered(&Input::key(code), key_mods).is_some()
-                                || self.toolbar_shortcut(&Input::key(code), key_mods).is_some(),
-                        ))
-        );
+        let claim_over_focus = !pack_key
+            && matches!(
+                &event,
+                WindowEvent::KeyboardInput { event: ke, .. }
+                    if ke.state == ElementState::Pressed
+                        && !ke.repeat
+                        && !self.exit_prompt.open
+                        && self.options_ui.capture.is_none()
+                        && !matches!(bound_key, Some(code) if self.build_takes_press(&ke.logical_key, code, key_mods))
+                        && matches!(bound_key, Some(code)
+                            if shortcut_claims_focus(
+                                &self.egui_ctx,
+                                code,
+                                &ke.logical_key,
+                                key_mods,
+                                self.shift,
+                                self.alt,
+                                self.settings.keybinds.triggered(&Input::key(code), key_mods).is_some()
+                                    || self.toolbar_shortcut(&Input::key(code), key_mods).is_some(),
+                            ))
+            );
         let fullscreen_toggle = matches!(
             &event,
             WindowEvent::KeyboardInput { event: ke, .. }
@@ -26485,6 +26746,7 @@ impl ApplicationHandler for App {
                 self.ctrl = m.state().control_key();
                 self.alt = m.state().alt_key();
                 self.command = cfg!(target_os = "macos") && m.state().super_key();
+                self.placement_modifiers(from_outside);
                 if !self.ctrl || self.alt {
                     self.build.reset_selection_wheel();
                 }
@@ -26492,6 +26754,11 @@ impl ApplicationHandler for App {
             WindowEvent::Occluded(hidden) => {
                 self.occluded = *hidden;
             }
+            WindowEvent::CursorLeft { .. } => {
+                self.placement_pointer_inside = false;
+                self.build.object_placer.blur();
+            }
+            WindowEvent::CursorEntered { .. } => self.placement_pointer_inside = true,
             WindowEvent::Focused(true) => {
                 crate::slurl_handoff::focused();
                 self.focused = true;
@@ -26529,6 +26796,11 @@ impl ApplicationHandler for App {
                 self.right_drag = false;
                 self.mic_button_held = false;
                 self.drop_clicks();
+                // Losing focus synthesizes a release for other tools. It must
+                // never commit the live asset at the previous cursor position.
+                self.blur_placement_input();
+                self.placement_menu_input = Default::default();
+                self.build.object_placer.blur();
                 self.on_left_release();
                 // LLViewerWindow::handleFocusLost: the cursor shown and free
                 // again, also in mouselook (taken back with the focus)
@@ -26622,6 +26894,11 @@ impl ApplicationHandler for App {
                             self.toolbar_ui.shortcut_captured(binding, code == KeyCode::Escape);
                             self.egui_ctx.request_repaint();
                         }
+                        return;
+                    }
+                    if pack_key {
+                        self.down.remove(&Input::key(code));
+                        self.check_temp_run();
                         return;
                     }
                     // Undo and redo pressed in the interface editor popped
@@ -26894,6 +27171,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.placement_pointer_inside = true;
                 self.cursor_pos = (position.x as f32, position.y as f32);
                 self.recenter_mouselook_cursor();
             }
@@ -26979,6 +27257,9 @@ impl ApplicationHandler for App {
             // the warp to the centre that preceded a macOS lock
             // (cursor_hold.rs): dropped whatever would have taken it
             if !self.cursor_hold.take_motion() {
+                return;
+            }
+            if self.placement_motion(delta) {
                 return;
             }
             if self.numeric_drag.active() {
@@ -27291,6 +27572,23 @@ mod tests {
     use crate::keybinds::Mods;
     use crate::settings::Settings;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn asset_placer_manager_keeps_only_keys_its_focused_tree_or_dialog_uses() {
+        use winit::keyboard::{Key, KeyCode};
+        let keeps = super::placer_picker_keeps_key;
+        let plain = Mods::default();
+        let ctrl = Mods { ctrl: true, ..plain };
+        let c = Key::Character("c".into());
+        assert!(keeps(KeyCode::ArrowDown, &c, plain, true, true));
+        assert!(!keeps(KeyCode::ArrowDown, &c, plain, false, true));
+        assert!(keeps(KeyCode::Delete, &c, plain, false, true));
+        assert!(!keeps(KeyCode::Escape, &c, plain, false, false));
+        assert!(keeps(KeyCode::KeyC, &c, ctrl, true, true));
+        assert!(!keeps(KeyCode::KeyC, &c, ctrl, false, true));
+        assert!(!keeps(KeyCode::KeyS, &Key::Character("s".into()), ctrl, true, true));
+        assert!(!keeps(KeyCode::KeyC, &c, Mods { alt: true, ..ctrl }, true, true));
+    }
 
     #[test]
     fn the_poser_keeps_only_untaken_presses_on_our_own_body() {

@@ -433,7 +433,7 @@ impl App {
     /// The selection an action of the closed menu made: it goes, unless the
     /// build tools hold it (as after Take, Unlink).
     pub(super) fn release_action_selection(&mut self) {
-        if !self.build.open {
+        if !self.build.open || self.build.tool == crate::build::Tool::ObjectPlacer {
             self.build.deselect_all(&self.world);
         }
         // (the selection of `BuildTool::select_for_action` was the menu's)

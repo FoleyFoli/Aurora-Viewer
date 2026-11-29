@@ -1397,6 +1397,8 @@ const REZ_SWEEP: u32 = 2u;
 const REZ_DEREZ: u32 = 3u;
 const REZ_FADE: u32 = 4u;
 const REZ_GLINT: u32 = 5u;
+const REZ_PLACEMENT_PLAIN: u32 = 6u;
+const REZ_PLACEMENT_EDGE: u32 = 7u;
 // the grid's lines trace in over this long (s); a derez's line comes down
 // in this part of its time, its grid fades out in the rest
 const REZ_INTRO: f32 = 0.2;
@@ -1537,6 +1539,12 @@ fn rez_height(rec: DrawRecord, in: VsOut) -> f32 {
 
 fn rez_apply(rec: DrawRecord, in: VsOut, n: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
     var mode = rec.rez.y & 0xffu;
+    if (mode == REZ_PLACEMENT_PLAIN) { return col; }
+    if (mode == REZ_PLACEMENT_EDGE) {
+        let v = normalize(frame.camera_pos.xyz - in.world_pos);
+        let rim = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 4.0);
+        return mix(col, vec3<f32>(0.55, 0.63, 0.70), 0.19 * rim);
+    }
     if (mode == 0u) {
         // with the effect on (frame.rez_gradient[1].w), a face still
         // showing the grey of a texture loading is the grid instead, until
@@ -1622,7 +1630,7 @@ fn rez_level(n: vec3<f32>) -> f32 {
 // the lines of the grid.
 fn rez_glow(rec: DrawRecord, in: VsOut) -> f32 {
     let mode = rec.rez.y & 0xffu;
-    if (mode == 0u) {
+    if (mode == 0u || mode == REZ_PLACEMENT_PLAIN || mode == REZ_PLACEMENT_EDGE) {
         return 0.0;
     }
     let elapsed = f32(bitcast<i32>(frame.anim_clock.x - rec.rez.x)) * 0.001;
@@ -2605,7 +2613,8 @@ fn fs_blend_once(in: VsOut, @builtin(front_facing) front: bool) -> BlendOnce {
     // its glow (LLDrawPoolAlpha's emissives): what is in front of it dims
     // it, its own alpha does not
     var glow = 0.0;
-    if (rec.emissive.w > 0.0 || (rec.rez.y & 0xffu) != 0u || portal) {
+    let rez_mode = rec.rez.y & 0xffu;
+    if (rec.emissive.w > 0.0 || (rez_mode > 0u && rez_mode <= REZ_GLINT) || portal) {
         glow = blend_finite1(blend_glow(in, dx, dy));
     }
     let glow8 = blend_glow_pack(glow);

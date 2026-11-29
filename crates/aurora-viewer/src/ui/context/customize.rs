@@ -372,6 +372,7 @@ fn action_key(action: &CtxAction) -> String {
         CtxAction::AttachmentFavorite(..) => "AttachmentFavorite",
         CtxAction::EditLinkedParts(..) => "EditLinkedParts",
         CtxAction::Build => "Build",
+        CtxAction::ArrangeStartHere(..) => "ArrangeStartHere",
         CtxAction::EditTerrain => "EditTerrain",
         CtxAction::DisplayName => "DisplayName",
         CtxAction::HoverHeight => "HoverHeight",

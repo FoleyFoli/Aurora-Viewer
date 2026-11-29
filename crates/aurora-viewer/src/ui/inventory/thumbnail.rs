@@ -492,7 +492,7 @@ pub(super) fn preview_count(side: f32) -> usize {
 /// (LLInventoryGallery and LLThumbnailCtrl, indra/newview, ask nothing of
 /// RLVa): it takes the tooltip's picture alone (LLInspectTexture,
 /// llinspecttexture.cpp).
-pub(super) fn tile_picture(inv: &Inventory, id: Uuid) -> Option<Uuid> {
+pub(crate) fn tile_picture(inv: &Inventory, id: Uuid) -> Option<Uuid> {
     shown(inv, id)
 }
 pub(super) fn type_name(ui: &mut egui::Ui, p: &Palette, icons: &Icons, inv: &Inventory, item: Uuid) {

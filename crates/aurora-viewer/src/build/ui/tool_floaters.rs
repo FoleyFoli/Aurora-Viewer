@@ -20,7 +20,7 @@ pub(super) fn floater_id(which: Tool) -> &'static str {
         Tool::Grab => TOOL_WINDOWS[1],
         Tool::Create => TOOL_WINDOWS[2],
         Tool::Land => TOOL_WINDOWS[3],
-        Tool::Edit => INSPECTOR_ID,
+        Tool::Edit | Tool::ObjectPlacer => INSPECTOR_ID,
     }
 }
 

@@ -36,12 +36,26 @@ mod linking;
 pub mod manip;
 mod material_preview;
 pub mod mesh_physics;
+pub(crate) mod placement_example;
 use material_preview::MaterialTabKey;
+mod arrange_brush;
+pub(crate) mod arrange_line;
+mod arrange_sampler;
 pub mod materials;
 mod new_defaults;
+pub(crate) mod object_placer;
+pub(crate) mod object_placer_source;
 mod object_snap;
+pub(crate) mod pack_edit;
 pub mod particle_editor;
 pub mod place;
+mod placement_aim;
+mod placement_gizmos;
+pub(crate) mod placement_group;
+mod placement_group_history;
+mod placement_group_input;
+mod placement_offsets;
+pub(crate) mod placer_surface;
 mod property_query;
 pub mod replace;
 #[cfg(test)]
@@ -155,6 +169,9 @@ impl CtrlRightClick {
 pub struct BuildSettings {
     /// Legacy Viewer tool strip and tabs instead of the Aurora workspace.
     pub legacy_window: bool,
+    /// One-time example pack setup, keyed by the account’s inventory root.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) placement_examples: std::collections::BTreeMap<Uuid, placement_example::Setup>,
     /// Personal compact inspector arrangement, independent of edited objects.
     pub layout: layout::Layout,
     pub transform_expanded: bool,
@@ -229,6 +246,8 @@ pub struct BuildSettings {
     pub double_click_linked: bool,
     /// RenderHighlightSelections.
     pub show_highlight: bool,
+    /// Show the held asset’s subtle edge and contact guide in Asset Placement.
+    pub placement_highlights: bool,
     /// RenderHiddenSelections (off): the outline edges on the far side of
     /// the selected prims too, fainter.
     pub show_hidden_selection: bool,
@@ -911,6 +930,7 @@ impl Default for BuildSettings {
     fn default() -> Self {
         BuildSettings {
             legacy_window: false,
+            placement_examples: Default::default(),
             layout: layout::Layout::default(),
             transform_expanded: true,
             detached: Default::default(),
@@ -938,6 +958,7 @@ impl Default for BuildSettings {
             ctrl_right_click: CtrlRightClick::Edit,
             double_click_linked: true,
             show_highlight: true,
+            placement_highlights: true,
             show_hidden_selection: false,
             show_light_radius: false,
             show_probe_volumes: false,
@@ -1001,7 +1022,7 @@ impl BuildSettings {
     }
 }
 
-/// The five tools of the floater (LLToolCamera, LLToolGrab,
+/// The floater tools and their active input modes (LLToolCamera, LLToolGrab,
 /// LLToolCompTranslate, LLToolCompCreate, LLToolSelectLand).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -1009,7 +1030,15 @@ pub enum Tool {
     Grab,
     Edit,
     Create,
+    ObjectPlacer,
     Land,
+}
+
+impl Tool {
+    /// Modes hosted by the main Build floater in the Aurora layout.
+    fn uses_main_window(self) -> bool {
+        matches!(self, Self::Edit | Self::ObjectPlacer)
+    }
 }
 
 /// The Edit tool's radio: the three manipulators, LLToolFace and QToolAlign.
@@ -1152,6 +1181,14 @@ pub struct BuildTool {
     pub align: align::Align,
     /// The "Place on surface" button and its preview.
     pub place: place::Place,
+    pub(crate) object_placer: object_placer::ObjectPlacer,
+    pub(crate) placement_aim: placement_aim::PlacementAim,
+    pub(crate) arrange_line: Option<arrange_line::Draft>,
+    arrange_brush: arrange_brush::Brush,
+    arrange_batch: Option<object_placer::batch::Batch>,
+    pub(crate) placement_group: placement_group::PlacementGroup,
+    placement_group_input: placement_group_input::GroupInput,
+    group_committed: Vec<(usize, Uuid, glam::Mat4)>,
     /// Everything the floater keeps between frames (tabs, clipboards,
     /// fields being typed, secondary floaters).
     pub ui: ui::FloaterState,
@@ -1262,6 +1299,14 @@ impl Default for BuildTool {
             grab: grab::Grab::default(),
             align: align::Align::default(),
             place: place::Place::default(),
+            object_placer: Default::default(),
+            placement_aim: Default::default(),
+            arrange_line: None,
+            arrange_brush: Default::default(),
+            arrange_batch: None,
+            placement_group: Default::default(),
+            placement_group_input: Default::default(),
+            group_committed: Vec::new(),
             ui: ui::FloaterState::default(),
             caps: HashMap::new(),
             next_tag: 1,
@@ -1619,14 +1664,14 @@ impl BuildTool {
     }
 
     /// Opens the build tools on `tool`, which becomes the one in use: in
-    /// the Aurora style the main window for Edit, the tool's own window
+    /// the Aurora style the main window for Edit and Asset Placement, a tool window
     /// for the others (tool_windows.rs); the Legacy style's single window.
     pub fn open_build(&mut self, tool: Tool) {
         self.open = true;
         // a right-click selection becomes the build selection
         self.menu_selection = false;
         self.set_tool(tool);
-        if self.ui.legacy() || tool == Tool::Edit {
+        if self.ui.legacy() || tool.uses_main_window() {
             self.main_open = true;
         } else {
             self.tool_windows.retain(|t| *t != tool);
@@ -1649,6 +1694,8 @@ impl BuildTool {
         self.main_open = false;
         self.tool_windows.clear();
         self.place.stop();
+        self.object_placer.exit_tool();
+        self.reset_placement_group();
         self.manip.cancel();
         self.land.cancel();
         self.grab_up();
@@ -1856,7 +1903,10 @@ impl BuildTool {
         if !menu_selectable(world, idx, near) || self.replacement_active() || (self.open && Self::menu_only(world, idx)) {
             return false;
         }
-        if self.selection_linked != s.edit_linked && !self.selection.is_empty() {
+        // Placement never owns a multi-selection. Delete in its world menu
+        // acts on the one object designated by this right click.
+        let placing = self.open && self.tool == Tool::ObjectPlacer;
+        if (placing || self.selection_linked != s.edit_linked) && !self.selection.is_empty() {
             self.deselect_all(world);
         }
         self.selection_linked = s.edit_linked;
@@ -1864,8 +1914,8 @@ impl BuildTool {
             .objects
             .get(if s.edit_linked { idx } else { root_of(world, idx) })
             .map(|o| o.key);
-        self.click_select_unit(world, s, Some(idx), unit, extend);
-        if !self.open {
+        self.click_select_unit(world, s, Some(idx), unit, extend && !placing);
+        if !self.open || self.tool == Tool::ObjectPlacer {
             self.menu_selection = true;
         }
         !self.selection.is_empty()
@@ -1887,7 +1937,7 @@ impl BuildTool {
     /// The right-click menu closed: drop its selection unless the build
     /// tools took it over (LLSelectMgr::deselectUnused).
     pub fn release_menu_selection(&mut self, world: &World) {
-        if std::mem::take(&mut self.menu_selection) && !self.open {
+        if std::mem::take(&mut self.menu_selection) && (!self.open || self.tool == Tool::ObjectPlacer) {
             self.deselect_all(world);
         }
     }
@@ -2249,6 +2299,9 @@ impl BuildTool {
         if roots.is_empty() {
             return;
         }
+        if let [index] = roots.as_slice() {
+            self.remember_placement_delete(world, *index, Instant::now());
+        }
         let trash = Self::folder_of_type(world, 14);
         let own = world.agent_id;
         let not_owned = roots
@@ -2478,6 +2531,15 @@ impl BuildTool {
     }
 
     fn pick_up_created(&mut self, world: &mut World, s: &BuildSettings) {
+        if self.placer_waiting_for_identity() {
+            return;
+        }
+        if let Some(stage) = self.staged_placer_root()
+            && let Some((_, known)) = self.pending_create.as_mut()
+        {
+            // Never apply ordinary Create defaults to the staged inventory copy.
+            known.insert(stage);
+        }
         let Some((at, known)) = &self.pending_create else {
             return;
         };
@@ -2511,6 +2573,63 @@ impl BuildTool {
                 self.add(world, unit);
             }
         }
+    }
+
+    /// Common hit test for native and Arrange rectangles, including the actually drawn mesh.
+    #[allow(clippy::too_many_arguments)]
+    fn rectangle_unit(
+        &self,
+        world: &World,
+        s: &BuildSettings,
+        scene: Option<&Scene>,
+        idx: usize,
+        rect: egui::Rect,
+        now: Instant,
+        limit: Option<f32>,
+        linked: bool,
+    ) -> Option<ObjKey> {
+        let o = world.objects.get(idx)?;
+        if o.is_avatar() || (!s.select_probes && o.extra.reflection_probe.is_some()) {
+            return None;
+        }
+        let (p, rot, hud) = Scene::object_transform(world, idx, now, 0)?;
+        if hud != self.cam.hud.is_some() || (!hud && limit.is_some_and(|max| p.distance(world.agent.position) > max)) {
+            return None;
+        }
+        // what avatars wear is left out of a rectangle drawn in the
+        // world (LLToolSelectRect::handleRectangleSelection skips isAttachment)
+        if !hud && select_type(world, idx) != SelectType::World {
+            return None;
+        }
+        let drawn = scene
+            .and_then(|scene| scene.drawn_geometry(world, idx, now))
+            .filter(|(_, g)| g.pick_faces.iter().flatten().any(|f| !f.positions.is_empty()));
+        let (model, min, max) = match &drawn {
+            Some((model, g)) => (*model, g.min, g.max),
+            None => {
+                let scale = world.visual_scale_at(idx, now);
+                (
+                    glam::Mat4::from_scale_rotation_translation(scale, rot, p),
+                    Vec3::splat(-0.5),
+                    Vec3::splat(0.5),
+                )
+            }
+        };
+        let taken = match self.cam.box_in_rect(model, min, max, rect) {
+            RectCover::Inside => true,
+            RectCover::Outside => false,
+            RectCover::Across => drawn.as_ref().map_or(!s.select_surrounding, |(model, g)| {
+                let vertices = g.pick_faces.iter().flatten().flat_map(|f| &f.positions);
+                verts_in_rect(
+                    vertices.map(|v| self.cam.in_rect(model.transform_point3(Vec3::from(*v)), rect)),
+                    s.select_surrounding,
+                )
+            }),
+        };
+        if !taken || !passes_rect_filters(world, s, idx) {
+            return None;
+        }
+        Self::unit_of(world, idx, linked)
     }
 
     /// LLToolSelectRect::handleRectangleSelection (indra/newview/llglsandbox.cpp,
@@ -2554,50 +2673,7 @@ impl BuildTool {
         let rect = egui::Rect::from_two_pos(egui::pos2(a.0, a.1), egui::pos2(b.0, b.1));
         let now = Instant::now();
         self.selection_linked = s.edit_linked;
-        let covered_unit = |idx| -> Option<ObjKey> {
-            let o = world.objects.get(idx)?;
-            if o.is_avatar() || (!s.select_probes && o.extra.reflection_probe.is_some()) {
-                return None;
-            }
-            let (p, rot, hud) = Scene::object_transform(world, idx, now, 0)?;
-            if hud != self.cam.hud.is_some() || (!hud && limit.is_some_and(|max| p.distance(world.agent.position) > max)) {
-                return None;
-            }
-            // what avatars wear is left out of a rectangle drawn in the
-            // world (LLToolSelectRect::handleRectangleSelection skips isAttachment)
-            if !hud && select_type(world, idx) != SelectType::World {
-                return None;
-            }
-            let drawn = scene
-                .and_then(|scene| scene.drawn_geometry(world, idx, now))
-                .filter(|(_, g)| g.pick_faces.iter().flatten().any(|f| !f.positions.is_empty()));
-            let (model, min, max) = match &drawn {
-                Some((model, g)) => (*model, g.min, g.max),
-                None => {
-                    let scale = world.visual_scale_at(idx, now);
-                    (
-                        glam::Mat4::from_scale_rotation_translation(scale, rot, p),
-                        Vec3::splat(-0.5),
-                        Vec3::splat(0.5),
-                    )
-                }
-            };
-            let taken = match self.cam.box_in_rect(model, min, max, rect) {
-                RectCover::Inside => true,
-                RectCover::Outside => false,
-                RectCover::Across => drawn.as_ref().map_or(!s.select_surrounding, |(model, g)| {
-                    let vertices = g.pick_faces.iter().flatten().flat_map(|f| &f.positions);
-                    verts_in_rect(
-                        vertices.map(|v| self.cam.in_rect(model.transform_point3(Vec3::from(*v)), rect)),
-                        s.select_surrounding,
-                    )
-                }),
-            };
-            if !taken || !passes_rect_filters(world, s, idx) {
-                return None;
-            }
-            Self::unit_of(world, idx, s.edit_linked)
-        };
+        let covered_unit = |idx| self.rectangle_unit(world, s, scene, idx, rect, now, limit, s.edit_linked);
         if deselect {
             // LLToolSelectRect::handleRectangleSelection skips unselected
             // prims. A single covered part removes its selected linkset.
@@ -2657,6 +2733,7 @@ impl BuildTool {
                 .flat_map(|root| linking::members(world, root))
                 .filter_map(|i| world.objects.get(i).map(|o| o.full_id))
                 .chain(props.iter().map(|p| p.object_id))
+                .chain(self.staged_placer_root())
                 .collect()
         } else {
             HashSet::new()
@@ -2679,6 +2756,16 @@ impl BuildTool {
             .unwrap_or(0.016)
             .clamp(0.001, 0.25);
         self.last_frame = Some(now);
+        self.update_placer_receipt(world, now);
+        self.advance_placement_history(world, s, now);
+        if self.tool == Tool::ObjectPlacer
+            && self.open
+            && !world.rlva.has("showinv")
+            && (self.brush_enabled() || self.arrange_batch_active() || self.arrange_line.is_some())
+        {
+            self.object_placer.sources.refresh(&mut world.inventory);
+        }
+        self.tick_arrange_batch(world, s, scene, now);
         self.update_replacement(world, now);
         self.advance_bulk_permissions(world, now);
         self.advance_deep_permissions(world, now);
@@ -2696,6 +2783,9 @@ impl BuildTool {
         self.pick_up_created(world, s);
         self.sync_hud_zoom(world);
         self.refresh_costs(world);
+        if self.tool == Tool::ObjectPlacer && !self.placement_group.enabled {
+            self.observe_selected_placer_sources(world);
+        }
         // the reference grid follows its objects
         self.grid_objects.retain(|k| world.objects.index_of(k).is_some());
         self.manip.grid_ref = if self.grid_objects.is_empty() {
@@ -2738,6 +2828,7 @@ impl BuildTool {
                 }
                 self.drag_rect(world, cursor, mods);
             }
+            Tool::ObjectPlacer => self.arrange_hover(world, s, scene, cursor, mods, over_ui),
             Tool::Grab => self.grab_hover(world, cursor, mods),
             Tool::Land => {
                 let mut cmds = Vec::new();
@@ -2768,6 +2859,8 @@ impl BuildTool {
     /// LLToolSelect::onMouseCaptureLost: the real button release will not
     /// arrive. Discard both a pending click and a rectangle in progress.
     pub fn drop_press(&mut self) {
+        self.arrange_drop_press();
+        self.object_placer.release_capture();
         self.press = None;
         self.press_face = None;
         self.rect = None;
@@ -2809,6 +2902,14 @@ impl BuildTool {
         // what a click may select; Create still places on any surface
         let pick = target.filter(|&idx| passes_select_filters(world, s, idx));
         match self.tool {
+            Tool::ObjectPlacer if self.placement_group.enabled => {
+                self.placement_group_press(world, s, target, hit, cursor, mods);
+                true
+            }
+            Tool::ObjectPlacer => {
+                self.placer_down(world, cursor, mods);
+                true
+            }
             Tool::Focus => false,
             Tool::Grab => {
                 if let (Some(idx), Some(point)) = (target, hit) {
@@ -3012,6 +3113,10 @@ impl BuildTool {
     /// The modifiers of the release decide, as LLToolSelectRect::handleMouseUp:
     /// `mods` is the mask of the mouse-up event.
     pub fn mouse_up(&mut self, world: &mut World, s: &BuildSettings, scene: Option<&Scene>, cursor: (f32, f32), mods: Mods) {
+        if self.tool == Tool::ObjectPlacer {
+            self.arrange_up(world, s, scene, cursor, mods);
+            return;
+        }
         // A fast drag can finish before a frame updates the rectangle or
         // even before the GPU resolves the original press.
         self.drag_rect(world, cursor, mods);
@@ -3280,7 +3385,18 @@ impl BuildTool {
     /// objects About Land's "Show" highlights (LLSelectMgr's highlighted
     /// objects, drawn whether the tools are open or not).
     fn outlined(&self, world: &World, s: &BuildSettings) -> Vec<(usize, bool)> {
-        let mut prims = if self.face_mode() || !(self.open || self.menu_selection) || !s.show_highlight {
+        let mut prims = if self.open && self.tool == Tool::ObjectPlacer && self.placement_group.enabled && s.placement_highlights {
+            self.placement_group
+                .roots()
+                .iter()
+                .filter_map(|id| world.objects.index_of_uuid(id))
+                .flat_map(|root| family(world, root).into_iter().map(move |idx| (idx, idx == root)))
+                .collect()
+        } else if self.face_mode()
+            || (self.open && self.tool == Tool::ObjectPlacer)
+            || !(self.open || self.menu_selection)
+            || !s.show_highlight
+        {
             Vec::new()
         } else {
             self.color_highlighted(world)
@@ -3471,7 +3587,7 @@ impl BuildTool {
         if !self.open || self.replacement_active() || self.ui.color_picker.pipette {
             return;
         }
-        if s.show_light_radius {
+        if s.show_light_radius && self.tool != Tool::ObjectPlacer {
             self.light_radius_draw(&p, world, now);
         }
         match self.tool {
@@ -3489,6 +3605,7 @@ impl BuildTool {
             Tool::Land => {
                 self.land.draw(&mut p, world, s);
             }
+            Tool::ObjectPlacer => self.placer_draw(&mut p, world, s, mods),
             Tool::Create | Tool::Grab | Tool::Focus => {}
         }
         if let Some((a, b, _)) = self.rect

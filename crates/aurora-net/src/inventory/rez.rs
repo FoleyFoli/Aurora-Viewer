@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct RezInventory {
+    /// Viewer-local origin, used to serialize a staged placement with other creation commands.
+    /// RezObject has no requester-chosen identifier in the simulator's object updates.
+    pub placement_preview: bool,
     pub handle: RegionHandle,
     pub group: Uuid,
     pub item: InvItem,
@@ -133,6 +136,7 @@ mod tests {
     #[test]
     fn land_object_rays_and_inventory_permissions() {
         let mut r = RezInventory {
+            placement_preview: false,
             handle: 1,
             group: Uuid::from_u128(2),
             item: InvItem {
@@ -192,6 +196,7 @@ mod tests {
     #[test]
     fn an_object_of_a_notecard_names_the_notecard_its_object_and_the_item() {
         let r = RezInventory {
+            placement_preview: false,
             handle: 1,
             group: Uuid::from_u128(2),
             item: InvItem {

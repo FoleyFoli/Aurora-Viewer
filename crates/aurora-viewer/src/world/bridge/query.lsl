@@ -1,10 +1,10 @@
-// Aurora LSL Bridge query and posing-consent services v1.44: the Legacy Viewer's getZOffsets
+// Aurora LSL Bridge query and posing-consent services v1.45: the Legacy Viewer's getZOffsets
 // and getScriptInfo equivalents (fsradar.cpp, fs_resources/EBEDD1D2-*.lsltxt,
 // originally LGPL 2.1). A separate script beside the movement controller:
 // Mono gives each script its own 64 KB, and a query can never halt Movelock.
 // It has its own HTTP-in URL and token, and never touches physics.
 string FOLDER = "__FOLDER__";
-string VERSION = "1.44";
+string VERSION = "1.45";
 string gURL;
 key gToken;
 key gURLRequest;
@@ -108,6 +108,25 @@ query(key request, string kind, string targets) {
         }
         poseListeners();
         llHTTPResponse(request, 200, "[]");
+    } else if (kind == "navpoint") {
+        // The worn bridge can only query its own region; reject an old URL or a crossing.
+        list args = llParseStringKeepNulls(targets, [","], []);
+        if (llGetListLength(args) != 5) { llHTTPResponse(request, 400, "invalid"); return; }
+        vector corner = llGetRegionCorner();
+        if ((integer)corner.x != llList2Integer(args, 0) || (integer)corner.y != llList2Integer(args, 1)) {
+            llHTTPResponse(request, 409, "region"); return;
+        }
+        vector pos = <llList2Float(args, 2), llList2Float(args, 3), llList2Float(args, 4)>;
+        if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= 256.0 || pos.y >= 256.0 || llFabs(pos.z) > 65536.0) {
+            llHTTPResponse(request, 400, "invalid"); return;
+        }
+        list hits = llGetClosestNavPoint(pos, [GCNP_STATIC, TRUE, GCNP_RADIUS, 0.7]);
+        string answer = "[]";
+        if (llGetListLength(hits)) {
+            vector hit = llList2Vector(hits, 0);
+            answer = llList2Json(JSON_ARRAY, [hit.x, hit.y, hit.z]);
+        }
+        llHTTPResponse(request, 200, answer);
     } else if (kind == "altitudes") {
         // Comma-separated 36-character keys, read at a fixed stride.
         integer length = llStringLength(targets);

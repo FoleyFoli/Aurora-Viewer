@@ -28,6 +28,7 @@ fn face() -> crate::scene::FaceDraw {
         aux_tex: [uuid::Uuid::nil(); 3],
         bump_height_source: uuid::Uuid::nil(),
         te_alpha: 1.0,
+        alpha_cutoff: 0.33,
         pbr_alpha: None,
         legacy_alpha: None,
         legacy_glare: false,

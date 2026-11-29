@@ -642,6 +642,7 @@ mod tests {
         let images = HashMap::new();
         let mut media = crate::media::MediaManager::default();
         let mut env = Env {
+            icons: &Default::default(),
             images: &images,
             media: &mut media,
             scene: &mut scene,

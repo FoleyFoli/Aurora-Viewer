@@ -29,6 +29,9 @@ mod mesh;
 mod name_focus;
 mod object;
 pub(crate) mod particles;
+mod placer;
+mod arrange_brush;
+mod placer_tree;
 mod replace;
 mod second_tab;
 mod shape_preview;
@@ -57,6 +60,7 @@ pub use keyboard::Shortcut;
 
 /// What the floater needs from the rest of the viewer.
 pub struct Env<'a> {
+    pub icons: &'a crate::ui::icons::Icons,
     /// Images loaded for the interface (texture swatches).
     pub images: &'a HashMap<Uuid, egui::TextureHandle>,
     pub media: &'a mut crate::media::MediaManager,
@@ -71,6 +75,17 @@ pub struct Env<'a> {
 /// Something the floater asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    ArrangeDelete(Vec<Uuid>),
+    PlacerEdit(crate::build::object_placer_source::PackEdit),
+    PlacerCommand {
+        item: Uuid,
+        anchor: egui::Pos2,
+        command: crate::ui::inventory::pack_commands::PackCommand,
+    },
+    PlacerMenu {
+        item: Uuid,
+        anchor: egui::Pos2,
+    },
     ExportLayoutNotecard {
         name: String,
         text: String,
@@ -231,6 +246,10 @@ impl FloaterState {
 /// State of the floater kept between frames.
 #[derive(Default)]
 pub struct FloaterState {
+    placer_tree: placer_tree::State,
+    pub(crate) placement_cycle_keys: [String; 2],
+    pub(crate) placement_lock_key: String,
+    pub(crate) placement_scale_requested: bool,
     /// Active presentation, mirrored before input routing (not a preference).
     legacy_window: bool,
     transform_height: Option<f32>,
@@ -395,6 +414,25 @@ fn press_takes_build_field_focus(ctx: &egui::Context) {
     ctx.memory_mut(|m| m.surrender_focus(focused));
 }
 
+fn pack_tree_focus_id() -> egui::Id {
+    egui::Id::unique("aurora-asset-pack-tree-focus")
+}
+
+pub(crate) fn pack_tree_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(pack_tree_focus_id()))
+}
+
+pub(crate) fn pack_picker_foremost(ctx: &egui::Context, tool: &BuildTool) -> bool {
+    tool.ui.placer_tree.layer.is_some_and(|layer| {
+        ctx.top_layer_id() == Some(layer)
+            && ctx.memory(|m| m.allows_interaction(layer))
+            && ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id))
+                .is_none_or(|r| r.layer_id == layer)
+    })
+}
+
 /// Build shortcuts (menu_viewer.xml): Ctrl+B, Ctrl+1..5, delete, duplicate,
 /// link, edit linked parts, grid, undo...
 pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s: &mut BuildSettings) {
@@ -413,6 +451,26 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
     // (read before data_mut: egui's context lock is not reentrant)
     if ctx.text_edit_focused() {
         ctx.data_mut(|d| d.insert_temp(typing_id, pass));
+    }
+    if tool.open && tool.object_placer.sources.picker.is_some() {
+        // The pack tree owns Delete and its clipboard shortcuts. Keep them
+        // out of the scene selection, including before the tree gains focus.
+        let foremost = pack_picker_foremost(ctx, tool);
+        let source = &mut tool.object_placer.sources;
+        if foremost
+            && (!typing_before || source.creating)
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if source.creating {
+                source.creating = false;
+            } else if matches!(source.picker, Some(super::object_placer_source::Picker::Inventory { .. })) {
+                source.return_to_packs(&world.inventory);
+            } else {
+                source.close_picker();
+            }
+        }
+        return;
     }
     if typing_before && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         return;
@@ -493,6 +551,8 @@ pub fn show(
     floaters::link_error(ctx, p, tool);
     contents_selection::finish_if_hidden_or_blurred(ctx, tool, world);
     tool.ui.legacy_window = s.legacy_window;
+    let placer_visible = tool.main_tool() == Some(Tool::ObjectPlacer);
+
     if !tool.open {
         tool.ui.status_notice = None;
         tool.status.clear();
@@ -616,6 +676,7 @@ pub fn show(
     let mut copy_uuid: Option<egui::Rect> = None;
     let mut summary_clicked = false;
     let mut settings_clicked = false;
+    let mut placement_highlights_clicked = false;
     if s.legacy_window {
         tool.ui.layout.organizing = false;
         tool.ui.layout.drag = None;
@@ -624,7 +685,7 @@ pub fn show(
     let (title_icon, title) = if s.legacy_window {
         ("tools", aurora_i18n::tr!("build-compact-title"))
     } else {
-        compact::window_heading(Tool::Edit)
+        compact::window_heading(tool.main_tool().unwrap_or(Tool::Edit))
     };
     let default_size = if s.legacy_window {
         legacy::DEFAULT_SIZE
@@ -637,20 +698,30 @@ pub fn show(
         .silent();
     if !s.legacy_window {
         floater = floater.framed_header(title_icon);
-        floater.header_status = compact::object_status(tool, world, p);
-        floater.header_status_action = Some((
-            "clipboard-text-filled",
-            aurora_i18n::tr!("build-compact-uuid"),
-            aurora_i18n::tr!("build-ui-general-copy-object-keys-shift-all-parts"),
-            &mut copy_uuid,
-        ));
-        // the build settings, under UUID (the human's request, 2026-11-22)
-        floater.header_summary_icon = Some(("settings-filled", aurora_i18n::tr!("build-layout-settings"), &mut settings_clicked));
-        // the main window is the Edit tool's (the others have their own)
-        floater.header_summary = Some(compact::selection_summary(p, tool, world).into());
-        if !tool.selection.is_empty() {
-            floater.header_summary_action = Some(&mut summary_clicked);
+        if !placer_visible {
+            floater.header_status = compact::object_status(tool, world, p);
+            floater.header_status_action = Some((
+                "clipboard-text-filled",
+                aurora_i18n::tr!("build-compact-uuid"),
+                aurora_i18n::tr!("build-ui-general-copy-object-keys-shift-all-parts"),
+                &mut copy_uuid,
+            ));
+            // the build settings, under UUID (the human's request, 2026-11-22)
+            floater.header_summary_icon = Some(("settings-filled", aurora_i18n::tr!("build-layout-settings"), &mut settings_clicked));
+            // the main window is the Edit tool's (the others have their own)
+            floater.header_summary = Some(compact::selection_summary(p, tool, world).into());
+            if !tool.selection.is_empty() {
+                floater.header_summary_action = Some(&mut summary_clicked);
+            }
         }
+    }
+    if placer_visible {
+        let (icon, tip) = if s.placement_highlights {
+            ("eye-filled", aurora_i18n::tr!("placer-hide-highlights"))
+        } else {
+            ("eye-off", aurora_i18n::tr!("placer-show-highlights"))
+        };
+        floater.actions.push((icon, tip, &mut placement_highlights_clicked));
     }
     // Keep the user's Build size. Large Appearance › Text size reflows inside
     // the floater (shape fields and Legacy Texture slots); it must not shove
@@ -664,7 +735,7 @@ pub fn show(
         // Its height is set to its shared controls (detach::fit_window).
         floater.min_size.y = 100.0;
     }
-    if !s.expanded {
+    if !s.expanded && !placer_visible {
         floater.default_size.x = ctx
             .data(|d| d.get_temp::<Vec2>(egui::Id::unique(INSPECTOR_ID).with("sections_expanded_size")))
             .map_or(width, |size| size.x);
@@ -709,9 +780,10 @@ pub fn show(
     }
     if !s.legacy_window && main_shown {
         detach::fit_window(ctx, tool, s);
-        // the main window pressed: its tool, Edit, is the one in use
-        if tool_floaters::pressed_in(ctx, INSPECTOR_ID) {
-            tool.activate(Tool::Edit);
+        if tool_floaters::pressed_in(ctx, INSPECTOR_ID)
+            && let Some(mode) = tool.main_tool()
+        {
+            tool.activate(mode);
         }
     }
     if let Some(size) = widgets::take_floater_resize(ctx, INSPECTOR_ID) {
@@ -726,6 +798,9 @@ pub fn show(
     }
     if summary_clicked {
         tool.ui.weights_open = !tool.ui.weights_open;
+    }
+    if placement_highlights_clicked {
+        s.placement_highlights = !s.placement_highlights;
     }
     if settings_clicked {
         layout::toggle_settings(tool);
@@ -799,7 +874,13 @@ pub fn show(
         tool.dismiss_texture_picker();
         tool.close_main(world, s);
     }
-    status_notice(ctx, p, tool);
+    if tool.main_tool() == Some(Tool::ObjectPlacer) {
+        // This mode shows the live operation status in its own panel.
+        // A six-second toast would keep saying "waiting" after the asset arrived.
+        tool.ui.status_notice = None;
+    } else {
+        status_notice(ctx, p, tool);
+    }
     *s != before || *env.property_lines != property_lines_before
 }
 

@@ -102,6 +102,11 @@ impl Demo {
                     Err(aurora_i18n::tr!("bridge-script-info-missing").into())
                 } else {
                     Ok(match query {
+                        Query::NavPoint { region, point } => Reply::NavPoint(
+                            crate::demo::placer::enabled()
+                                .then(|| crate::demo::placer::navpoint(*region, *point))
+                                .flatten(),
+                        ),
                         Query::Pose { .. } => Reply::Pose,
                         Query::Altitudes(ids) => Reply::Altitudes(
                             ids.iter()

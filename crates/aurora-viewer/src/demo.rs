@@ -429,6 +429,9 @@ pub mod wet_layer;
 #[path = "demo_worn.rs"]
 pub mod worn;
 
+#[path = "demo_placer.rs"]
+pub mod placer;
+
 /// Walkable floor of the demo (plaza top, else the terrain), for the
 /// offline movement stand-in.
 pub fn floor_at(x: f32, y: f32) -> f32 {
@@ -683,10 +686,12 @@ pub fn inventory_rez(rez: &aurora_net::inventory::rez::RezInventory) -> ObjectUp
         ExtraParams::default(),
         &rez.item.name,
     );
+    placer::shape(rez.item.id, &mut o);
     o.full_id = id;
     o.owner_id = DEMO_AGENT;
     o.update_flags = crate::ui::context::flags::OBJECT_MODIFY
         | crate::ui::context::flags::OBJECT_COPY
+        | crate::ui::context::flags::OBJECT_MOVE
         | crate::ui::context::flags::OBJECT_YOU_OWNER
         | if rez.selected { 1 << 1 } else { 0 };
     o

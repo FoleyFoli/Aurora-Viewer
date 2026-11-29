@@ -48,6 +48,12 @@ impl From<SavedInput> for Input {
 }
 
 impl Input {
+    /// Completed by the placement gesture recognizer. A bare Alt key always
+    /// remains available for ordinary camera movement.
+    pub fn double_alt() -> Self {
+        Self::Key("DoubleTapAlt".into())
+    }
+
     pub fn key(code: KeyCode) -> Input {
         Input::Key(format!("{code:?}"))
     }
@@ -138,6 +144,7 @@ fn key_label_on(k: &str, mac: bool) -> String {
         return l;
     }
     let fixed = match k {
+        "DoubleTapAlt" => aurora_i18n::tr!("placer-double-alt"),
         "ArrowUp" => aurora_i18n::tr!("keybinds-up-arrow"),
         "ArrowDown" => aurora_i18n::tr!("keybinds-down-arrow"),
         "ArrowLeft" => aurora_i18n::tr!("keybinds-left-arrow"),
@@ -488,6 +495,10 @@ pub enum Action {
     /// The world's hover tips on or off (the Legacy Viewer's Show Tips,
     /// Ctrl+Shift+T, `View.ShowHoverTips`).
     HoverTips,
+    /// Cycle the held asset while the Asset Placement tool owns the world pointer.
+    PlacementPreviousAsset,
+    PlacementNextAsset,
+    PlacementLockPosition,
     /// Open Aurora's batch importer and its native file picker.
     Import,
     /// Aurora's held shortcut for dragging a visible HUD with the left button.
@@ -617,6 +628,18 @@ pub enum Action {
     InvCloseTab,
     InvNextTab,
     InvPreviousTab,
+}
+
+pub fn is_placement(action: Action) -> bool {
+    matches!(
+        action,
+        Action::PlacementPreviousAsset | Action::PlacementNextAsset | Action::PlacementLockPosition
+    )
+}
+
+/// Placement modifiers belong to the live edit gesture. Escape cancels it.
+pub fn placement_accepts(binding: &Binding) -> bool {
+    matches!(&binding.input, Input::Key(code) if code != "Escape") && !binding.ctrl && !binding.shift && !binding.alt
 }
 
 /// The inventory lists' shortcuts: matched on the list's key events and
@@ -975,6 +998,14 @@ pub fn sections() -> &'static Vec<(&'static str, Vec<(Action, &'static str)>)> {
                 ],
             ),
             (
+                aurora_i18n::tr!("arrange-title"),
+                vec![
+                    (Action::PlacementPreviousAsset, aurora_i18n::tr!("placer-prev-asset")),
+                    (Action::PlacementNextAsset, aurora_i18n::tr!("placer-next-asset")),
+                    (Action::PlacementLockPosition, aurora_i18n::tr!("placer-lock-position")),
+                ],
+            ),
+            (
                 aurora_i18n::tr!("photo-title"),
                 vec![
                     (Action::PhotoWindow, aurora_i18n::tr!("keybinds-photo-window")),
@@ -1037,6 +1068,9 @@ pub(crate) fn letter(us_key: KeyCode) -> KeyCode {
 #[serde(default)]
 pub struct KeyBindings {
     pub map: Vec<(Action, [Option<Binding>; 2])>,
+    /// A resident who explicitly reassigns L after upgrading keeps it.
+    #[serde(default)]
+    placement_lock_migrated: bool,
 }
 
 fn k(code: KeyCode) -> Option<Binding> {
@@ -1518,6 +1552,9 @@ impl KeyBindings {
             (Action::ShowHuds, [kalt(K::KeyH, false, true), None]),
             // Aurora's direct HUD gesture must leave Alt to Firestorm's camera (#266).
             (Action::HudDrag, [k(K::ControlLeft), None]),
+            (Action::PlacementPreviousAsset, [k(K::BracketLeft), None]),
+            (Action::PlacementNextAsset, [k(K::BracketRight), None]),
+            (Action::PlacementLockPosition, [Some(Binding::plain(Input::double_alt())), None]),
             (
                 Action::ShowTransparency,
                 [
@@ -1580,7 +1617,10 @@ impl KeyBindings {
         ];
         let mut map = defaults;
         map.extend(inventory_defaults(cfg!(target_os = "macos")));
-        KeyBindings { map }
+        KeyBindings {
+            map,
+            placement_lock_migrated: true,
+        }
     }
 }
 
@@ -1974,6 +2014,12 @@ impl HoldKey {
 impl KeyBindings {
     /// Fill actions missing from an older settings file with their defaults.
     pub fn sanitized(mut self) -> KeyBindings {
+        if !self.placement_lock_migrated {
+            if self.get(Action::PlacementLockPosition) == [k(layout::current().named_key(KeyCode::KeyL)), None] {
+                self.set(Action::PlacementLockPosition, 0, Some(Binding::plain(Input::double_alt())));
+            }
+            self.placement_lock_migrated = true;
+        }
         if self.get(Action::PassWall) == [kalt(KeyCode::KeyG, true, false), None] {
             self.set(Action::PassWall, 0, None);
         }
@@ -2162,6 +2208,17 @@ impl KeyBindings {
         })
     }
 
+    /// Scoped to the world pointer in Asset Placement. Focused chat, an IM
+    /// or a text field receives its ordinary unmodified keys.
+    pub fn placement_action(&self, input: &Input, mods: Mods) -> Option<Action> {
+        if mods.ctrl || mods.alt || mods.shift {
+            return None;
+        }
+        self.map.iter().find_map(|(action, bindings)| {
+            (is_placement(*action) && bindings.iter().flatten().any(|b| placement_accepts(b) && &b.input == input)).then_some(*action)
+        })
+    }
+
     /// Action triggered by a press: an exact modifier match wins, then a
     /// binding without modifiers when neither Ctrl nor Alt is held.
     pub fn triggered(&self, input: &Input, m: Mods) -> Option<Action> {
@@ -2169,6 +2226,7 @@ impl KeyBindings {
             !is_held(*a)
                 && !is_chat(*a)
                 && !is_inventory(*a)
+                && !is_placement(*a)
                 && bs
                     .iter()
                     .flatten()
@@ -2186,6 +2244,7 @@ impl KeyBindings {
                 !is_held(*a)
                     && !is_chat(*a)
                     && !is_inventory(*a)
+                    && !is_placement(*a)
                     && bs.iter().flatten().any(|b| &b.input == input && !b.ctrl && !b.alt && !b.shift)
             })
             .map(|(a, _)| *a)
@@ -3202,6 +3261,68 @@ mod tests {
         assert_eq!(Action::Fly.time_of_day(), None);
         kb.set(Action::EnvMidnight, 0, None);
         assert_eq!(kb.sanitized().get(Action::EnvMidnight)[0], None);
+    }
+
+    #[test]
+    fn placer_cycle_bindings_are_scoped_and_can_be_reassigned_or_cleared() {
+        let mut kb = KeyBindings::default();
+        let previous = kb.get(Action::PlacementPreviousAsset)[0].clone().unwrap().input;
+        assert_eq!(
+            kb.placement_action(&previous, Mods::default()),
+            Some(Action::PlacementPreviousAsset)
+        );
+        assert_ne!(kb.triggered(&previous, Mods::default()), Some(Action::PlacementPreviousAsset));
+        assert_eq!(
+            kb.placement_action(
+                &previous,
+                Mods {
+                    ctrl: true,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        kb.set(Action::PlacementPreviousAsset, 0, k(KeyCode::F10));
+        assert_eq!(kb.placement_action(&previous, Mods::default()), None);
+        assert_eq!(
+            kb.placement_action(&Input::key(KeyCode::F10), Mods::default()),
+            Some(Action::PlacementPreviousAsset)
+        );
+        kb.set(Action::PlacementPreviousAsset, 0, None);
+        assert_eq!(kb.placement_action(&Input::key(KeyCode::F10), Mods::default()), None);
+        let lock = Input::double_alt();
+        assert_eq!(
+            kb.placement_action(&Input::key(layout::current().named_key(KeyCode::KeyL)), Mods::default()),
+            None
+        );
+        assert_eq!(kb.placement_action(&lock, Mods::default()), Some(Action::PlacementLockPosition));
+        assert_eq!(kb.triggered(&lock, Mods::default()), None);
+        kb.set(Action::PlacementLockPosition, 0, None);
+        assert_eq!(kb.placement_action(&lock, Mods::default()), None);
+    }
+
+    #[test]
+    fn placer_old_lock_default_migrates_once_and_preserves_custom_and_cleared_bindings() {
+        let lock = Action::PlacementLockPosition;
+        let old = k(layout::current().named_key(KeyCode::KeyL));
+        for (saved, expected) in [
+            (old.clone(), Some(Binding::plain(Input::double_alt()))),
+            (k(KeyCode::F6), k(KeyCode::F6)),
+            (None, None),
+        ] {
+            let mut kb = KeyBindings::default();
+            kb.set(lock, 0, saved);
+            let mut json = serde_json::to_value(kb).unwrap();
+            json.as_object_mut().unwrap().remove("placement_lock_migrated");
+            let mut loaded = serde_json::from_value::<KeyBindings>(json).unwrap().sanitized();
+            assert_eq!(loaded.get(lock), [expected, None]);
+            loaded.set(lock, 0, old.clone());
+            let again = serde_json::to_value(loaded).unwrap();
+            assert_eq!(
+                serde_json::from_value::<KeyBindings>(again).unwrap().sanitized().get(lock),
+                [old.clone(), None]
+            );
+        }
     }
 
     #[test]

@@ -55,6 +55,16 @@ pub struct Group {
     pub prims: Vec<usize>,
 }
 
+/// The complete object drawn in secondary 3D views, without avatars seated on it.
+pub(crate) fn stage_group(world: &crate::world::World, root: &Uuid) -> Option<Group> {
+    let idx = world.objects.index_of_uuid(root)?;
+    let prims = crate::build::family(world, idx)
+        .into_iter()
+        .filter(|i| *i == idx || world.objects.get(*i).is_some_and(|o| !o.is_avatar()))
+        .collect();
+    Some(Group { root: *root, prims })
+}
+
 /// Where the objects are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {

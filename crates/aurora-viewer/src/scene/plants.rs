@@ -47,10 +47,10 @@ pub(super) fn grass_hash(o: &Object) -> u64 {
 /// 0.1 m into the ground (LLVOTree::updateMesh, "plants tree
 /// underground"); a grass tuft ignores the object's rotation and size (its
 /// mesh holds them).
-pub(super) fn plant_model(key: GeomKey, o: &Object, pos: Vec3, rot: Quat) -> Option<Mat4> {
+pub(super) fn plant_model(key: GeomKey, o: &Object, pos: Vec3, rot: Quat, placed_scale: Option<Vec3>) -> Option<Mat4> {
     match key {
         GeomKey::Tree { .. } => Some(Mat4::from_scale_rotation_translation(
-            Vec3::splat(tree::tree_model_scale(o.visual_scale()).max(0.001)),
+            Vec3::splat(tree::tree_model_scale(placed_scale.unwrap_or_else(|| o.visual_scale())).max(0.001)),
             rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
             pos - Vec3::Z * 0.1,
         )),
@@ -62,7 +62,7 @@ pub(super) fn plant_model(key: GeomKey, o: &Object, pos: Vec3, rot: Quat) -> Opt
 /// The model matrix object `o` draws `key` with: a plant's, else its scale,
 /// rotation and position.
 pub(super) fn geometry_model(scale: Vec3, o: &Object, key: Option<GeomKey>, pos: Vec3, rot: Quat) -> Mat4 {
-    key.and_then(|k| plant_model(k, o, pos, rot))
+    key.and_then(|k| plant_model(k, o, pos, rot, None))
         .unwrap_or_else(|| Mat4::from_scale_rotation_translation(scale, rot, pos))
 }
 
@@ -146,7 +146,8 @@ impl Scene {
     pub(crate) fn plant_box(&self, world: &World, idx: usize, pos: Vec3, rot: Quat) -> Option<(Vec3, Quat, Vec3)> {
         let o = world.objects.get(idx)?;
         let key = self.gpu.get(idx)?.geom?;
-        let model = plant_model(key, o, pos, rot)?;
+        let placed_scale = self.placement.scale(idx, o.full_id);
+        let model = plant_model(key, o, pos, rot, placed_scale)?;
         let geom = self.geom_ready(&key)?;
         let (scale, rotation, _) = model.to_scale_rotation_translation();
         let center = model.transform_point3((geom.min + geom.max) * 0.5);
@@ -262,7 +263,13 @@ mod tests {
         let o = Object::from_update(1, o);
         let key = Scene::object_geom_key(&o, 3).expect("a tree has geometry");
         assert_eq!(key, GeomKey::Tree { species: 1, lod: 3 });
-        let m = plant_model(key, &o, Vec3::new(10.0, 20.0, 30.0), Quat::IDENTITY).unwrap();
+        let at = Vec3::new(10.0, 20.0, 30.0);
+        let m = plant_model(key, &o, at, Quat::IDENTITY, None).unwrap();
+        let enlarged = plant_model(key, &o, at, Quat::IDENTITY, Some(o.scale * 1.15)).unwrap();
+        assert!(enlarged.x_axis.abs_diff_eq(m.x_axis * 1.15, 1e-5));
+        assert!(enlarged.y_axis.abs_diff_eq(m.y_axis * 1.15, 1e-5));
+        assert!(enlarged.z_axis.abs_diff_eq(m.z_axis * 1.15, 1e-5));
+        assert_eq!(enlarged.w_axis, m.w_axis);
         // the tree's +X goes to the object's +Y, its base 0.1 m down
         let s = 4.0 * 3f32.sqrt() * 0.05;
         assert!((m.transform_vector3(Vec3::X) - Vec3::Y * s).length() < 1e-5);

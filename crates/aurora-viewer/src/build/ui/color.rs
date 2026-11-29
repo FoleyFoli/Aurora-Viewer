@@ -438,6 +438,7 @@ mod tests {
         let mut media = crate::media::MediaManager::default();
         let mut scene = crate::scene::Scene::new(std::env::temp_dir(), Arc::new(crate::scene::avatar::AvatarLibrary::load()));
         let mut env = Env {
+            icons: &Default::default(),
             images: &images,
             media: &mut media,
             scene: &mut scene,

@@ -684,6 +684,14 @@ impl Camera {
         (!self.focus_on_avatar).then_some(self.focus_object).flatten()
     }
 
+    /// A just-rezzed object has become the placement preview after it was
+    /// picked. Keep the world-space focus and orbit distance as they are.
+    pub(crate) fn detach_focus_object(&mut self) {
+        self.focus_object = None;
+        self.focus_geom = None;
+        self.focus_object_offset = Vec3::ZERO;
+    }
+
     pub fn third_person(&self) -> bool {
         self.mode == CameraMode::ThirdPerson
     }

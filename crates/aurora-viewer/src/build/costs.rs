@@ -73,9 +73,9 @@ impl Costs {
 
 impl BuildTool {
     /// GetObjectCost for several objects of a region.
-    pub fn ask_costs(&mut self, handle: RegionHandle, ids: Vec<Uuid>) {
+    pub fn ask_costs(&mut self, handle: RegionHandle, ids: Vec<Uuid>) -> u64 {
         let body = llsd_map! { "object_ids" => Llsd::Array(ids.iter().map(|u| Llsd::from(*u)).collect()) };
-        self.cap(handle, "GetObjectCost", false, body, CapPurpose::ObjectCost(ids));
+        self.cap(handle, "GetObjectCost", false, body, CapPurpose::ObjectCost(ids))
     }
 
     /// Land impact of the selection: the linkset cost of each distinct root
@@ -195,6 +195,9 @@ impl BuildTool {
             CapPurpose::ObjectCost(ids) => {
                 let Ok(v) = result else { return };
                 for id in ids {
+                    if !self.object_placer.accepts_cost_reply(id, tag) {
+                        continue;
+                    }
                     let c = &v[id.to_string().as_str()];
                     if c.is_undef() {
                         continue;
@@ -259,7 +262,9 @@ impl BuildTool {
 
     /// ParcelProperties answering our request (NetEvent::SelectedParcel).
     pub fn on_selected_parcel(&mut self, handle: RegionHandle, sequence: i32, parcel: Arc<ParcelInfo>) {
-        if sequence == self.costs.parcel_seq {
+        if sequence >= super::placer_surface::PLACER_PARCEL_SEQ {
+            self.object_placer.parcel.reply(handle, sequence, parcel, Instant::now());
+        } else if sequence == self.costs.parcel_seq {
             self.costs.parcel = Some((handle, parcel));
         } else {
             self.land.on_selected_parcel(handle, sequence, parcel);

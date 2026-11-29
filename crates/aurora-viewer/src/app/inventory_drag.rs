@@ -135,6 +135,33 @@ fn cargo(world: &World, id: Uuid, contents: bool) -> Result<&InvItem, &'static s
     Ok(item)
 }
 
+/// Shared by the single-object inventory preview and its source finder.
+pub(crate) fn placer_cargo(world: &World, id: Uuid) -> Option<&InvItem> {
+    let item = cargo(world, id, false).ok()?;
+    (copyable(item, world.agent_id)
+        && item.flags & crate::ui::inventory::OBJECT_HAS_MULTIPLE_ITEMS == 0
+        && !world.inventory.in_folder_type(item.id, 14))
+    .then_some(item)
+}
+
+/// The placer only rezzes copies of single-root inventory objects. Use the ordinary
+/// inventory drop path so worn, unavailable and marketplace items obey the same rules.
+pub(crate) fn placer_request(world: &World, id: Uuid, eye: Vec3, surface: (Vec3, Option<usize>)) -> Option<BuildCmd> {
+    let item = placer_cargo(world, id)?;
+    if !world.rlva_can_rez(None) || !world.rlva_can_place_at(surface.0) {
+        return None;
+    }
+    let drop = prepare(world, item.id, eye, surface, false, true, false).ok()?;
+    let BuildCmd::RezInventory(mut rez) = drop.command else {
+        return None;
+    };
+    if rez.remove {
+        return None;
+    }
+    rez.placement_preview = true;
+    Some(BuildCmd::RezInventory(rez))
+}
+
 fn remove_on_rez(inv: &Inventory, item: &InvItem, agent: Uuid, on_object: bool) -> bool {
     !copyable(item, agent) || (on_object && inv.in_folder_type(item.id, 14))
 }
@@ -198,6 +225,7 @@ fn prepare(
     };
     Ok(InventoryDrop {
         command: BuildCmd::RezInventory(Box::new(RezInventory {
+            placement_preview: false,
             handle,
             group: world.group_for_rez(under_land),
             item: item.clone(),
@@ -281,6 +309,7 @@ fn prepare_task(
     let item = request.item.to_inv_item().ok_or("rez-incomplete")?;
     Ok(InventoryDrop {
         command: BuildCmd::RezInventory(Box::new(RezInventory {
+            placement_preview: false,
             handle,
             group: world.group_for_rez(under_land),
             ray_start: eye - offset,
@@ -342,6 +371,7 @@ fn prepare_notecard(
     let (handle, offset) = region_at(world, point)?;
     Ok(InventoryDrop {
         command: BuildCmd::RezInventory(Box::new(RezInventory {
+            placement_preview: false,
             handle,
             group: world.group_for_rez(under_land),
             item: item.clone(),

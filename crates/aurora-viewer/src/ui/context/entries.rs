@@ -128,6 +128,16 @@ pub(super) fn world_menu(target: &Target, f: &Facts, point: Vec3) -> Vec<Entry> 
             return entries.0;
         }
     }
+    if let Some(region) = f.arrange_region
+        && matches!(target, Target::Ground | Target::Object { .. })
+        && point.is_finite()
+    {
+        entries.item(
+            "map-pin-filled",
+            aurora_i18n::tr!("arrange-place-here"),
+            CtxAction::ArrangeStartHere(point, region),
+        );
+    }
     match target {
         Target::Object { key, full_id, offset } => object_menu(&mut entries, f, *key, *full_id, *offset, point),
         Target::Attachment { key } => attachment_self_menu(&mut entries, f, *key),

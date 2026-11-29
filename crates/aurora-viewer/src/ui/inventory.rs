@@ -54,6 +54,7 @@ mod markdown;
 pub use markdown::View as NotecardView;
 mod move_to;
 pub use document::document_demo_events;
+pub(crate) mod pack_commands;
 pub(crate) mod permissions;
 pub mod plays;
 mod progress;
@@ -183,6 +184,16 @@ pub fn show_document(
 }
 
 pub enum InvAction {
+    PlaceSource(Uuid),
+    NewPlacerFolder(Uuid),
+    CopyPlacerRows {
+        folder: Uuid,
+        items: Vec<Uuid>,
+    },
+    AddPlacerLinks {
+        folder: Uuid,
+        items: Vec<Uuid>,
+    },
     DefaultPermissions,
     ExportMenuNotecard {
         name: String,
@@ -789,6 +800,11 @@ pub struct InventoryUi {
     clipboard_loaded: Option<(u64, Vec<Uuid>)>,
     pub ui_id: Uuid,
     pub demo_menu: Option<Uuid>,
+    /// Row menu requested from the Object Placer's embedded inventory picker.
+    pub(crate) placer_menu: Option<(Uuid, egui::Pos2)>,
+    placer_command: Option<(Uuid, egui::Pos2, pack_commands::PackCommand)>,
+    placer_rename: Option<(egui::Pos2, InlineRename)>,
+    placer_delete: Option<Uuid>,
     pub fetch_all: bool,
     pub search: String,
     searches: [String; 5],
@@ -1135,6 +1151,7 @@ impl InventoryUi {
     /// of "Show in a new window" (fs_partial_inventory) are left alone.
     /// The windows made from tabs show the whole inventory: they close too.
     pub fn close_showinv_windows(&mut self) {
+        self.close_placer_commands();
         for w in self
             .windows
             .iter_mut()
@@ -1142,6 +1159,34 @@ impl InventoryUi {
         {
             w.open = false;
         }
+    }
+
+    pub(crate) fn open_placer_menu(&mut self, item: Uuid, anchor: egui::Pos2) {
+        self.placer_menu = Some((item, anchor));
+    }
+
+    pub(crate) fn queue_placer_command(&mut self, row: Uuid, anchor: egui::Pos2, command: pack_commands::PackCommand) {
+        self.placer_command = Some((row, anchor, command));
+    }
+
+    fn has_placer_delete(&self, row: Uuid) -> bool {
+        matches!(&self.dialog, Some(EditDialog::Delete(ids, false)) if ids.as_slice() == [row])
+    }
+
+    pub(crate) fn placer_commands_open(&self) -> bool {
+        self.placer_menu.is_some()
+            || self.placer_command.is_some()
+            || self.placer_rename.is_some()
+            || self.placer_delete.is_some_and(|row| self.has_placer_delete(row))
+    }
+
+    pub(crate) fn close_placer_commands(&mut self) {
+        if self.placer_delete.take().is_some_and(|row| self.has_placer_delete(row)) {
+            self.dialog = None;
+        }
+        self.placer_menu = None;
+        self.placer_command = None;
+        self.placer_rename = None;
     }
 
     /// LLFolderView::startRenamingSelectedItem: edit and select the name in place.
@@ -3122,6 +3167,13 @@ pub fn show(
         pane => pane,
     };
     clipboard::prepare(st);
+    if let Some(row) = st.placer_delete {
+        if !st.has_placer_delete(row) {
+            st.placer_delete = None;
+        } else if !crate::build::pack_edit::member(&world.inventory, row) {
+            st.close_placer_commands();
+        }
+    }
     if !*open {
         st.pending_delete = None;
     }
@@ -3133,6 +3185,9 @@ pub fn show(
         || st.dialog.is_some()
         || st.detach_delete.is_some()
         || st.move_to.is_some()
+        || st.placer_menu.is_some()
+        || st.placer_command.is_some()
+        || st.placer_rename.is_some()
         || st.demo_menu.is_some()
         || st.windows.iter().any(|w| {
             w.id != listings::PANEL
@@ -3796,16 +3851,13 @@ pub fn show(
     windows.retain(keeps_window);
     windows.append(&mut spawned);
     st.windows = windows;
+    pack_commands::show(ctx, p, &world.inventory, st, prefs, &facts, &mut actions);
     if let Some(id) = st.demo_menu {
         let mut menu_open = true;
-        super::menu::popup_at(
-            ctx,
-            egui::Id::unique("inventory_demo_menu"),
-            screen.center() - egui::vec2(200.0, 330.0),
-            &mut menu_open,
-            p,
-            |ui| context::show(ui, p, &world.inventory, id, st, prefs, &facts, &mut actions),
-        );
+        let anchor = screen.center() - egui::vec2(200.0, 330.0);
+        super::menu::popup_at(ctx, egui::Id::unique("inventory_demo_menu"), anchor, &mut menu_open, p, |ui| {
+            context::show(ui, p, &world.inventory, id, st, prefs, &facts, &mut actions)
+        });
         if !menu_open {
             st.demo_menu = None;
         }
@@ -3835,6 +3887,19 @@ fn headless_output(mut output: egui::FullOutput) -> egui::FullOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_context_actions_only_target_the_clicked_row() {
+        let mut st = InventoryUi::default();
+        let [link, unrelated] = [Uuid::from_u128(11), Uuid::from_u128(12)];
+        st.selection.extend([link, unrelated]);
+        let anchor = egui::pos2(12.0, 34.0);
+        st.open_placer_menu(link, anchor);
+        assert!(st.selection.contains(&link) && st.selection.contains(&unrelated));
+        assert_eq!(st.placer_menu, Some((link, anchor)));
+        st.close_showinv_windows();
+        assert!(st.placer_menu.is_none());
+    }
 
     #[test]
     fn an_upload_is_selected_on_recent_items_only_while_that_tab_is_shown() {

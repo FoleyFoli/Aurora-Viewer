@@ -19,6 +19,7 @@ pub(super) fn window_heading(tool: Tool) -> (&'static str, &'static str) {
         Tool::Focus => ("zoom-filled", aurora_i18n::tr!("build-compact-camera")),
         Tool::Grab => ("hand-grab", aurora_i18n::tr!("build-compact-grab")),
         Tool::Create => ("wand", aurora_i18n::tr!("build-compact-create")),
+        Tool::ObjectPlacer => ("package-import", aurora_i18n::tr!("arrange-title")),
         Tool::Land => ("mountain-filled", aurora_i18n::tr!("build-compact-land")),
     }
 }
@@ -532,6 +533,9 @@ fn shared_heights(tool: &BuildTool, s: &BuildSettings) -> (f32, f32) {
 }
 
 pub(super) fn minimum_size(tool: &BuildTool, s: &BuildSettings) -> Vec2 {
+    if tool.main_tool() == Some(Tool::ObjectPlacer) {
+        return super::workspace::MIN_SIZE;
+    }
     let (footer, values) = shared_heights(tool, s);
     // The selection summary is a single line inside the expanded header,
     // kept in every tool.
@@ -636,6 +640,39 @@ pub fn body(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut Wo
     let sections_height = navigation_height(tool, s, false);
     let tools_height = navigation_height(tool, s, true);
     let controls_bottom = rect.bottom() - tools_height;
+    // Keep the main tool selector in its normal position in either mode.
+    if tools_height > 0.0 {
+        let mut navigation = pane(
+            ui,
+            egui::Rect::from_min_max(egui::pos2(rect.left(), controls_bottom), rect.max),
+            "construction-tools",
+        );
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::unique(("build_navigation_viewport", true)), navigation.clip_rect()));
+        band(&mut navigation, p.bar.gamma_multiply(0.82), 5, 5, |ui| {
+            layout::navigation(ui, p, tool, world, s, mods, true);
+        });
+    }
+    if tool.main_tool() == Some(Tool::ObjectPlacer) {
+        // A saved layout can put tool buttons on either bar. Show those buttons
+        // while replacing Edit's options, sections and transform fields.
+        let top = rect.top() + navigation_height(tool, s, false);
+        if top > rect.top() {
+            let mut bar = pane(
+                ui,
+                egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), top)),
+                "construction-sections",
+            );
+            band(&mut bar, p.bar.gamma_multiply(0.82), 5, 5, |ui| {
+                layout::navigation(ui, p, tool, world, s, mods, false)
+            });
+        }
+        let panel = egui::Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.right(), controls_bottom.max(top)));
+        let mut content = pane(ui, panel.shrink2(egui::vec2(8.0, 5.0)), "construction-asset-placement");
+        super::placer::panel(&mut content, p, tool, world, env);
+        return;
+    }
     {
         // Measure the complete controls group at its natural height: columns,
         // actions and part/reference row. It never becomes a scroll area.
@@ -733,19 +770,6 @@ pub fn body(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut Wo
         ui.painter()
             .hline(rect.x_range(), primary_bottom, crate::ui::widgets::divider_stroke(p));
     }
-    if tools_height > 0.0 {
-        let mut navigation = pane(
-            ui,
-            egui::Rect::from_min_max(egui::pos2(rect.left(), controls_bottom), rect.max),
-            "construction-tools",
-        );
-        #[cfg(test)]
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::unique(("build_navigation_viewport", true)), navigation.clip_rect()));
-        band(&mut navigation, p.bar.gamma_multiply(0.82), 5, 5, |ui| {
-            layout::navigation(ui, p, tool, world, s, mods, true);
-        });
-    }
 }
 
 /// The section `tab` scrolled in its column of the build window, at most
@@ -828,11 +852,11 @@ pub(super) fn tool_panel(
             tools::land_panel(ui, p, tool, world, s);
             tools::parcel_panel(ui, p, tool, world, s, env.property_lines);
         }
-        Tool::Edit => {}
+        Tool::Edit | Tool::ObjectPlacer => {}
     }
     // the line says what the tool in use does: this one's when it is;
     // the Create window has none (the human's request, 2026-11-24)
-    if tool.tool == which && which != Tool::Create {
+    if tool.tool == which && !matches!(which, Tool::Create | Tool::ObjectPlacer) {
         common::small(ui, p, tools::status_text(tool, s, mods));
     }
 }

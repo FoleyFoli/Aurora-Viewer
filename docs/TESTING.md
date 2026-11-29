@@ -171,6 +171,10 @@ Actual grid login and teleporting are performed by the human.
 |---|---|
 | `AURORA_DEMO=1` | Offline demo mode |
 | `AURORA_DEMO_AVATAR_RENDER_SETTINGS=1\|empty` | Open the avatar display-exceptions editor |
+| `AURORA_DEMO_PLACER=example` | Open Asset Placement on two linked paving stones. Move a stone across the plaza, change its placement settings from the panel, toggle its edge, place, and cancel the successor. The preview card and all control positions remain stable. Open Packs, expand Example pack, highlight a paving stone and confirm. The chosen stone appears first. With Random Asset on, placing it offers its sibling. Expand and collapse folders and scroll the tree with Add from Inventory and the checkmark visible. Test Ctrl/Shift/Ctrl+Shift hover edits at the same paving seam. Click while the last resize is pending and compare the committed angle, offset and size with the preview. Try direct entry, both arrow directions and a stationary held drag from the center on the numeric fields. Alt-click through the held stone, transition through Alt, Ctrl+Alt and Ctrl+Shift+Alt, and release Alt before the mouse. Press Ctrl then Shift with the mouse already moving and repeat in reverse order. Save opposite offsets on the two originals and cycle between them. Place rapidly from the same pack while the parcel count catches up. Lock a preview by double-tapping Alt, move the pointer into Build, resize one local axis, orbit the camera and click a different point to place at the lock. Confirm the successor tracks freely. Check that scale and rotation can each be reset. Right-click and Ctrl+right-click the held stone and then the placed stone. Open the placed stone’s menu and click outside it, then repeat using Escape. No copy should be committed by either dismissal. Place three objects, delete the middle one, undo and redo. Change a held stone’s X dimension, undo, redo, then use the modifier gestures to check the ring, scale handles and offset line. |
+| `AURORA_DEMO_PLACER=1` | With the workshop's two existing paving stones, choose Select objects, click one and Shift-click the other. Drag across a change in grade, toggle Upright / Follow slope, and try Apply, Cancel, Undo and Redo. Choose Move selection and hold the right mouse button to orbit. On release without pointer travel, the group should stay at the same world point. Use the same check on an inventory preview. A second connected viewer is needed to verify the timing of live simulator updates. |
+| `AURORA_DEMO_PLACER=parcels` or `parcels-no-entry` | Two parcels in the plaza for testing a staged object's identity and capacity at a parcel boundary. |
+| `AURORA_DEMO_PLACER=fresh` | Open Build’s Asset Placement mode with two inventory originals in Workshop paving, an empty pack collection and a parcel at 340 / 800 LI. Use it to check hover rez, movement, commit, cycling and cancellation. See [Asset Placement in Build](OBJECT_PLACER_CLIENT.md). |
 | `AURORA_DEMO_POS="x,y"` | Start position |
 | `AURORA_DEMO_PORTALS=1\|near\|no-build\|return` | Open the portal creator with our portal ahead, on us, refused on land without building, or a return behind us |
 | `AURORA_DEMO_PORTALS=walk\|walk-chat` | Walk through our portal with the Forward key, with the scene or nearby chat focused |
@@ -5775,7 +5779,7 @@ both open states and the selection count. Capture at frame 620.
 | `AURORA_DEMO_MATERIAL_ARRIVALS=<seconds>` | The crowd's worn prims and meshes use a legacy material, and a material nobody uses arrives every `seconds` |
 | `AURORA_DEMO_IMPOSTOR_FLIP=<seconds>` | The avatar limit alternates between its setting and one every `seconds` |
 | `AURORA_DEMO_OVERDRAW=<n>` | Overdraw test: n rows of opaque walls |
-| `AURORA_DEMO_ALPHA_MASK_AB=<shape>:<layers>:<mode>[:touch]` | Static layered alpha faces for the offline Mask/Blend A/B (#1696) |
+| `AURORA_DEMO_ALPHA_MASK_AB=<shape>:<layers>:<mode>[:flag]` | Layered alpha faces for the offline Mask/Blend comparison (#1696). Optional flags are `touch` or `backing`. |
 | `AURORA_DEMO_ALPHA_SORT=<mode>` | Original three-face DAE/PNG fixture in the world or worn as a HUD |
 | `AURORA_ALPHA_FACE_SORT=0\|1` | World/HUD nonrigged alpha face-depth sorting, on by default; 0 retains object-centre sorting for A/B |
 | `AURORA_DEMO_STREAM=<n>[,<wave>][,leave][,j2k=<folder>][,net=<ms>][,size=<m>]` | Streaming stutter test; with `net=`, textures downloaded from a local server |
@@ -5849,7 +5853,7 @@ both open states and the selection count. Capture at frame 620.
   reversed orientation and local zoom; ordinary HUD opacity, masks, clicks,
   viewport zoom and visibility must stay unchanged. No grid assets are read.
 
-- **`AURORA_DEMO_ALPHA_MASK_AB=planes|cross|spheres:<layers>:mask|blend[:touch]`**:
+- **`AURORA_DEMO_ALPHA_MASK_AB=planes|cross|spheres:<layers>:mask|blend[:flag]`**:
   adds 1 to 512 static layered prims with a procedural alpha texture; `none`
   keeps the ordinary plaza. The optional `touch` marks those prims touchable.
   For shader A/B, the existing demo-only `AURORA_DEMO_WATER_SHADERS=1` loads
@@ -5860,6 +5864,22 @@ both open states and the selection count. Capture at frame 620.
   `AURORA_DEMO_HOVER=800,350` and `AURORA_DEMO_TOD=5`; compare
   `planes:64:mask` with the `planes:64:blend` control. Use `planes:4:mask`
   for visible holes and edge checks after loading (`AURORA_CAPTURE_FRAMES=1500`).
+
+  In the two-parcel placement workshop, stage a stone south of Y=128, then move
+  the pointer north and back several times. The northern parcel has a separate
+  capacity pool. Confirm on the northern half, then check that the same copy is
+  there and the next preview appears. With `parcels-no-entry`, north permits
+  building but rejects entry. Return south and place the original stone there.
+  Use a second viewer on a live grid to compare the root UUID and position before
+  and after the transfer.
+  For Asset Placement, combine `AURORA_DEMO_PLACER=example` with
+  `planes:1:mask:backing` or `planes:1:blend:backing`. A blue wall stands three
+  metres behind the front sheet. Both runs use the same four opacity bands
+  (255, 160, 85, 0). MASK uses a material cutoff of 128 and the two lower
+  bands aim through to the wall. BLEND accepts all four on the front sheet.
+  Start at the default workshop position and orbit a placed stone to check depth.
+  These local textures exercise the resident texture sampler. Test delayed grid
+  texture arrivals separately.
 
 - **`AURORA_DEMO_TEXTURES=<n>`**: n small cubes (9000 if the value is
   not a number), each with its own texture, of several sizes (including
