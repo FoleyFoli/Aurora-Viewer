@@ -3,6 +3,7 @@
 //! Water and inventory texture picking follow LLFloaterFixedEnvironment and
 //! LLTextureCtrl (originally LGPL 2.1).
 
+mod history;
 mod sky;
 
 use super::environment::{azimuth_elevation, color_w, rotation_from, slider_w};
@@ -120,6 +121,7 @@ pub struct EnvEditorUi {
     pub message: Option<(String, bool)>,
     tab: usize,
     sky_ui: sky::SkyControls,
+    history: history::FixedHistory,
     confirm: Option<Confirm>,
     save_as: Option<String>,
     name: String,
@@ -143,6 +145,7 @@ impl EnvEditorUi {
         self.name = name.to_owned();
         self.item = Some(item);
         self.rights = rights;
+        self.history = history::FixedHistory::default();
         self.dirty = false;
         self.message = Some((aurora_i18n::tr!("ui-env-editor-saved").into(), false));
     }
@@ -163,6 +166,7 @@ impl EnvEditorUi {
 
     /// Edit `doc` (a snapshot, an import, or a loaded item).
     pub fn start(&mut self, doc: SettingsDoc, item: Option<Uuid>, rights: Rights) {
+        self.history = history::FixedHistory::default();
         self.open = true;
         self.kind = Some(doc.kind());
         self.name = doc.name().to_owned();
@@ -180,6 +184,8 @@ impl EnvEditorUi {
 
     /// An item's asset is being fetched (loadInventoryItem).
     pub fn start_loading(&mut self, kind: SettingsKind, item: Uuid) {
+        self.picker.open = false;
+        self.picking = None;
         self.sky_ui.close_color();
         self.open = true;
         self.kind = Some(kind);
@@ -217,6 +223,12 @@ impl EnvEditorUi {
         let mut out = Vec::new();
         if !self.open {
             return out;
+        }
+        if self.kind == Some(SettingsKind::Sky)
+            && self.loading.is_none()
+            && let Some(doc) = &self.doc
+        {
+            self.history.activate(doc);
         }
         self.set_preview_lighting(enhanced_lighting);
         let kind = self.kind.unwrap_or(SettingsKind::Sky);
@@ -292,8 +304,18 @@ impl EnvEditorUi {
             let before = doc.sky();
             let mut edited = before;
             self.sky_panels(ui, p, images, height, &mut edited, self.rights.modify);
-            if self.rights.modify && self.doc.as_mut().is_some_and(|doc| doc.edit_sky(&before, &edited)) {
-                self.mark(out);
+            let pointer_down = ui.input(|i| i.pointer.primary_down());
+            if self.rights.modify
+                && before != edited
+                && let Some(doc) = &mut self.doc
+            {
+                self.history.sky_edit(doc, pointer_down);
+                if doc.edit_sky(&before, &edited) {
+                    self.mark(out);
+                }
+            }
+            if !pointer_down {
+                self.history.stop_gesture();
             }
         }
     }
@@ -346,6 +368,7 @@ impl EnvEditorUi {
                 && let Some(doc) = &mut self.doc
                 && doc.name() != self.name
             {
+                self.history.checkpoint(doc);
                 doc.set_name(&self.name);
                 self.dirty = true;
             }
@@ -417,6 +440,26 @@ impl EnvEditorUi {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let size = Vec2::new(0.0, 26.0);
+                if self.kind == Some(SettingsKind::Sky)
+                    && widgets::action_button_if(
+                        ui,
+                        p,
+                        "arrow-back-up",
+                        aurora_i18n::tr!("script-edit-undo"),
+                        ActionKind::Flat,
+                        size,
+                        self.history.can_undo() && self.rights.modify && self.saving.is_none() && !self.picker.open,
+                    )
+                    .clicked()
+                    && let Some(doc) = self.history.take()
+                {
+                    self.dirty = self.history.dirty(&doc);
+                    self.name = doc.name().to_owned();
+                    self.doc = Some(doc);
+                    self.sky_ui.close_color();
+                    self.message = None;
+                    out.push(EditorAction::Changed);
+                }
                 if widgets::action_button(ui, p, "x", aurora_i18n::tr!("common-cancel"), ActionKind::Flat, size).clicked() {
                     self.request(Confirm::Close, out);
                 }
@@ -550,28 +593,36 @@ impl EnvEditorUi {
         world: &mut World,
         images: &HashMap<Uuid, egui::TextureHandle>,
     ) -> bool {
+        if self.loading.is_some() || !self.rights.modify {
+            return false;
+        }
+        let was_open = self.picker.open;
         let chosen = self.picker.show_live(ctx, p, world, images);
         self.wanted_images.extend(self.picker.wanted_images.drain());
-        let slot = self
-            .picker
-            .dropped_slot()
-            .and_then(|i| {
-                [
-                    TexSlot::Cloud,
-                    TexSlot::Sun,
-                    TexSlot::Moon,
-                    TexSlot::Normal,
-                    TexSlot::Rainbow,
-                    TexSlot::Halo,
-                ]
-                .get(i)
-                .copied()
-            })
-            .or(self.picking);
+        let dropped = self.picker.dropped_slot().and_then(|i| {
+            [
+                TexSlot::Cloud,
+                TexSlot::Sun,
+                TexSlot::Moon,
+                TexSlot::Normal,
+                TexSlot::Rainbow,
+                TexSlot::Halo,
+            ]
+            .get(i)
+            .copied()
+        });
+        let slot = dropped.or(self.picking);
         if !self.picker.open {
             self.picking = None;
         }
-        let (Some(id), Some(slot), Some(doc)) = (chosen, slot, self.doc.as_mut()) else {
+        let Some(doc) = self.doc.as_mut() else {
+            return false;
+        };
+        let image_closed = was_open && !self.picker.open && self.kind == Some(SettingsKind::Sky);
+        let (Some(id), Some(slot)) = (chosen, slot) else {
+            if image_closed {
+                self.history.finish_image(doc);
+            }
             return false;
         };
         let changed = match slot {
@@ -591,11 +642,17 @@ impl EnvEditorUi {
                     TexSlot::Halo => after.halo_id = id,
                     TexSlot::Normal => unreachable!(),
                 }
+                if dropped.is_some() && before != after {
+                    self.history.checkpoint(doc);
+                }
                 doc.edit_sky(&before, &after)
             }
         };
+        if image_closed {
+            self.history.finish_image(doc);
+        }
         if changed {
-            self.dirty = true;
+            self.dirty = self.history.dirty(doc);
         }
         changed
     }
@@ -650,6 +707,10 @@ impl EnvEditorUi {
             TexSlot::Rainbow => (Some(eep::DEFAULT_RAINBOW_ID), true),
             TexSlot::Halo => (Some(eep::DEFAULT_HALO_ID), true),
         };
+        if let Some(doc) = &mut self.doc {
+            self.history.finish_image(doc);
+            self.history.begin_image(slot, id, doc);
+        }
         self.picker.open_with_defaults(label, id, default, none);
         // Local settings cannot be saved or applied (WLLocalTextureFixedBlock).
         self.picker.allow_local = true;
