@@ -1,5 +1,7 @@
 # Asset Placement prototype study
 
+For Build 21 gestures and pending design decisions, see the [Arrange interaction map](ARRANGE_INTERACTIONS.md).
+
 This document records the original mini-editor and the reasoning behind it.
 The native tool now has separate pack and asset arrows, modifier-key adjustments,
 and Scene surface as its default. The acceptance cases below describe the prototype.
