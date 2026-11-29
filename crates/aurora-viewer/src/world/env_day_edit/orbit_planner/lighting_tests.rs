@@ -36,6 +36,60 @@ fn example() -> DayDoc {
 }
 
 #[test]
+fn legacy_sunlight_alpha_keeps_its_original_curve_and_array_shape() {
+    let mut doc = DayDoc::temperate_equinox();
+    for (time, frame) in &mut doc.tracks[TRACK_GROUND] {
+        let mut rgba = frame["sunlight_color"].as_array()[..3].to_vec();
+        rgba.push(Llsd::Real(0.5 + 0.4 * (f64::from(*time) * 12.).cos()));
+        frame.insert("sunlight_color", Llsd::Array(rgba));
+    }
+    let source = &doc.tracks[TRACK_GROUND];
+    let alpha_at = |track: &[(f32, Llsd)], time| {
+        let (a, b, w) = interval(track, time).unwrap();
+        let value = |i: usize| track[i].1["sunlight_color"].at(3).as_f64();
+        value(a) * (1. - f64::from(w)) + value(b) * f64::from(w)
+    };
+    let timing = Timing::preset(80, MoonOrbit::Keep);
+    for groups in [LightingChannels::default(), both()] {
+        let fit = doc.plan_aligned_orbit(TRACK_GROUND, timing, true, groups, None).unwrap();
+        assert!(fit.valid && !fit.added.is_empty());
+        let mut applied = doc.clone();
+        applied.tracks[TRACK_GROUND] = fit.keys;
+        let reloaded = DayDoc::from_asset(&applied.to_asset()).unwrap();
+        let track = &reloaded.tracks[TRACK_GROUND];
+        for (time, original) in source {
+            let saved = &track.iter().find(|k| k.0 == *time).unwrap().1;
+            assert_eq!(saved["sunlight_color"].at(3), original["sunlight_color"].at(3));
+        }
+        assert!(track.iter().all(|(_, key)| key["sunlight_color"].len() == 4));
+        for minute in 0..MINUTES {
+            let t = minute as f32 / MINUTES as f32;
+            assert!((alpha_at(source, t) - alpha_at(track, t)).abs() < 2e-7, "minute {minute}");
+        }
+    }
+
+    // Only four-component native real-alpha sunlight can share this marker.
+    let signature = held(&source[0].1);
+    let original = &source[0].1["sunlight_color"].as_array();
+    for tail in [
+        vec![],
+        vec![Llsd::Integer(1)],
+        vec!["1".into()],
+        vec![Llsd::Real(f64::INFINITY)],
+        vec![1.0.into(), 2.0.into()],
+    ] {
+        let mut changed = source[0].1.clone();
+        changed.insert("sunlight_color", Llsd::Array([original[..3].to_vec(), tail].concat()));
+        assert_ne!(signature, held(&changed));
+    }
+    let mut changed = source[0].1.clone();
+    if let Llsd::Map(m) = &mut changed {
+        m.remove("sunlight_color");
+    }
+    assert_ne!(signature, held(&changed));
+}
+
+#[test]
 fn authored_dawn_and_sunset_follow_long_days_through_save_and_playback() {
     let original = example();
     let old_day = original.day();

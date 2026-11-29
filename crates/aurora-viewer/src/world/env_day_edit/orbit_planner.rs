@@ -165,6 +165,22 @@ fn attitude(degrees: f64) -> Quat {
     Quat::from_axis_angle(Vec3::new(0., tilt.cos(), tilt.sin()), -(degrees.to_radians() as f32))
 }
 
+// Historical WindLight skies translate sunlight into LLColor4. The fourth
+// real follows native LLSD array interpolation even though Aurora renders RGB.
+fn sunlight_alpha(color: &Llsd) -> Option<f64> {
+    match color.as_array() {
+        [r, g, b, Llsd::Real(alpha)]
+            if (*alpha as f32).is_finite()
+                && [r, g, b]
+                    .into_iter()
+                    .all(|v| matches!(v, Llsd::Integer(_)) || matches!(v, Llsd::Real(x) if (*x as f32).is_finite())) =>
+        {
+            Some(*alpha)
+        }
+        _ => None,
+    }
+}
+
 // A support key may subdivide continuously interpolated fields. A texture,
 // unhandled setting, or a vector's non-edited tail changing here could shift
 // a handoff on another viewer. Keep those intervals intact.
@@ -178,6 +194,12 @@ fn held(map: &Llsd) -> Llsd {
                 } else {
                     true
                 }
+            }
+            "sunlight_color" if !nested && sunlight_alpha(v).is_some() => {
+                // Keep an explicit marker so a missing alpha, malformed value
+                // or nonstandard array length still protects the interval.
+                *v = Llsd::new_array();
+                true
             }
             "ambient" | "blue_horizon" | "blue_density" | "glow" | "sunlight_color" | "cloud_color" | "cloud_pos_density1"
             | "cloud_pos_density2" | "cloud_scroll_rate" => {
@@ -481,6 +503,15 @@ impl DayDoc {
             let mut map = frame.into_llsd();
             if !original && let Llsd::Map(m) = &mut map {
                 m.remove("name");
+                if let (Some(left), Some(right)) = (
+                    sunlight_alpha(&source[a].1["sunlight_color"]),
+                    sunlight_alpha(&source[b].1["sunlight_color"]),
+                ) && left != right
+                    && let Some(Llsd::Array(color)) = m.get_mut("sunlight_color")
+                {
+                    let w = f64::from(w);
+                    color[3] = Llsd::Real(left * (1. - w) + right * w);
+                }
             }
             // Decode the serialized data used by other EEP viewers for the
             // validation and the preview, including native quaternion defaults.

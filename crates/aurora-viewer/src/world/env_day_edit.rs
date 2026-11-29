@@ -498,15 +498,19 @@ pub enum LegacyFolder {
     Water,
 }
 
-/// The file names read_legacy_preset_data tries for a preset, in order:
-/// the name, LLURI::escape of it, then with its dashes escaped too.
-pub fn legacy_file_names(name: &str) -> [String; 3] {
+/// WindLight archives use both URI escaping and an older spelling that
+/// also encodes dashes and periods in the preset name.
+pub fn legacy_file_names(name: &str) -> Vec<String> {
     let escaped = aurora_net::land::uri_escape(name);
-    [
+    let dashed = escaped.replace('-', "%2D");
+    let mut names = vec![
         format!("{name}.xml"),
         format!("{escaped}.xml"),
-        format!("{}.xml", escaped.replace('-', "%2D")),
-    ]
+        format!("{dashed}.xml"),
+        format!("{}.xml", dashed.replace('.', "%2E")),
+    ];
+    names.dedup();
+    names
 }
 
 impl DayDoc {
@@ -884,11 +888,13 @@ mod tests {
             DayDoc::import_legacy(b"not xml", "days/x.xml", "x", &mut missing),
             Err(LegacyError::Parse("days/x.xml".into()))
         );
-        assert_eq!(
-            legacy_file_names("A-12AM"),
-            ["A-12AM.xml".to_owned(), "A-12AM.xml".to_owned(), "A%2D12AM.xml".to_owned()]
-        );
+        assert_eq!(legacy_file_names("A-12AM"), ["A-12AM.xml", "A%2D12AM.xml"]);
         assert_eq!(legacy_file_names("Nacon's")[1], "Nacon%27s.xml");
+        assert!(
+            legacy_file_names("(SS) Atmos 23.30 2")
+                .iter()
+                .any(|n| n == "%28SS%29%20Atmos%2023%2E30%202.xml")
+        );
     }
 
     #[test]
