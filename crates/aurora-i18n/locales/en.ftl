@@ -16313,3 +16313,14 @@ ui-eep-lit = Lit face
 ui-eep-shade = Shade
 ui-eep-haze-sample = Distance haze
 ui-eep-light-sample-help = Illustration of sky and surface lighting at the current time. The scene shows the complete environment.
+ui-eep-reset-start = Restore this control’s starting value ({ $value }).
+ui-eep-reset-outside = The starting value is outside this control’s current range.
+
+ui-eep-key-save-as = Save selected key as sky…
+ui-eep-key-move = Move selected frame…
+ui-eep-key-duplicate = Duplicate selected frame…
+ui-eep-key-destination = Destination cycle time (HH:MM)
+ui-eep-key-snaps = Snaps to { $time }
+ui-eep-key-free-time = Enter a free cycle time.
+ui-eep-key-save-rights = The source permissions prevent saving this key as a separate sky.
+ui-eep-key-saved = Saved “{ $name }” in Settings.

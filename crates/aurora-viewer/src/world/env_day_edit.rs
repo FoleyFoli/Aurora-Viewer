@@ -383,7 +383,7 @@ impl DayDoc {
 
     /// Whether `pos` is free for frame `index` (the multi slider refuses to
     /// bring two sliders within overlap_threshold, around the loop).
-    fn free_for(&self, track: usize, index: Option<usize>, pos: f32) -> bool {
+    pub(crate) fn free_for(&self, track: usize, index: Option<usize>, pos: f32) -> bool {
         self.tracks[track]
             .iter()
             .enumerate()

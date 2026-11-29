@@ -77,9 +77,7 @@ impl FixedHistory {
         self.gesture = false;
     }
     pub(super) fn begin_image(&mut self, slot: TexSlot, id: Uuid, doc: &SettingsDoc) {
-        if self.clean.is_some()
-            && let Some(key) = slot.sky_key()
-        {
+        if let Some(key) = slot.sky_key() {
             self.preview = Some(ImagePreview {
                 key,
                 id,
@@ -87,7 +85,13 @@ impl FixedHistory {
             });
         }
     }
-    pub(super) fn finish_image(&mut self, doc: &mut SettingsDoc) {
+    pub(super) fn before_live_image<'a>(&self, doc: &'a SettingsDoc) -> std::borrow::Cow<'a, SettingsDoc> {
+        match &self.preview {
+            Some(p) => std::borrow::Cow::Owned(p.before(doc)),
+            None => std::borrow::Cow::Borrowed(doc),
+        }
+    }
+    pub(super) fn finish_image(&mut self, doc: &mut SettingsDoc) -> bool {
         if let Some(p) = self.preview.take() {
             let old = p.before(doc);
             let current = doc.llsd_ref();
@@ -96,11 +100,14 @@ impl FixedHistory {
                 Some(v) => v.as_uuid() == p.id,
             };
             if same {
+                let restored = *doc != old;
                 *doc = old;
-            } else {
+                return restored;
+            } else if self.clean.is_some() {
                 self.push(old);
             }
         }
+        false
     }
     pub(super) fn take(&mut self) -> Option<SettingsDoc> {
         self.stop_gesture();

@@ -7,6 +7,7 @@ use widgets::color::{ColorPickState, pipette};
 pub(super) struct SkyControls {
     page: usize,
     enhanced: bool,
+    starting: Option<SkyFrame>,
     full: HashSet<(&'static str, usize)>,
     color: Option<ColorDraft>,
 }
@@ -64,6 +65,56 @@ impl Field {
         self.log = true;
         self
     }
+    /// Use the same display units as the corresponding native slider.
+    fn starting_value(&self, s: &SkyFrame) -> Option<f32> {
+        let axis = self.index;
+        Some(match self.key {
+            "legacy_haze.ambient" => s.ambient[axis],
+            "legacy_haze.blue_horizon" => s.blue_horizon[axis],
+            "legacy_haze.blue_density" => s.blue_density[axis],
+            "sunlight_color" => s.sunlight[axis],
+            "cloud_color" => s.cloud_color[axis],
+            "legacy_haze.haze_density" => s.haze_density,
+            "legacy_haze.haze_horizon" => s.haze_horizon,
+            "legacy_haze.distance_multiplier" => s.distance_multiplier,
+            "legacy_haze.density_multiplier" => s.density_multiplier / 0.001,
+            "max_y" => s.max_y,
+            "gamma" => s.gamma,
+            "reflection_probe_ambiance" => s.probe_ambiance,
+            "moisture_level" => s.moisture_level,
+            "droplet_radius" => s.droplet_radius,
+            "ice_level" => s.ice_level,
+            "star_brightness" => s.star_brightness,
+            "cloud_shadow" => s.cloud_shadow,
+            "cloud_scale" => s.cloud_scale,
+            "cloud_variance" => s.cloud_variance,
+            "cloud_scroll_rate" => s.cloud_scroll_rate[axis],
+            "cloud_pos_density1" => s.cloud_pos_density1[axis],
+            "cloud_pos_density2" => s.cloud_pos_density2[axis],
+            "sun_scale" => s.sun_scale,
+            "moon_scale" => s.moon_scale,
+            "moon_brightness" => s.moon_brightness,
+            "glow" if axis == 0 => 2. - s.glow.x / 20.,
+            "glow" if axis == 2 => s.glow.z / -5.,
+            "sun_rotation" | "moon_rotation" => {
+                let q = if self.key == "sun_rotation" {
+                    s.sun_rotation
+                } else {
+                    s.moon_rotation
+                };
+                let (az, el) = azimuth_elevation(q);
+                if axis == 0 { az } else { el }
+            }
+            _ => return None,
+        })
+    }
+    fn differs(&self, current: f32, start: f32) -> bool {
+        if matches!(self.key, "sun_rotation" | "moon_rotation") {
+            !same_angle(current, start)
+        } else {
+            current != start
+        }
+    }
     fn bounds(&self, controls: &SkyControls) -> [f32; 2] {
         if controls.full.contains(&(self.key, self.index)) {
             self.native
@@ -71,6 +122,22 @@ impl Field {
             self.standard.unwrap_or(self.native)
         }
     }
+}
+
+// Reconstructing a quaternion from displayed angles can move the last few bits.
+fn same_angle(a: f32, b: f32) -> bool {
+    let delta = (a - b).abs().rem_euclid(360.);
+    delta.min(360. - delta) < 0.0002
+}
+
+fn reset_rotation(current: glam::Quat, starting: glam::Quat, az: f32, el: f32) -> glam::Quat {
+    let (start_az, start_el) = azimuth_elevation(starting);
+    if same_angle(az, start_az) && same_angle(el, start_el) {
+        return starting;
+    }
+    // Restore one direction component while preserving the disk's current roll.
+    let (old_az, old_el) = azimuth_elevation(current);
+    rotation_from(az, el) * rotation_from(old_az, old_el).conjugate() * current
 }
 
 fn help(ui: &mut egui::Ui, p: &Palette, message: &str, key: &str) {
@@ -89,44 +156,83 @@ fn heading(ui: &mut egui::Ui, p: &Palette, title: &str) {
     widgets::divider(ui, p);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberEdit {
+    None,
+    Set,
+    Reset,
+}
+
 impl SkyControls {
     fn number(&mut self, ui: &mut egui::Ui, p: &Palette, f: Field, value: &mut f32, editable: bool) -> bool {
+        self.number_edit(ui, p, f, value, editable, false) != NumberEdit::None
+    }
+
+    fn number_edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        f: Field,
+        value: &mut f32,
+        editable: bool,
+        presence_changed: bool,
+    ) -> NumberEdit {
         let bounds = f.bounds(self);
+        // Read-only interpolated samples have no editable target.
+        let starting = self
+            .starting
+            .as_ref()
+            .and_then(|s| f.starting_value(s))
+            .filter(|v| editable && (f.differs(*value, *v) || presence_changed));
         ui.push_id((f.key, f.index), |ui| {
-            ui.horizontal(|ui| {
+            let mut edit = NumberEdit::None;
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(f.label).color(p.ink));
                 help(ui, p, f.help, f.key);
+                if let Some(start) = starting {
+                    let allowed = (bounds[0]..=bounds[1]).contains(&start);
+                    let text = format!("{start}{}", f.suffix);
+                    let reset = ui.add_enabled(allowed, egui::Button::new(RichText::new(tr!("common-reset")).small()).frame(false));
+                    if reset
+                        .on_hover_text(tr!("ui-eep-reset-start", value = text))
+                        .on_disabled_hover_text(tr!("ui-eep-reset-outside"))
+                        .clicked()
+                    {
+                        *value = start;
+                        edit = NumberEdit::Reset;
+                    }
+                }
             });
-            let changed = ui
-                .horizontal_wrapped(|ui| {
-                    // Edits clamps an intentional edit only. Drawing/importing an
-                    // existing outlier or rechecking Standard range cannot change it.
-                    let use_width = (ui.available_width() - 198.0).clamp(80.0, 250.0);
-                    ui.spacing_mut().slider_width = use_width;
-                    let slider = egui::Slider::new(value, bounds[0]..=bounds[1])
-                        .clamping(egui::SliderClamping::Edits)
-                        .logarithmic(f.log)
-                        .custom_parser(aurora_i18n::parse_number)
-                        .max_decimals(6)
-                        .suffix(f.suffix);
-                    let response = ui.add_enabled(editable, widgets::restricted_number(slider, widgets::TextPolicy::Decimal));
-                    if f.standard.is_some() {
-                        let key = (f.key, f.index);
-                        let mut standard = !self.full.contains(&key);
-                        if widgets::checkbox(ui, p, &mut standard, tr!("ui-eep-standard"))
-                            .on_hover_text(tr!("ui-eep-range-help"))
-                            .changed()
-                        {
-                            if standard {
-                                self.full.remove(&key);
-                            } else {
-                                self.full.insert(key);
-                            }
+            ui.horizontal_wrapped(|ui| {
+                // Edits clamps an intentional edit only. Drawing/importing an
+                // existing outlier or rechecking Standard range cannot change it.
+                let use_width = (ui.available_width() - 198.0).clamp(80.0, 250.0);
+                ui.spacing_mut().slider_width = use_width;
+                let slider = egui::Slider::new(value, bounds[0]..=bounds[1])
+                    .clamping(egui::SliderClamping::Edits)
+                    .logarithmic(f.log)
+                    .custom_parser(aurora_i18n::parse_number)
+                    .max_decimals(6)
+                    .suffix(f.suffix);
+                let response = ui.add_enabled(editable, widgets::restricted_number(slider, widgets::TextPolicy::Decimal));
+                if f.standard.is_some() {
+                    let key = (f.key, f.index);
+                    let mut standard = !self.full.contains(&key);
+                    if widgets::checkbox(ui, p, &mut standard, tr!("ui-eep-standard"))
+                        .on_hover_text(tr!("ui-eep-range-help"))
+                        .changed()
+                    {
+                        if standard {
+                            self.full.remove(&key);
+                        } else {
+                            self.full.insert(key);
                         }
                     }
-                    response.changed()
-                })
-                .inner;
+                }
+                if response.changed() {
+                    edit = NumberEdit::Set;
+                }
+            });
             let outside = *value < bounds[0] || *value > bounds[1];
             let mut limits = format!("{}{} – {}{}", bounds[0], f.suffix, bounds[1], f.suffix);
             if outside {
@@ -134,7 +240,7 @@ impl SkyControls {
                 limits.push_str(tr!("ui-eep-outside"));
             }
             ui.label(RichText::new(limits).small().color(p.muted));
-            changed
+            edit
         })
         .inner
     }
@@ -380,7 +486,12 @@ fn atmosphere_sample(ui: &mut egui::Ui, sky: &SkyFrame, enhanced: bool, light: b
 }
 
 impl EnvEditorUi {
-    pub(super) fn set_preview_lighting(&mut self, enhanced: bool) {
+    /// Fixed skies retain their opening sky. The day editor supplies the opening
+    /// cycle sampled on the selected sky layer at the selected key's time.
+    pub(in crate::ui) fn set_reset_reference(&mut self, sky: SkyFrame) {
+        self.sky_ui.starting = Some(sky);
+    }
+    pub(in crate::ui) fn set_preview_lighting(&mut self, enhanced: bool) {
         self.sky_ui.enhanced = enhanced;
     }
     pub(super) fn sky_panels(
@@ -504,7 +615,7 @@ impl EnvEditorUi {
                     e,
                 );
                 let mut density = s.density_multiplier / 0.001;
-                if controls.number(
+                match controls.number_edit(
                     ui,
                     p,
                     Field::new(
@@ -517,8 +628,11 @@ impl EnvEditorUi {
                     .log(),
                     &mut density,
                     e,
+                    false,
                 ) {
-                    s.density_multiplier = density * 0.001;
+                    NumberEdit::Set => s.density_multiplier = density * 0.001,
+                    NumberEdit::Reset => s.density_multiplier = controls.starting.unwrap().density_multiplier,
+                    NumberEdit::None => {}
                 }
                 controls.number(
                     ui,
@@ -540,7 +654,8 @@ impl EnvEditorUi {
                 controls.tint(ui, p, Tint::Sun, &mut s.sunlight, e);
                 controls.tint(ui, p, Tint::Ambient, &mut s.ambient, e);
                 heading(ui, p, tr!("ui-eep-probes"));
-                if controls.number(
+                let starting_classic = controls.starting.is_some_and(|s| s.can_auto_adjust);
+                match controls.number_edit(
                     ui,
                     p,
                     Field::new(
@@ -552,8 +667,11 @@ impl EnvEditorUi {
                     ),
                     &mut s.probe_ambiance,
                     e,
+                    s.can_auto_adjust != starting_classic,
                 ) {
-                    s.can_auto_adjust = false;
+                    NumberEdit::Set => s.can_auto_adjust = false,
+                    NumberEdit::Reset => s.can_auto_adjust = starting_classic,
+                    NumberEdit::None => {}
                 }
                 let label = if s.probe_ambiance != 0. {
                     tr!("ui-environment-hdr-scale")
@@ -733,14 +851,15 @@ impl EnvEditorUi {
                     sky_dome(ui, p, key, &mut az, &mut el, if sun { p.amber } else { p.violet_light })
                 })
                 .inner;
-            let az_changed = self.sky_ui.number(
+            let az_edit = self.sky_ui.number_edit(
                 ui,
                 p,
                 Field::new(key, tr!("ui-environment-azimuth"), tr!("ui-eep-azimuth-help"), [0., 359.99], None).suffix("°"),
                 &mut az,
                 e,
+                false,
             );
-            let el_changed = self.sky_ui.number(
+            let el_edit = self.sky_ui.number_edit(
                 ui,
                 p,
                 Field::new(
@@ -754,8 +873,12 @@ impl EnvEditorUi {
                 .suffix("°"),
                 &mut el,
                 e,
+                false,
             );
-            if moved || az_changed || el_changed {
+            if az_edit == NumberEdit::Reset || el_edit == NumberEdit::Reset {
+                let start = self.sky_ui.starting.as_ref().unwrap();
+                *rotation = reset_rotation(*rotation, if sun { start.sun_rotation } else { start.moon_rotation }, az, el);
+            } else if moved || az_edit == NumberEdit::Set || el_edit == NumberEdit::Set {
                 *rotation = rotation_from(az, el);
             }
             self.sky_ui.number(
@@ -775,7 +898,7 @@ impl EnvEditorUi {
             if sun {
                 self.sky_ui.tint(ui, p, Tint::Sun, &mut s.sunlight, e);
                 let mut focus = s.glow.z / -5.;
-                if self.sky_ui.number(
+                match self.sky_ui.number_edit(
                     ui,
                     p,
                     Field::new(
@@ -788,11 +911,14 @@ impl EnvEditorUi {
                     .component(2),
                     &mut focus,
                     e,
+                    false,
                 ) {
-                    s.glow.z = focus * -5.;
+                    NumberEdit::Set => s.glow.z = focus * -5.,
+                    NumberEdit::Reset => s.glow.z = self.sky_ui.starting.unwrap().glow.z,
+                    NumberEdit::None => {}
                 }
                 let mut size = 2. - s.glow.x / 20.;
-                if self.sky_ui.number(
+                match self.sky_ui.number_edit(
                     ui,
                     p,
                     Field::new(
@@ -804,8 +930,11 @@ impl EnvEditorUi {
                     ),
                     &mut size,
                     e,
+                    false,
                 ) {
-                    s.glow.x = (2. - size) * 20.;
+                    NumberEdit::Set => s.glow.x = (2. - size) * 20.,
+                    NumberEdit::Reset => s.glow.x = self.sky_ui.starting.unwrap().glow.x,
+                    NumberEdit::None => {}
                 }
                 ui.add_enabled_ui(e, |ui| {
                     self.texture(ui, p, images, TexSlot::Sun, tr!("ui-env-editor-sun-image"), s.sun_id)
@@ -835,6 +964,35 @@ impl EnvEditorUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_waits_for_its_range_and_preserves_the_other_color_channels() {
+        let ui = &mut crate::ui::texture_picker::tests::PickerUi::new();
+        let sky = SkyFrame {
+            ambient: Vec3::new(1.72, 0.4, 0.7),
+            ..Default::default()
+        };
+        let mut controls = SkyControls {
+            starting: Some(sky),
+            ..Default::default()
+        };
+        let mut draft = Vec3::new(0.25, 0.31, 1.5);
+        let mut edits = 0;
+        let mut draw = |ctx: &egui::Context, p: &Palette| {
+            egui::Window::new("EEP color reset").show(ctx, |ui| {
+                let f = Field::new("legacy_haze.ambient", "R", "", [0., 3.], Some([0., 0.6]));
+                if controls.number(ui, p, f, &mut draft.x, true) {
+                    edits += 1;
+                }
+            });
+        };
+        ui.settle(&mut draw);
+        ui.click(tr!("common-reset"), &mut draw);
+        ui.click(tr!("ui-eep-standard"), &mut draw);
+        ui.click(tr!("common-reset"), &mut draw);
+        assert_eq!(edits, 1);
+        assert_eq!(draft, Vec3::new(1.72, 0.31, 1.5));
+    }
 
     #[test]
     fn switching_a_single_slider_range_keeps_imported_values_and_its_neighbours() {

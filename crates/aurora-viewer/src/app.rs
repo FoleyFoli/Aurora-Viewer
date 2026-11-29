@@ -1251,6 +1251,7 @@ pub struct App {
     day_editor: ui::env_day_editor::DayEditorUi,
     /// A sky, water or day item the day editor waits for, and what for.
     day_fetch: Option<(uuid::Uuid, env_day_editor::DayFetch)>,
+    day_key_save: Option<uuid::Uuid>,
     /// A Windlight day being read for the day editor's "Import".
     env_file: Option<env_files::Pending>,
     /// The ExtEnvironment update an editor sent and waits for.
@@ -2421,6 +2422,7 @@ impl App {
             env_import: None,
             day_editor: Default::default(),
             day_fetch: None,
+            day_key_save: None,
             env_file: None,
             env_applying: None,
             env_beacons_saved: None,
@@ -3796,6 +3798,7 @@ impl App {
         self.env_import = None;
         self.day_editor.close();
         self.day_fetch = None;
+        self.day_key_save = None;
         self.env_file = None;
         self.env_applying = None;
         self.env_beacons_frame();
@@ -4084,6 +4087,10 @@ impl App {
             }
             if self.env_editor.saving == Some(request) {
                 self.env_editor_saved(result);
+                return;
+            }
+            if self.day_key_save == Some(request) {
+                self.day_key_saved(request, result);
                 return;
             }
             if self.day_editor.saving == Some(request) {

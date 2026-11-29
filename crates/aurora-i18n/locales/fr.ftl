@@ -16319,3 +16319,14 @@ ui-eep-lit = Face éclairée
 ui-eep-shade = Ombre
 ui-eep-haze-sample = Brume lointaine
 ui-eep-light-sample-help = Aperçu de l’éclairage du ciel et des surfaces à l’heure actuelle. La scène montre l’environnement complet.
+ui-eep-reset-start = Rétablir la valeur initiale de ce réglage ({ $value }).
+ui-eep-reset-outside = La valeur initiale est hors de la plage actuelle de ce réglage.
+
+ui-eep-key-save-as = Enregistrer l’image clé sélectionnée comme ciel…
+ui-eep-key-move = Déplacer l’image clé sélectionnée…
+ui-eep-key-duplicate = Dupliquer l’image clé sélectionnée…
+ui-eep-key-destination = Heure de destination dans le cycle (HH:MM)
+ui-eep-key-snaps = Heure ajustée à { $time }
+ui-eep-key-free-time = Saisissez une heure libre dans le cycle.
+ui-eep-key-save-rights = Les permissions de la source empêchent d’enregistrer cette image clé comme ciel distinct.
+ui-eep-key-saved = « { $name } » a été enregistré dans le dossier des paramètres.

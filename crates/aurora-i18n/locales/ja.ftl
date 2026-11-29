@@ -16170,3 +16170,14 @@ ui-eep-lit = 照射面
 ui-eep-shade = 日陰
 ui-eep-haze-sample = 遠景の霞
 ui-eep-light-sample-help = 現在の時間の空と表面照明の目安です。完全な環境はワールドの画面で確認できます。
+ui-eep-reset-start = この項目を開始時の値（{ $value }）に戻します。
+ui-eep-reset-outside = 開始時の値は、この項目の現在の範囲外です。
+
+ui-eep-key-save-as = 選択したキーを空として保存…
+ui-eep-key-move = 選択したキーフレームを移動…
+ui-eep-key-duplicate = 選択したキーフレームを複製…
+ui-eep-key-destination = 移動先のサイクル時刻（HH:MM）
+ui-eep-key-snaps = 調整後の時刻：{ $time }
+ui-eep-key-free-time = 空いているサイクル時刻を入力してください。
+ui-eep-key-save-rights = 元の設定の権限により、このキーを個別の空として保存できません。
+ui-eep-key-saved = 「{ $name }」を設定フォルダーに保存しました。

@@ -5,7 +5,7 @@ use crate::ui::env_day_editor::DayContext;
 use crate::world::{
     eep,
     env_day_edit::DayDoc,
-    env_edit::{Rights, SettingsDoc, legacy_preset_name},
+    env_edit::{Rights, SettingsDoc, legacy_preset_name, source_flags},
     env_select::SettingsKind,
     inventory::asset_ids::AssetIds,
     outfit_backup,
@@ -235,7 +235,7 @@ impl App {
             } else {
                 let Some(i) = e.selected.filter(|_| e.track > 0) else { return };
                 let Some(mut key) = doc.frame_doc(e.track, i) else { return };
-                let minutes = (e.pos * 1440.0).round() as u32;
+                let minutes = (doc.tracks[e.track][i].0 * 1440.0).round() as u32 % 1440;
                 let name = format!("{} {:02}-{:02}", doc.name(), minutes / 60, minutes % 60);
                 key.set_name(&name);
                 (key.into_llsd(), name, access)
@@ -250,7 +250,10 @@ impl App {
             eep::DEFAULT_BLOOM_ID,
             eep::DEFAULT_WATER_NORMAL,
         ];
-        if !access || !portable_map(&map, &|id| known.contains(id) || ids.shown(id)) {
+        if !access
+            || Rights::from_flags(source_flags(&map)) != Rights::FREE
+            || !portable_map(&map, &|id| known.contains(id) || ids.shown(id))
+        {
             self.eep_file_message(target, aurora_i18n::tr!("ui-eep-export-rights").into(), true);
             return;
         }

@@ -1,4 +1,5 @@
 //! Native EEP tracks and their interpolated sky, with inventory and land editing contexts.
+mod key_actions;
 mod timeline;
 use crate::world::env_day_edit::sky_tools::SkyTool;
 
@@ -36,6 +37,7 @@ pub enum DayAction {
     /// "Save As" chosen: the name is asked once the day is checked.
     SaveAsAsk,
     SaveAs(String),
+    SaveKeyAs(String),
     ApplyLocal,
     /// "Apply To Parcel" / "Apply To Region" (inventory context).
     ApplyParcel,
@@ -102,6 +104,9 @@ pub struct DayEditorUi {
     frame_drag_edit: bool,
     pub loading: Option<Uuid>,
     pub saving: Option<Uuid>,
+    pub key_saving: Option<Uuid>,
+    key_prompt: Option<key_actions::Prompt>,
+    opening: Option<DayCycle>,
     pub message: Option<(String, bool)>,
     /// LLSettingsDay::TRACK_*: 0 water, 1 ground, 2..=4 skies.
     pub track: usize,
@@ -183,6 +188,10 @@ impl DayEditorUi {
         doc.ensure_defaults();
         self.open = true;
         self.name = doc.name().to_owned();
+        self.opening = Some(doc.day());
+        self.key_prompt = None;
+        self.key_saving = None;
+        self.curve_cache = None;
         self.doc = Some(doc);
         self.item = item;
         self.rights = rights;
@@ -196,7 +205,7 @@ impl DayEditorUi {
         self.playing = None;
         self.drag = None;
         self.frame_key = None;
-        self.rendered = None;
+        self.rendered = self.opening.clone();
         self.track_source = None;
         self.confirm = None;
         self.save_as = None;
@@ -209,6 +218,8 @@ impl DayEditorUi {
     }
 
     pub fn start_loading(&mut self, item: Uuid) {
+        self.key_prompt = None;
+        self.key_saving = None;
         self.pending_tool = None;
         self.undo.clear();
         self.open = true;
@@ -278,7 +289,16 @@ impl DayEditorUi {
         let (pos, sky_track) = (self.pos, self.sky_track);
         self.rendered()?;
         let (doc, day) = (self.doc.as_ref()?, self.rendered.as_ref()?);
-        Some(doc.frames_at(day, pos, sky_track))
+        let (mut sky, water) = doc.frames_at(day, pos, sky_track);
+        if self.frame_key == self.selected.map(|index| (self.track, index))
+            && self.selected.is_some()
+            && self.playing.is_none()
+            && self.frame.choosing_sky_image()
+            && let Some(frame) = &self.frame.doc
+        {
+            sky = frame.sky();
+        }
+        Some((sky, water))
     }
 
     /// The editor follows a save (onInventoryCreated / Updated).
@@ -554,6 +574,7 @@ impl DayEditorUi {
             }
         }
         self.tool_dialog(ctx, p, &mut out);
+        self.key_dialog(ctx, p, &mut out);
         self.dialogs(ctx, p, &mut out);
         out
     }
@@ -672,6 +693,26 @@ impl DayEditorUi {
             super::menu::dropdown(&tools, p, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                 let sky = self.track != TRACK_WATER;
                 let count = self.doc.as_ref().map_or(0, |d| d.tracks[self.track].len());
+                if sky {
+                    for duplicate in [false, true] {
+                        let label = if duplicate {
+                            aurora_i18n::tr!("ui-eep-key-duplicate")
+                        } else {
+                            aurora_i18n::tr!("ui-eep-key-move")
+                        };
+                        if super::menu::item_if(
+                            ui,
+                            p,
+                            if duplicate { "copy-filled" } else { "clock" },
+                            label,
+                            self.can_retime(duplicate),
+                        ) {
+                            self.ask_key_time(duplicate);
+                            ui.close();
+                        }
+                    }
+                    widgets::divider(ui, p);
+                }
                 for tool in [SkyTool::Equinox, SkyTool::Stars, SkyTool::Fill] {
                     if sky
                         && super::menu::item_if(
@@ -856,6 +897,16 @@ impl DayEditorUi {
             };
             let tab = self.frame.tab_index();
             self.frame.start(doc, None, self.rights);
+            if track != TRACK_WATER
+                && let Some(opening) = self.opening.as_ref()
+            {
+                let layer = (0..track).rev().find(|&t| !opening.sky_tracks[t].is_empty()).unwrap_or(0);
+                let baseline = opening.sky_tracks[layer]
+                    .iter()
+                    .find(|(time, _)| *time == self.pos)
+                    .map_or_else(|| opening.sky_at(self.pos, layer), |(_, frame)| *frame);
+                self.frame.set_reset_reference(baseline);
+            }
             self.frame.set_tab(tab);
             self.frame_key = Some((track, index));
         }
@@ -871,8 +922,8 @@ impl DayEditorUi {
                 self.remember_track();
             }
             self.frame_drag_edit = ui.input(|i| i.pointer.primary_down());
-            if let (Some(f), Some(doc)) = (self.frame.doc.as_ref(), self.doc.as_mut()) {
-                doc.set_frame(track, index, f);
+            if let (Some(f), Some(doc)) = (self.frame.key_without_image_preview(), self.doc.as_mut()) {
+                doc.set_frame(track, index, &f);
             }
             self.changed(out);
         }
@@ -890,8 +941,19 @@ impl DayEditorUi {
         let Some((track, index)) = self.frame_key else {
             return false;
         };
-        if !self.frame.show_picker(ctx, p, world, images) {
+        let was_previewing = self.frame.choosing_sky_image();
+        let changed = self.frame.show_picker(ctx, p, world, images);
+        if self.frame.choosing_sky_image() {
+            // The viewport follows successive previews; the authored day owns
+            // its original texture until the picker closes with a selection.
+            return changed;
+        }
+        if !changed && !was_previewing {
             return false;
+        }
+        if was_previewing && self.doc.as_ref().and_then(|d| d.frame_doc(track, index)).as_ref() == self.frame.doc.as_ref() {
+            // Cancel or reselecting the original only restores the viewport.
+            return true;
         }
         self.remember_track();
         if let (Some(f), Some(doc)) = (self.frame.doc.as_ref(), self.doc.as_mut()) {
@@ -908,7 +970,7 @@ impl DayEditorUi {
         ui.horizontal(|ui| {
             if let Some((text, error)) = &self.message {
                 ui.label(RichText::new(text).size(11.5).color(if *error { p.danger } else { p.muted }));
-            } else if self.saving.is_some() {
+            } else if self.saving.is_some() || self.key_saving.is_some() {
                 ui.label(RichText::new(aurora_i18n::tr!("ui-env-editor-saving")).size(11.5).color(p.muted));
             } else if !can_inventory {
                 ui.label(
@@ -951,6 +1013,15 @@ impl DayEditorUi {
                     if can_inventory {
                         if super::menu::item_if(ui, p, "device-floppy-filled", aurora_i18n::tr!("common-save"), save) {
                             out.push(DayAction::Save);
+                        }
+                        if super::menu::item_if(
+                            ui,
+                            p,
+                            "sun-filled",
+                            aurora_i18n::tr!("ui-eep-key-save-as"),
+                            idle && self.key_saving.is_none() && self.extractable_key().is_some(),
+                        ) {
+                            self.ask_key_name();
                         }
                         if super::menu::item_if(ui, p, "copy-filled", aurora_i18n::tr!("common-save-as"), save_as) {
                             out.push(DayAction::SaveAsAsk);
@@ -1207,6 +1278,38 @@ impl DayEditorUi {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_live_sky_key_image_leaves_the_authored_track_unchanged() {
+        let mut ui = crate::ui::texture_picker::tests::PickerUi::new();
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let mut day = DayDoc::temperate_equinox();
+        let frame = SettingsDoc::from_llsd(aurora_llsd::llsd_map! {"type" => "sky"}).unwrap();
+        day.set_frame(TRACK_GROUND, 0, &frame);
+        let time = day.tracks[TRACK_GROUND][0].0;
+        let original = day.to_asset();
+        let mut editor = DayEditorUi::default();
+        editor.start(day, None, Rights::FREE);
+        editor.set_pos(time);
+        editor.frame.start(frame, None, Rights::FREE);
+        editor.frame_key = Some((TRACK_GROUND, 0));
+        editor.frame.demo_cloud_picker();
+        ui.settle(|ctx, p| {
+            editor.show_picker(ctx, p, &mut world, &HashMap::new());
+        });
+        ui.click(aurora_i18n::tr!("common-transparent"), |ctx, p| {
+            editor.show_picker(ctx, p, &mut world, &HashMap::new());
+        });
+        assert_eq!(editor.shown().unwrap().0.cloud_id, aurora_prim::te::TRANSPARENT_TEXTURE);
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), original);
+        ui.click(aurora_i18n::tr!("common-cancel"), |ctx, p| {
+            editor.show_picker(ctx, p, &mut world, &HashMap::new());
+        });
+        assert_eq!(editor.shown().unwrap().0.cloud_id, crate::world::eep::DEFAULT_CLOUD_ID);
+        assert_eq!(editor.doc.as_ref().unwrap().to_asset(), original);
+        assert!(editor.undo.is_empty());
+        assert!(!editor.dirty);
+    }
 
     /// The window switch is a renderer action even with an unsaved edit
     /// and a paused cursor between keys.

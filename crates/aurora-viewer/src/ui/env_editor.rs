@@ -170,6 +170,9 @@ impl EnvEditorUi {
         self.open = true;
         self.kind = Some(doc.kind());
         self.name = doc.name().to_owned();
+        if doc.kind() == SettingsKind::Sky {
+            self.set_reset_reference(doc.sky());
+        }
         self.doc = Some(doc);
         self.item = item;
         self.rights = rights;
@@ -585,6 +588,14 @@ impl EnvEditorUi {
         }
     }
 
+    pub(super) fn choosing_sky_image(&self) -> bool {
+        self.kind == Some(SettingsKind::Sky) && self.picker.open
+    }
+
+    pub(super) fn key_without_image_preview(&self) -> Option<std::borrow::Cow<'_, SettingsDoc>> {
+        Some(self.history.before_live_image(self.doc.as_ref()?))
+    }
+
     /// The texture picker of a texture control; applies the choice.
     pub fn show_picker(
         &mut self,
@@ -620,8 +631,9 @@ impl EnvEditorUi {
         };
         let image_closed = was_open && !self.picker.open && self.kind == Some(SettingsKind::Sky);
         let (Some(id), Some(slot)) = (chosen, slot) else {
-            if image_closed {
-                self.history.finish_image(doc);
+            if image_closed && self.history.finish_image(doc) {
+                self.dirty = self.history.dirty(doc);
+                return true;
             }
             return false;
         };
@@ -648,9 +660,8 @@ impl EnvEditorUi {
                 doc.edit_sky(&before, &after)
             }
         };
-        if image_closed {
-            self.history.finish_image(doc);
-        }
+        let restored = image_closed && self.history.finish_image(doc);
+        let changed = changed || restored;
         if changed {
             self.dirty = self.history.dirty(doc);
         }

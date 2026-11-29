@@ -65,7 +65,7 @@ impl App {
             let rights = Rights::from_item(crate::world::inventory::actions::held(&self.world.inventory, &it), doc.flags());
             if rights.save {
                 doc.set_name(&it.name);
-                doc.set_flags(rights.flags(doc.flags()));
+                doc.set_flags(doc.flags() | rights.flags(0));
             }
             self.day_editor.start(doc, Some(item), rights);
             self.show_day_edit();
@@ -92,14 +92,37 @@ impl App {
         let make_no_trans = restricted && !edited_no_trans;
         // the question's "ignore": its default answer, Yes, without asking
         let ask = make_no_trans && self.settings.confirm_no_transfer_settings;
+        // Sky keys embedded from inventory retain standard EEP restrictions even
+        // when the source item has stronger permissions than the asset payload.
+        let inventory_flags = self
+            .world
+            .inventory
+            .items
+            .get(&item)
+            .map_or(crate::world::env_edit::FLAG_NOSAVE, |it| {
+                Rights::from_item(crate::world::inventory::actions::held(&self.world.inventory, it), 0).flags(0)
+            });
         match (purpose, result) {
-            (DayFetch::Frame, Ok(data)) => match SettingsDoc::from_asset(data) {
+            (DayFetch::Frame, Ok(data)) => match SettingsDoc::from_asset(data).map(|mut frame| {
+                if frame.kind() == crate::world::env_select::SettingsKind::Sky && inventory_flags != 0 {
+                    frame.set_flags(frame.flags() | inventory_flags);
+                }
+                frame
+            }) {
                 Some(frame) if ask => self.day_editor.no_trans_ask = Some(NoTransLoad::Frame(frame)),
                 Some(frame) if make_no_trans => self.day_editor.accept_no_trans(NoTransLoad::Frame(frame), &mut out),
                 Some(frame) => self.day_editor.put_loaded_frame(&frame, &mut out),
                 None => self.day_editor.message = Some((aurora_i18n::tr!("ui-env-editor-load-failed", name = ""), true)),
             },
-            (DayFetch::Track, Ok(data)) => match DayDoc::from_asset(data) {
+            (DayFetch::Track, Ok(data)) => match DayDoc::from_asset(data).map(|mut day| {
+                let flags = day.flags() | inventory_flags;
+                if flags != 0 {
+                    for (_, frame) in day.tracks.iter_mut().skip(1).flatten() {
+                        frame.insert("flags", (frame["flags"].as_u32() | flags) as i32);
+                    }
+                }
+                day
+            }) {
                 Some(day) if ask => self.day_editor.no_trans_ask = Some(NoTransLoad::Track(day)),
                 Some(day) if make_no_trans => self.day_editor.accept_no_trans(NoTransLoad::Track(day), &mut out),
                 Some(day) => self.day_editor.track_source = Some(day),
@@ -194,6 +217,7 @@ impl App {
                 }
                 DayAction::Save => self.day_editor_save(None),
                 DayAction::SaveAs(name) => self.day_editor_save(Some(name)),
+                DayAction::SaveKeyAs(name) => self.day_editor_save_key(name),
                 DayAction::ApplyLocal => {
                     if let Some(day) = self.day_editor.rendered().cloned() {
                         self.world.eep.apply_local_day(day);
@@ -289,6 +313,83 @@ impl App {
                     data: doc.to_asset(),
                 });
             }
+        }
+    }
+
+    /// A selected sky is a new inventory item; the day retains its own item, name and dirty state.
+    fn day_editor_save_key(&mut self, name: String) {
+        if self.day_key_save.is_some() || !self.env_editor_access().inventory {
+            return;
+        }
+        if let Err(reason) = crate::text_validation::require(crate::text_validation::Policy::Ascii, &name) {
+            self.day_editor.message = Some((reason, true));
+            return;
+        }
+        let deny = || (aurora_i18n::tr!("ui-eep-key-save-rights").to_owned(), true);
+        let Some(mut sky) = self.day_editor.extractable_key() else {
+            self.day_editor.message = Some(deny());
+            return;
+        };
+        if let Some(field) = crate::world::env_apply::local_texture(sky.llsd_ref(), false, &|id| {
+            !id.is_nil() && self.world.local_assets.contains_key(&id)
+        }) {
+            self.day_editor.message = Some((aurora_i18n::tr!("ui-env-apply-local-fixed", field = field.label()), true));
+            return;
+        }
+        let inventory = &self.world.inventory;
+        let parent = crate::world::inventory::actions::system(inventory, 56).unwrap_or(inventory.root);
+        let mut next_owner = self
+            .settings
+            .inventory
+            .creation_permissions
+            .for_item(aurora_net::inventory::operations::NewItem::Settings(0))
+            .expect("settings creation permissions")
+            .next_owner;
+        if let Some(id) = self.day_editor.item {
+            let Some(item) = inventory.items.get(&id) else {
+                self.day_editor.message = Some(deny());
+                return;
+            };
+            let held = Rights::from_item(crate::world::inventory::actions::held(inventory, item), sky.flags());
+            if !(held.copy && held.modify && held.save) {
+                self.day_editor.message = Some(deny());
+                return;
+            }
+            sky.set_flags(sky.flags() | held.flags(0));
+            next_owner &= item.next_owner_mask;
+        }
+        let request = Uuid::new_v4();
+        sky.set_name(&name);
+        let next_owner_mask = Some(Rights::from_flags(sky.flags()).next_owner_mask(next_owner));
+        self.day_key_save = Some(request);
+        self.day_editor.key_saving = Some(request);
+        self.day_editor.message = None;
+        self.send(NetCommand::CreateSettingsItem {
+            request,
+            parent,
+            name,
+            subtype: 0,
+            next_owner_mask,
+            data: sky.to_asset(),
+        });
+    }
+
+    pub(super) fn day_key_saved(&mut self, request: Uuid, result: Result<aurora_net::inventory::InvItem, String>) {
+        self.day_key_save = None;
+        let (text, error) = match result {
+            Ok(item) => {
+                let text = aurora_i18n::tr!("ui-eep-key-saved", name = item.name.clone());
+                self.world.inventory.add_items(vec![item]);
+                (text, false)
+            }
+            Err(reason) => (reason, true),
+        };
+        if self.day_editor.key_saving == Some(request) {
+            self.day_editor.key_saving = None;
+            self.day_editor.message = Some((text, error));
+        } else {
+            use crate::world::notice_topics::Topic;
+            self.world.system_notice(text, if error { Topic::Warning } else { Topic::Items });
         }
     }
 

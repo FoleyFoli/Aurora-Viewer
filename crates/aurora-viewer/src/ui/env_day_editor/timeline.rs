@@ -11,7 +11,7 @@ pub(super) fn tool_label(tool: SkyTool) -> &'static str {
     }
 }
 
-fn clock(pos: f32) -> String {
+pub(super) fn clock(pos: f32) -> String {
     let minutes = (pos.clamp(0., 1.) * 1440.).round() as u32;
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
@@ -97,12 +97,7 @@ impl DayEditorUi {
                     .range(0.0..=1440.0)
                     .speed(1.0)
                     .custom_formatter(|v, _| clock(v as f32 / 1440.0))
-                    .custom_parser(|s| {
-                        let (h, m) = s.trim().split_once(':')?;
-                        let h = h.parse::<u16>().ok()?;
-                        let m = m.parse::<u16>().ok()?;
-                        (m < 60 && (h < 24 || h == 24 && m == 0)).then_some(f64::from(60 * h + m))
-                    }),
+                    .custom_parser(|s| key_actions::minutes(s).map(f64::from)),
             );
             if response.changed() {
                 self.playing = None;
@@ -187,7 +182,10 @@ impl DayEditorUi {
                 if let Some((i, &t)) = hit.filter(|_| pt.y >= lane.top() - 2.) {
                     self.pos = t;
                     self.selected = Some(i);
-                    if resp.drag_started() && can {
+                    if resp.drag_started()
+                        && can
+                        && (self.track == TRACK_WATER || !ui.input(|i| i.modifiers.shift) || self.can_retime(true))
+                    {
                         self.drag = Some(Drag {
                             index: i,
                             copy: ui.input(|i| i.modifiers.shift),
