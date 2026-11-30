@@ -100,6 +100,9 @@ struct Publication {
     identity_at: Option<Instant>,
     first_update_delay: Option<Duration>,
     pose_at: Option<Instant>,
+    // First simulator observation at the final dimensions; a parcel reading
+    // sampled before this moment cannot prove a resize has been counted.
+    size_at: Option<Instant>,
     cost_at: Option<Instant>,
     reserved_next: Option<Uuid>,
     wait: Option<(&'static str, Instant)>,
@@ -166,6 +169,7 @@ impl BuildTool {
     }
     pub(crate) fn bind_draft_account(&mut self, agent: Uuid, grid: String) {
         self.reset_draft_gestures();
+        self.object_info = Default::default();
         self.draft_book = None;
         self.draft_session = DraftSession {
             account: Some((agent, grid)),
@@ -455,8 +459,8 @@ impl BuildTool {
         {
             return;
         }
-        // A running appearance sample is allowed to finish. The single queue
-        // scheduler waits for it before sending any new create-selected request.
+        // A sample retains its birth lane until identified; a known-cost
+        // removal can finish alongside publication on a roomy parcel.
         self.enqueue_local_ids(ids);
     }
 
@@ -595,7 +599,14 @@ impl BuildTool {
                 .is_some_and(|job| self.draft_session.pending.front().copied() != job.reserved_next)
             {
                 Some("earlier publication")
-            } else if self.preparing_previews() || self.placer_cleanup_pending() {
+            } else if self.object_placer.receipt.is_some()
+                || self.object_placer.history.replay_receipt().is_some()
+                || (self.preparing_previews()
+                    && self
+                        .preparation
+                        .retiring_cost_for_publish(self.object_placer.parcel.display_parcel().map(|(_, pool)| pool))
+                        .is_none())
+            {
                 Some("preview preparation or cleanup")
             } else if self.pending_create.is_some() || self.arrange_batch_active() || self.object_placer.history.busy() {
                 Some("another world operation")
@@ -639,6 +650,7 @@ impl BuildTool {
             stage.allow_unmeasured = policy.map_or(self.object_placer.allow_unmeasured, |source| source.allow_unmeasured);
             if let Some(sample) = self.object_placer.samples.get(&entry.item) {
                 stage.samples.insert(entry.item, sample.clone());
+                stage.inventory_revision = self.object_placer.inventory_revision;
             }
             self.draft_session.active = Some(Publication {
                 entry,
@@ -649,6 +661,7 @@ impl BuildTool {
                 identity_at: None,
                 first_update_delay: None,
                 pose_at: None,
+                size_at: None,
                 cost_at: None,
                 reserved_next: None,
                 wait: None,
@@ -806,14 +819,25 @@ impl BuildTool {
         }
     }
 
-    // Reserve each verified original-size root's measured cost before the
-    // next birth. Unknown quotes, resizes, tight parcels and LI caps serialize.
+    // Both the initial and final dimensions need an exact session quote.
+    // A duplicate may be born at either size. Keep the larger cost reserved
+    // until the simulator has confirmed the final pose, size and cost.
+    fn publication_peak_cost(world: &World, samples: &HashMap<Uuid, Sample>, entry: &DraftEntry) -> Option<i32> {
+        let sample = samples.get(&entry.item)?;
+        if !sample.fresh_rez || world.inventory.items.get(&entry.item)?.asset_id != sample.asset {
+            return None;
+        }
+        let original = sample.quote(sample.authored_size)?;
+        let target = sample.quote(sample.authored_size * Vec3::from_array(entry.scale))?;
+        i32::try_from(original.max(target)).ok()
+    }
+
     fn reserve_publication_for_overlap(&mut self, world: &World, job: &Publication, now: Instant) -> bool {
         if self.draft_session.settling.len() >= MAX_SETTLING
             || self.draft_session.held
+            || self.preparing_previews()
             || job.stage.max_li.is_some()
             || job.pose_at.is_none()
-            || job.entry.scale != [1.; 3]
         {
             return false;
         }
@@ -825,17 +849,7 @@ impl BuildTool {
         else {
             return false;
         };
-        if next.scale != [1.; 3] {
-            return false;
-        }
-        let Some(next_cost) = self
-            .object_placer
-            .samples
-            .get(&next.item)
-            .filter(|s| s.fresh_rez && world.inventory.items.get(&next.item).is_some_and(|row| row.asset_id == s.asset))
-            .and_then(|s| s.quote(s.authored_size))
-            .and_then(|li| i32::try_from(li).ok())
-        else {
+        let Some(next_cost) = Self::publication_peak_cost(world, &self.object_placer.samples, next) else {
             return false;
         };
         let Some(r) = job.stage.receipt.as_ref() else { return false };
@@ -845,7 +859,8 @@ impl BuildTool {
         let Some(sample) = job.stage.samples.get(&r.item) else {
             return false;
         };
-        let Some(cost) = sample.quote(sample.authored_size).and_then(|li| i32::try_from(li).ok()) else {
+        let target_size = sample.authored_size * Vec3::from_array(job.entry.scale);
+        let Some(cost) = Self::publication_peak_cost(world, &job.stage.samples, &job.entry) else {
             return false;
         };
         let Some(o) = Self::preview_index(world, r).and_then(|i| world.objects.get(i)) else {
@@ -863,7 +878,7 @@ impl BuildTool {
             || world.objects.awaiting_transform(o.key)
             || !o.position.abs_diff_eq(Vec3::from_array(job.entry.position), 0.002)
             || o.rotation.dot(Quat::from_array(job.entry.rotation)).abs() < 0.99999
-            || !same_dimensions(o.scale, sample.authored_size)
+            || !same_dimensions(o.scale, target_size)
             || budget.parcel_id(now) != Some(r.origin_parcel)
             || budget.owner_pool(now) != Some(r.origin_pool)
             || budget.contains(world, off + Vec3::from_array(next.position), now) != Some(true)
@@ -872,7 +887,7 @@ impl BuildTool {
             return false;
         }
         if !job
-            .identity_at
+            .size_at
             .is_some_and(|at| budget.observed_publication(r.origin_pool, r.origin_parcel, minimum, at, now))
         {
             budget.record_pool_commit(r.origin_pool, minimum, now);
@@ -1126,6 +1141,9 @@ impl BuildTool {
             size: ORIGINAL,
             axes: AxisEdits::default(),
         };
+        if !job.submitted {
+            self.object_placer.sync_inventory(world);
+        }
         if !job.submitted && job.entry.scale != [1.; 3] {
             let Some(sample) = self.object_placer.samples.get(&id) else {
                 self.status = aurora_i18n::tr!("arrange-publish-scale-waiting").into();
@@ -1151,12 +1169,55 @@ impl BuildTool {
             aim.axes = AxisEdits::exact(target);
         }
         self.object_placer.aim = Some(aim);
+        if job.submitted {
+            // A simulator-echoed scale can release its tagged cost request
+            // immediately. Never use the optimistic local transform as an echo.
+            if let Some(r) = self.object_placer.receipt.as_mut()
+                && let Some(size) = r.awaiting_size
+                && let Some(o) = Self::preview_index(world, r).and_then(|i| world.objects.get(i))
+                && !world.objects.awaiting_transform(o.key)
+                && same_dimensions(o.scale, size)
+            {
+                r.next_probe = now;
+            }
+            // Identity and size echoes invalidate the old parcel reading.
+            // Process them before requesting its replacement to avoid
+            // discarding a request sent earlier in this same frame.
+            self.update_placer_receipt(world, now);
+        }
         if let Some(command) = self.object_placer.parcel.track(world, Some(root), now) {
             self.send(command);
         }
         if !job.submitted {
-            if self.object_placer.parcel.admission(now).is_none() {
+            // The normal placement tool is parked in job.stage during this
+            // call. Another gesture could have taken its lane during preflight.
+            if job.stage.receipt.is_some()
+                || job.stage.history.busy()
+                || job.stage.history.replay_receipt().is_some()
+                || self.pending_create.is_some()
+                || job.stage.next_preview.is_some_and(|until| now < until)
+            {
+                return job.waiting("another world operation", now);
+            }
+            let Some((used, maximum)) = self.object_placer.parcel.admission(now) else {
                 return job.waiting("parcel preflight", now);
+            };
+            if self.preparing_previews() {
+                // Only acknowledged identities with a removal already sent
+                // can share this lane. Count every such sample in full even
+                // if the current simulator reading already includes it.
+                let pool = self.object_placer.parcel.owner_pool(now);
+                let retiring = self.preparation.retiring_cost_for_publish(pool);
+                let peak = Self::publication_peak_cost(world, &self.object_placer.samples, &job.entry);
+                if job.entry.scale != [1.; 3]
+                    || self.object_placer.max_li.is_some()
+                    || !retiring.zip(peak).is_some_and(|(cleanup, placement)| {
+                        maximum.saturating_sub(used) >= cleanup.saturating_add(placement).saturating_add(UNMEASURED_HEADROOM)
+                    })
+                {
+                    job.deadline = now + REPLY_TIMEOUT;
+                    return job.waiting("verified cache cleanup or parcel headroom", now);
+                }
             }
             self.object_placer.parcel.leave_surface();
             let before = self.out.len();
@@ -1168,7 +1229,7 @@ impl BuildTool {
                 // reading. Selection changes, donor loss, or other builders
                 // consuming capacity return us to serial operation.
                 let budget = &self.object_placer.parcel;
-                let cost = self.object_placer.admission_estimate(id).and_then(|v| i32::try_from(v).ok());
+                let cost = Self::publication_peak_cost(world, &self.object_placer.samples, &job.entry);
                 let space = budget.admission(now).map(|(used, max)| max.saturating_sub(used));
                 let stays_in_pool = previous
                     .stage
@@ -1234,7 +1295,7 @@ impl BuildTool {
             };
             let support_us = support.elapsed().as_micros();
             let prepare = Instant::now();
-            self.request_placement_birth(world, s, aim, region, now, birth);
+            self.send_placement_birth(world, s, aim, region, now, birth);
             log::debug!(
                 "Scene Builder Make Live {} local preparation: donor lookup {} us, support {} us, request {} us",
                 job.entry.id,
@@ -1277,7 +1338,6 @@ impl BuildTool {
             job.deadline = now + REPLY_TIMEOUT;
             return job.waiting("object identity", now);
         }
-        self.update_placer_receipt(world, now);
         let p = &self.object_placer;
         let Some(r) = &p.receipt else {
             self.status = aurora_i18n::tr!("arrange-draft-uncertain").into();
@@ -1307,6 +1367,13 @@ impl BuildTool {
             return job.waiting("authored properties", now);
         };
         let size = sample.authored_size * Vec3::from_array(job.entry.scale);
+        if let Some(o) = Self::preview_index(world, r).and_then(|i| world.objects.get(i)) {
+            if r.awaiting_size.is_some() || !same_dimensions(o.scale, size) {
+                job.size_at = None;
+            } else if !world.objects.awaiting_transform(o.key) {
+                job.size_at.get_or_insert(now);
+            }
+        }
         aim.axes = AxisEdits::exact(size);
         self.object_placer.aim = Some(aim);
         if let Some(r) = self.object_placer.receipt.as_mut()
@@ -1347,7 +1414,7 @@ impl BuildTool {
         if !self.draft_session.settling.is_empty() && job.reserved_next.is_none() {
             return job.waiting("earlier confirmation", now);
         }
-        self.keep_placer_copy_after_observation(world, aim, now, job.identity_at.filter(|_| job.entry.scale == [1.; 3]));
+        self.keep_placer_copy_after_observation(world, aim, now, job.size_at);
         Step::Finished(root_id)
     }
 }

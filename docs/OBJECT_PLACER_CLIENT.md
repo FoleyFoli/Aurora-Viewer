@@ -121,6 +121,8 @@ The eye in the Build title bar toggles the placement highlight. The held object 
 
 ## Land impact
 
+Scene Builder retains the last simulator-measured cost and its X/Y/Z dimensions for an eligible original. Pack links to that original share the measurement across logins. Resizing can change LI. Draft estimates reuse a stored cost at matching dimensions, while Make Live checks the current parcel and the live object. [Build 28 storage and verification](SCENE_BUILDER_28.md)
+
 On the staging parcel, **340 (+13)** over **353 / 800** means that the copy accounts for 13 LI of the 353 in use. Clicking to commit it leaves that total alone. Rezzing the following preview can then increase usage. The footer retains the last reported total while refreshing the same parcel. It changes when the simulator reports a usage change or you enter another parcel. Unknown contributions are marked as pending until the simulator supplies the cost.
 
 When the viewer has confirmed that you lack build rights at the target, the Land Impact footer reads **You do not have permission to build on this parcel.** The placement gate checks the destination, including the parcel containing the computed root. An unresolved parcel or a root across a parcel boundary has its own status. Moving back to an eligible parcel resumes the normal checks automatically.

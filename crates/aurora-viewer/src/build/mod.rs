@@ -47,6 +47,7 @@ mod arrange_sampler;
 pub(crate) mod local_draft;
 pub mod materials;
 mod new_defaults;
+mod object_info;
 pub(crate) mod object_placer;
 pub(crate) mod object_placer_source;
 mod object_snap;
@@ -1192,6 +1193,7 @@ pub struct BuildTool {
     /// The "Place on surface" button and its preview.
     pub place: place::Place,
     pub(crate) object_placer: object_placer::ObjectPlacer,
+    object_info: object_info::ObjectInfoCache,
     pub(crate) placement_aim: placement_aim::PlacementAim,
     arrange_select: object_placer::selection::Selection,
     pub(crate) arrange_line: Option<arrange_line::Draft>,
@@ -1318,6 +1320,7 @@ impl Default for BuildTool {
             align: align::Align::default(),
             place: place::Place::default(),
             object_placer: Default::default(),
+            object_info: Default::default(),
             placement_aim: Default::default(),
             arrange_select: Default::default(),
             arrange_line: None,

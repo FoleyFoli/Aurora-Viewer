@@ -69,6 +69,7 @@ pub(super) struct Preview {
     scratch: Vec<PreviewInstance>,
     wanted: HashSet<Uuid>,
     visible_missing: HashSet<Uuid>,
+    cold_bounds: HashMap<Uuid, Option<(Vec3, Vec3)>>,
     demand_region: Option<(aurora_net::RegionHandle, Option<Uuid>)>,
     cache_full_in_view: bool,
     active: Option<Uuid>,
@@ -268,6 +269,23 @@ fn marker_mesh() -> (Vec<Vertex>, Vec<u16>) {
     (vertices, indices)
 }
 
+// A returned source shows only its measured footprint while the real
+// appearance streams. The fallback remains the small root marker.
+fn marker_pose(entry: &PreviewInstance, bounds: Option<(Vec3, Vec3)>) -> Mat4 {
+    let Some((min, max)) = bounds else {
+        return Mat4::from_translation(entry.position);
+    };
+    let half = (max - min) * 0.5;
+    let center = Vec3::new(min.x + half.x, min.y + half.y, min.z);
+    Mat4::from_scale_rotation_translation(entry.scale, entry.rotation, entry.position)
+        * Mat4::from_translation(center)
+        * Mat4::from_scale(Vec3::new(half.x.max(0.01) / 0.135, half.y.max(0.01) / 0.135, 1.))
+}
+
+fn marker_radius(bounds: Option<(Vec3, Vec3)>) -> f32 {
+    bounds.map_or(0.91, |(min, max)| min.abs().max(max.abs()).length() + 0.05)
+}
+
 // Diffuse alpha can define the entire silhouette of foliage. Auxiliary maps
 // can finish streaming through the ordinary pinned texture references.
 fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &[Uuid; 4], repeats: f32) -> bool {
@@ -281,7 +299,7 @@ fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &
             }
         }
     }
-    streamer.is_settled(&maps[0]) && !streamer.is_unavailable(&maps[0])
+    streamer.is_settled(&maps[0]) && (!streamer.is_unavailable(&maps[0]) || streamer.is_server_missing(&maps[0]))
 }
 
 fn put_record(renderer: &mut Renderer, slots: &mut Vec<u32>, used: &mut usize, record: DrawRecord) -> u32 {
@@ -401,11 +419,14 @@ impl Scene {
                 .get(&e.item)
                 .filter(|_| self.arrange_preview.wanted.contains(&e.item));
             let Some(template) = t else {
-                // The small circular marker is the only visible target while a
-                // template loads. Accept its center as well as its thin rim.
-                if ray.1.z.abs() > 1e-6 {
-                    let t = (e.position.z + 0.025 - ray.0.z) / ray.1.z;
-                    if t > 0.0 && t < distance && (ray.0 + ray.1 * t - e.position).truncate().length_squared() <= 0.135f32.powi(2) {
+                // Use the same footprint as the drawn ring, including the root
+                // offset of an asymmetric linkset. Its center remains selectable.
+                let bounds = self.arrange_preview.cold_bounds.get(&e.item).copied().flatten();
+                let inv = marker_pose(e, bounds).inverse();
+                let (origin, direction) = (inv.transform_point3(ray.0), inv.transform_vector3(ray.1));
+                if direction.z.abs() > 1e-6 {
+                    let t = (0.025 - origin.z) / direction.z;
+                    if t > 0.0 && t < distance && (origin + direction * t).truncate().length_squared() <= 0.135f32.powi(2) {
                         distance = t;
                         best = Some((id, t));
                     }
@@ -692,10 +713,9 @@ impl Scene {
             {
                 return None;
             }
-            if let Some(sculpt) = object.visual_volume().sculpt.filter(|s| s.is_mesh()) {
-                self.meshes.need(sculpt.texture, 512., false);
-            }
-            ready_parts += usize::from(gpu.geometry_built() && gpu.geom == Self::object_geom_key(object, 3));
+            let high = Self::object_geom_key(object, 3);
+            let high_built = gpu.geometry_built() && gpu.geom == high;
+            ready_parts += usize::from(high_built);
             // A slow mesh on an earlier link must not postpone the texture
             // requests of a later link whose faces already exist.
             for face in gpu
@@ -708,8 +728,31 @@ impl Scene {
                 base_pending |= !base_ready;
                 ready_parts += usize::from(base_ready);
             }
+            // Queue the real high-detail shape for every eligible link during
+            // the first pass. An offscreen sample can still be drawn at a low
+            // LOD while the normal scene sync catches up with arrange_detail.
+            if object.pcode == aurora_prim::params::LL_PCODE_VOLUME
+                && let Some(key) = high
+            {
+                if !high_built {
+                    self.request_geom(key, object, super::MeshNeed { px: 512., own: false });
+                }
+                if let Some(rest) = immutable_key(key).filter(|rest| *rest != key) {
+                    self.request_geom(rest, object, super::MeshNeed { px: 512., own: false });
+                }
+            }
         }
         progress.insert(item, ready_parts);
+        if !membership_ready || base_pending {
+            *stage = if !membership_ready && base_pending {
+                "linkset stability and base textures"
+            } else if base_pending {
+                "base textures"
+            } else {
+                "linkset stability"
+            };
+            return None;
+        }
         let (pos, rot, false) = self.xf_cache.get(index).or_else(|| Self::object_transform(world, index, now, 0))? else {
             return None;
         };
@@ -786,9 +829,6 @@ impl Scene {
                     continue;
                 }
                 let maps = [f.tex_id, f.aux_tex[0], f.aux_tex[1], f.aux_tex[2]];
-                if !membership_ready || base_pending {
-                    continue;
-                }
                 if sample.faces.len() == MAX_TEMPLATE_FACES {
                     return None;
                 }
@@ -801,16 +841,8 @@ impl Scene {
                 sample.push_face(f, source_key, key, &geom, material, to_local * model, maps)?;
             }
         }
-        if !membership_ready || base_pending || sample.faces.is_empty() {
-            *stage = if !membership_ready && base_pending {
-                "linkset stability and base textures"
-            } else if !membership_ready {
-                "linkset stability"
-            } else if base_pending {
-                "base textures"
-            } else {
-                "renderable faces"
-            };
+        if sample.faces.is_empty() {
+            *stage = "renderable faces";
             return None;
         }
         // These are ordinary scene-cache references; no private asset files.
@@ -848,6 +880,7 @@ impl Scene {
         }
         let mut p = std::mem::take(&mut self.arrange_preview);
         p.scratch.clear();
+        p.cold_bounds.clear();
         p.wanted.clear();
         p.visible_missing.clear();
         p.demand_region = demand_region(world);
@@ -868,7 +901,16 @@ impl Scene {
                     return false;
                 }
                 let t = p.templates.get(&entry.item);
-                let radius = t.map_or(0.91, |s| s.radius) * entry.scale.max_element();
+                let radius = t.map_or_else(
+                    || {
+                        marker_radius(
+                            *p.cold_bounds
+                                .entry(entry.item)
+                                .or_insert_with(|| tool.historical_arrange_bounds(world, entry.item)),
+                        )
+                    },
+                    |s| s.radius,
+                ) * entry.scale.max_element();
                 let count = t.map_or(1, |s| s.faces.len());
                 if view.eye.distance_squared(entry.position) > (self.draw_distance + radius).powi(2)
                     || !view.sphere_visible(entry.position, radius)
@@ -1035,7 +1077,8 @@ impl Scene {
             // The journal can be restored before the inventory arrives. Its
             // neutral marker contains no visual information about the asset.
             let template = p.wanted.contains(&entry.item).then(|| p.templates.get_mut(&entry.item)).flatten();
-            let radius = template.as_ref().map_or(0.91, |s| s.radius) * entry.scale.max_element();
+            let bounds = p.cold_bounds.get(&entry.item).copied().flatten();
+            let radius = template.as_ref().map_or_else(|| marker_radius(bounds), |s| s.radius) * entry.scale.max_element();
             if used + template.as_ref().map_or(1, |s| s.faces.len()) > MAX_VISIBLE_FACES {
                 continue;
             }
@@ -1100,7 +1143,7 @@ impl Scene {
                 }
                 if let Some(mesh) = p.marker {
                     let mut material = DrawRecord {
-                        model: Mat4::from_translation(entry.position).to_cols_array_2d(),
+                        model: marker_pose(entry, bounds).to_cols_array_2d(),
                         base_color: [0.88, 0.67, 0.27, 1.],
                         ..Default::default()
                     };
@@ -1327,6 +1370,10 @@ mod tests {
         assert!(!request_preview_maps(&mut scene.textures, &[unknown, blank, blank, blank], 1.));
         assert!(request_preview_maps(&mut scene.textures, &[blank, unknown, unknown, unknown], 1.));
         assert!(request_preview_maps(&mut scene.textures, &[Uuid::nil(); 4], 1.));
+        // A confirmed missing face texture can use the same missing-image
+        // display as the world copy. A retrying download still holds capture.
+        scene.textures.test_missing(unknown);
+        assert!(request_preview_maps(&mut scene.textures, &[unknown, blank, blank, blank], 1.));
     }
 
     #[test]
@@ -1402,6 +1449,27 @@ mod tests {
             assert_eq!(material.rez, [0; 4]);
             assert_eq!(material.anchor(), None);
         }
+    }
+
+    #[test]
+    fn arrange_cold_footprint_follows_measured_linkset_offset_and_draft_scale() {
+        let entry = PreviewInstance {
+            entry_id: None,
+            item: Uuid::new_v4(),
+            saved_local: true,
+            position: Vec3::new(40., 50., 10.),
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::new(2., 3., 1.),
+        };
+        let pose = marker_pose(&entry, Some((Vec3::new(-2., 1., -1.), Vec3::new(6., 3., 4.))));
+        let rim = Vec3::new(0.135, 0., 0.025);
+        let far_x = pose.transform_point3(rim);
+        assert!(far_x.abs_diff_eq(Vec3::new(34., 62., 9.025), 0.0001));
+        assert!(
+            marker_pose(&entry, None)
+                .transform_point3(rim)
+                .abs_diff_eq(entry.position + rim, 0.0001)
+        );
     }
 
     #[test]

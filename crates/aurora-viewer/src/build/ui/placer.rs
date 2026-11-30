@@ -228,6 +228,7 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
     let cache = super::placer_tree::CacheBadges {
         scene,
         preparation: &tool.preparation,
+        info: &tool.object_info,
     };
     tool.ui.placer_tree.layer = Some(ui.layer_id());
     let s = &mut tool.object_placer.sources;
@@ -452,6 +453,7 @@ fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mu
     let cache = super::placer_tree::CacheBadges {
         scene,
         preparation: &tool.preparation,
+        info: &tool.object_info,
     };
     let s = &mut tool.object_placer.sources;
     let state = &mut tool.ui.placer_tree;
@@ -939,7 +941,12 @@ fn transform_controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
         }
     });
     let can_scale = scale == PlacementScale::Ready;
-    let authored = item.and_then(|id| engine.draft_original_size(world, id));
+    let authored = item.and_then(|id| {
+        engine.draft_original_size(world, id).or_else(|| {
+            let row = world.inventory.items.get(&id)?;
+            Some(glam::Vec3::from(tool.object_info.get(row)?.authored_size))
+        })
+    });
     let (value, reset) = number_row(
         ui,
         tr!("placer-held-scale"),

@@ -1,6 +1,12 @@
-# Try Scene Builder 27
+# Try Scene Builder 28
 
-Run **Build Release.cmd**, launch `Viewer-27-Release\aurora-viewer.exe`, and check **About** for `scene-builder.27`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+Run **Build Release.cmd**, launch `Viewer-28-Release\aurora-viewer.exe`, and check **About** for `scene-builder.28`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+
+## Check Build 28 on your parcel
+
+1. Open a pack with a linked prim product box and a mesh rock. Let at least one object prepare. If a recoverable appearance failure occurs, leave the row alone. Watch other items advance and hover the failing row for its attempt number or final reason. An unidentified rez or a direct refusal to rez overhead has its own stop reason.
+2. Place one of the measured originals in a local draft. Quit the viewer, log in to the same account and grid, and return to the parcel. Check the original's saved LI, the placeholder size and the transition to full appearance. A link to the same original in another pack should show the same measurement. A new inventory copy has its own record.
+3. Compare a Make Live batch at authored size with a batch at one repeated measured size and a batch with random scale. Check the world count, dimensions, parcel capacity, and absence of leftover temporary samples. Launch **Trace Scene Builder.cmd** for timings.
 
 ## Five-minute controls check
 
@@ -49,7 +55,7 @@ The viewer log records total Make Live time and the confirmed object count. To c
 
 ```powershell
 $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug,aurora_viewer::scene::arrange_preview=debug'
-& '.\Viewer-27-Release\aurora-viewer.exe'
+& '.\Viewer-28-Release\aurora-viewer.exe'
 ```
 
 ## Earlier Arrange behavior

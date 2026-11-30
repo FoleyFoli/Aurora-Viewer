@@ -2528,6 +2528,13 @@ impl TextureStreamer {
         self.entries.get(id).is_some_and(Entry::unavailable)
     }
 
+    /// The asset service reported this texture missing or inaccessible.
+    /// Transient errors also make a texture unavailable after several failures,
+    /// but do not authorize using the missing-image display for a preview yet.
+    pub(super) fn is_server_missing(&self, id: &Uuid) -> bool {
+        self.entries.get(id).is_some_and(|e| e.gone)
+    }
+
     /// A face with this texture shows what it will show for now: loaded,
     /// not coming (`is_unavailable`), or drawn without a download (the
     /// blank, the flat grey of IMG_DEFAULT and the built-in transparent

@@ -435,6 +435,7 @@ struct Receipt {
     transfer: Option<ParcelTransfer>,
     settled_used: Option<i32>,
     confirmed_cost: Option<u32>,
+    measured_resource_cost: Option<f32>,
     // Only a reply requested for the current echoed size may price a preview.
     cost_tag: Option<u64>,
     retry_cost_at: Instant,
@@ -1158,7 +1159,7 @@ fn before_resize(used: i32, r: &Receipt, cost: Option<u32>) -> i32 {
     accounted.max(r.baseline)
 }
 
-fn measured(cost: f32) -> Option<u32> {
+pub(super) fn measured(cost: f32) -> Option<u32> {
     // Use a conservative whole LI for an admission check.
     (cost.is_finite() && cost > 0.0 && cost < u32::MAX as f32).then(|| cost.ceil().max(1.0) as u32)
 }
@@ -2205,6 +2206,7 @@ impl BuildTool {
             transfer: None,
             settled_used: None,
             confirmed_cost: None,
+            measured_resource_cost: None,
             cost_tag: None,
             retry_cost_at: now,
             root: None,
@@ -2573,6 +2575,7 @@ impl BuildTool {
     }
 
     pub(super) fn update_placer_receipt(&mut self, world: &World, now: Instant) {
+        self.object_info.poll();
         self.object_placer.select_account(world.agent_id);
         self.object_placer.offsets.flush_if_idle(now);
         self.reconnect_placer_cleanup(world, now);
@@ -2757,8 +2760,17 @@ impl BuildTool {
             } else if r.awaiting_size.is_none()
                 && let Some(profile) = self.object_placer.samples.get_mut(&r.item)
                 && same_dimensions(root.scale, profile.shown_size)
-                && let Some(cost) = self.costs.objects.get(&uuid).and_then(|cost| measured(cost.linked_set))
+                && let Some(resource_cost) = self.costs.objects.get(&uuid).map(|cost| cost.linked_set)
+                && let Some(cost) = measured(resource_cost)
             {
+                if (r.confirmed_cost.is_none() || r.measured_resource_cost != Some(resource_cost))
+                    && profile.fresh_rez
+                    && profile.root == uuid
+                    && let Some(row) = items.get(&r.item)
+                {
+                    self.object_info.cost(row, profile.authored_size, root.scale, resource_cost);
+                }
+                r.measured_resource_cost = Some(resource_cost);
                 r.confirmed_cost = Some(cost);
                 profile.quotes.insert(dimension_key(profile.shown_size), cost);
             } else if r.awaiting_size.is_none() && now >= r.retry_cost_at && r.cost_tag.is_none_or(|tag| !self.caps.contains_key(&tag)) {
@@ -4447,6 +4459,41 @@ mod tests {
         assert!(h.world.objects.index_of_uuid(&id).is_none());
         assert!(h.tool.object_placer.deferred.is_empty());
         assert_eq!(h.deletes.len(), 1);
+    }
+
+    #[test]
+    fn arrange_object_measurement_from_a_real_receipt_survives_relogin_without_granting_admission() {
+        let dir = std::env::temp_dir().join(format!("arrange-receipt-{}", Uuid::new_v4()));
+        let mut h = Harness::new();
+        h.tool.load_object_measurements(&dir, h.world.agent_id, "grid");
+        h.aim();
+        h.pump(None);
+        h.ready();
+        let item = h.tool.object_placer.receipt.as_ref().unwrap().item;
+        let row = &h.world.inventory.items[&item];
+        assert_eq!(h.tool.object_info.get(row).unwrap().cost.unwrap().displayed_li(), 1);
+
+        let mut next = Harness::new();
+        next.world.inventory.add_items(vec![row.clone()]);
+        // Login inventory responses advance the generation after pack selection.
+        // Refresh the pack as the real browser does before asking it for an offer.
+        next.tool.object_placer.sources.refresh(&mut next.world.inventory);
+        next.tool.object_placer.sources.apply_filter(vec![item]);
+        assert_eq!(next.tool.object_placer.sources.current_item(&next.world), Some(item));
+        next.tool.load_object_measurements(&dir, next.world.agent_id, "grid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while next.tool.object_info.get(&next.world.inventory.items[&item]).is_none() {
+            next.tool.update_placer_receipt(&next.world, next.now);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(next.tool.historical_arrange_bounds(&next.world, item).is_some());
+        assert_eq!(next.tool.object_placer.admission_estimate(item), None);
+        next.tool.object_placer.max_li = Some(8);
+        next.aim();
+        next.pump(None);
+        assert_eq!(next.sends, 0, "a historical measurement cannot authorize a strict-limit rez");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -165,7 +165,7 @@ fn scene_builder_cold_cache_waits_for_confirmed_cost_before_overlapping() {
 }
 
 #[test]
-fn arrange_prepare_auto_times_out_and_does_not_loop_on_an_unsupported_appearance() {
+fn arrange_prepare_auto_retries_incomplete_appearance_twice_then_stops() {
     let (mut h, scene, _) = batch_fixture();
     h.world.agent.position = h.point + Vec3::Z;
     h.tool.use_memory_draft(&h.world);
@@ -173,16 +173,50 @@ fn arrange_prepare_auto_times_out_and_does_not_loop_on_an_unsupported_appearance
     h.tool.object_placer.sources.select(&h.world.inventory, item);
     let (_, local) = wait_for_auto_sample(&mut h, &scene, item);
     // Never produce a GPU template, as can happen with unsupported content.
-    for _ in 0..480 {
+    for _ in 0..900 {
         auto_preparation_frame(&mut h, &scene);
     }
     assert!(!h.tool.preparing_previews());
-    assert_eq!(
-        h.tool.auto_preview_problem(item),
-        Some(aurora_i18n::tr!("arrange-auto-capture-timeout"))
+    let stopped = aurora_i18n::tr!(
+        "arrange-cache-exhausted",
+        total = 3,
+        reason = aurora_i18n::tr!("arrange-cache-appearance-incomplete")
     );
-    assert_eq!(h.sends, 1, "retrying on every timeout can rez copies indefinitely");
-    assert_eq!(h.deletes, [local]);
+    assert_eq!(h.tool.auto_preview_problem(item), Some(stopped.as_str()));
+    assert_eq!(h.sends, 3);
+    assert_eq!(h.deletes.len(), 3);
+    assert_eq!(h.deletes[0], local);
+    assert_eq!(h.deletes.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+}
+
+#[test]
+fn arrange_prepare_retries_pack_sibling_after_cleanup_with_unchanged_selection() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let current = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let sibling = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+    let (_, first) = wait_for_auto_sample(&mut h, &scene, current);
+    scene.install_test_arrange_template(current);
+    let (_, failed) = wait_for_auto_sample(&mut h, &scene, sibling);
+    for _ in 0..240 {
+        auto_preparation_frame(&mut h, &scene);
+        if h.deletes.contains(&failed) {
+            break;
+        }
+    }
+    assert!(h.deletes.contains(&first) && h.deletes.contains(&failed));
+    assert!(h.tool.preparation.retry_pending(sibling));
+    let (_, second) = wait_for_auto_sample(&mut h, &scene, sibling);
+    assert_ne!(failed, second);
+    scene.install_test_arrange_template(sibling);
+    for _ in 0..200 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert!(h.tool.auto_preview_problem(sibling).is_none());
+    assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(current));
+    assert_eq!(h.sends, 3);
+    assert!(h.deletes.contains(&second));
 }
 
 #[test]
@@ -414,7 +448,7 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
         }
         assert_eq!(
             h.tool.auto_preview_problem(selected),
-            Some(aurora_i18n::tr!("arrange-auto-rez-timeout"))
+            Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
         );
         assert!(h.tool.placer_cleanup_pending(), "a late birth is still possible");
         if late_birth {
@@ -426,4 +460,30 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
         assert_eq!(h.deletes.len(), usize::from(late_birth));
         assert_eq!(h.sends, usize::from(late_birth));
     }
+}
+
+#[test]
+fn arrange_cache_changing_site_does_not_repeat_an_unconfirmed_birth() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let selected = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    h.tool.object_placer.sources.select(&h.world.inventory, selected);
+    let dropped = hold_cache_rez(&mut h, &scene, &BuildSettings::default());
+    assert!(matches!(dropped, NetCommand::Build(BuildCmd::RezInventory(_))));
+    let terrain = BuildSettings {
+        arrange_cache_on_surface: true,
+        ..Default::default()
+    };
+    for _ in 0..220 {
+        h.now += Duration::from_millis(250);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, &terrain, Some(&scene), h.now);
+        h.pump(None);
+    }
+    assert_eq!(h.sends, 0, "changing sampling site duplicated a submitted rez");
+    assert_eq!(
+        h.tool.auto_preview_problem(selected),
+        Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
+    );
 }

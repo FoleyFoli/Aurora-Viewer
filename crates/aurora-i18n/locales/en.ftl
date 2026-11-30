@@ -17255,8 +17255,12 @@ arrange-draft-stopped = Queue stopped. A submitted copy can still finish. Remain
 arrange-draft-line-limit = A line can place up to 128 copies. Increase spacing or shorten the line.
 arrange-auto-hint = Missing appearances load automatically using a sample on nearby land where you can build.
 arrange-auto-loading = Loading a preview. The temporary sample can be visible to other residents.
-arrange-auto-capture-timeout = The sample appeared, but its appearance did not finish loading. Choose the object again to retry.
-arrange-auto-rez-timeout = The simulator did not confirm the sample. Check the parcel, then choose the object again to retry.
+arrange-cache-appearance-incomplete = The sample appeared, but its appearance did not finish loading.
+arrange-cache-birth-unconfirmed = The simulator did not confirm which sample was created. Check the parcel before requesting this object again.
+arrange-cache-preflight-timeout = The parcel did not return the information needed to prepare the object in time.
+arrange-cache-sample-vanished = The sample left the scene before its appearance was ready.
+arrange-cache-retrying = { $reason } Automatic attempt { $next } of { $total } is queued.
+arrange-cache-exhausted = { $reason } Preparation stopped after { $total } attempts.
 arrange-auto-denied = The parcel does not allow a sample here. Move to nearby land where you can build.
 
 arrange-prepare-action = Prepare previews
@@ -17386,3 +17390,5 @@ arrange-cache-terrain = Prepare previews on terrain
 arrange-cache-terrain-tip = Rez temporary samples on the terrain beneath your avatar. Other residents can see them. Turn this off for overhead sampling.
 arrange-overhead-rez-refused = The region refused the overhead rez. To retry on the ground, enable “Prepare previews on terrain”.
 arrange-cache-terrain-unavailable = No terrain within reach beneath your avatar. Move closer to the ground to prepare previews.
+
+arrange-object-measurement = Last measured { $li } LI at { $x } × { $y } × { $z } m. Resizing can change land impact.

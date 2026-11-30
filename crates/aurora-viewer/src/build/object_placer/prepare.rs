@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 // A no-target RezObject carries its supplied endpoint with BypassRaycast.
 // Leave room inside the interest/reach boundary, and never fall back to feet.
 pub(crate) const MAX_CACHE_SAMPLES: usize = 3;
+const MAX_CACHE_ATTEMPTS: u8 = 3;
 const TARGET_HEIGHT: f32 = 100.;
 const MIN_HEIGHT: f32 = 32.;
 fn overhead_site(position: Vec3, draw_distance: f32, reach: Option<f32>) -> Option<Vec3> {
@@ -47,14 +48,29 @@ struct Run {
     interrupted: bool,
 }
 
-/// Attempts are remembered within this draft session. Do not send
-/// another rez on a timeout: the first copy may still arrive. Explicitly
-/// selecting the asset again permits another try.
+// Scoped to this live session. Only failures are retained. A waiting entry
+// becomes eligible after its old UUID has retired and the backoff has elapsed.
+struct FailedSample {
+    asset: Uuid,
+    attempts: u8,
+    unresolved_birth: bool,
+    retry_at: Option<Instant>,
+    message: String,
+}
+
+#[derive(Clone, Copy)]
+enum SampleEnd {
+    Interrupted,
+    Retryable,
+    Terminal,
+    Unconfirmed,
+}
+
 #[derive(Default)]
 struct Automatic {
     scope: Option<(Option<Uuid>, u64)>,
     next_poll: Option<Instant>,
-    attempted: HashMap<Uuid, (Uuid, Option<String>)>,
+    attempted: HashMap<Uuid, FailedSample>,
     blocked_site: Option<(Vec3, Instant, String)>,
     passive: Option<Passive>,
     paused: bool,
@@ -99,6 +115,25 @@ impl Preparation {
         usize::from(self.cleanup.is_some()) + self.retiring.len()
     }
 
+    // Once a verified removal was sent, its root stays reserved until its kill
+    // arrives. Publication can share the same capacity pool across that wait.
+    pub(super) fn retiring_cost_for_publish(&self, pool: Option<(RegionHandle, Uuid, i32)>) -> Option<i32> {
+        if self.run.is_some() || !self.streaming.is_empty() || self.cleanup.is_some() {
+            return None;
+        }
+        self.retiring.iter().try_fold(0i32, |sum, receipt| {
+            if Some(receipt.origin_pool) != pool
+                || receipt.disputed
+                || receipt.root.is_none()
+                || receipt.local_id.is_none()
+                || receipt.removal_sent.is_none()
+            {
+                return None;
+            }
+            sum.checked_add(i32::try_from(receipt.confirmed_cost?).ok()?)
+        })
+    }
+
     // A fresh report can already count active samples. Reserving them again
     // is conservative and lets a crowded parcel fall back to serial caching.
     fn room_for_overlap(&self, pool: Option<(RegionHandle, Uuid, i32)>, free: i32, wanted: i32) -> bool {
@@ -120,7 +155,14 @@ impl Preparation {
     }
 
     pub(in crate::build) fn item_problem(&self, item: Uuid) -> Option<&str> {
-        self.automatic.attempted.get(&item).and_then(|(_, reason)| reason.as_deref())
+        self.automatic.attempted.get(&item).map(|failure| failure.message.as_str())
+    }
+
+    pub(in crate::build) fn retry_pending(&self, item: Uuid) -> bool {
+        self.automatic
+            .attempted
+            .get(&item)
+            .is_some_and(|failure| failure.retry_at.is_some())
     }
 }
 
@@ -261,11 +303,6 @@ impl BuildTool {
         };
         #[cfg(test)]
         let total = offer.items.len();
-        if let Some(&id) = offer.items.front()
-            && let Some(row) = world.inventory.items.get(&id)
-        {
-            self.preparation.automatic.attempted.insert(id, (row.asset_id, None));
-        }
         self.preparation.notice.clear();
         self.preparation.run = Some(Run {
             queued: if offer.automatic
@@ -392,7 +429,15 @@ impl BuildTool {
         }
     }
     pub(crate) fn cancel_draft_preparation(&mut self, world: &World) {
-        if self.preparation.offer.is_some() || self.preparing_previews() {
+        if self.preparation.offer.is_some()
+            || self.preparing_previews()
+            || self
+                .preparation
+                .automatic
+                .attempted
+                .values()
+                .any(|failure| failure.retry_at.is_some())
+        {
             self.preparation.automatic.scope = Some((self.object_placer.sources.selected, self.object_placer.sources.manual_revision));
             self.preparation.automatic.paused = true;
         }
@@ -401,8 +446,13 @@ impl BuildTool {
         let mut runs = std::mem::take(&mut self.preparation.streaming);
         runs.extend(self.preparation.run.take());
         for mut run in runs {
-            self.retire_prepare_sample(&mut run, world, Instant::now());
-            self.preparation.notice = aurora_i18n::tr!("arrange-prepare-stopped").into();
+            self.stop_preview_run(
+                &mut run,
+                world,
+                Instant::now(),
+                SampleEnd::Interrupted,
+                aurora_i18n::tr!("arrange-prepare-stopped").into(),
+            );
         }
         self.resume_prepare_cleanup(world, Instant::now());
     }
@@ -431,7 +481,7 @@ impl BuildTool {
             .blocked_site
             .as_ref()
             .map(|(_, _, why)| why.as_str())
-            .or_else(|| automatic.attempted.get(&item).and_then(|(_, why)| why.as_deref()))
+            .or_else(|| self.preparation.item_problem(item))
     }
 
     pub(in crate::build) fn auto_preparing(&self) -> bool {
@@ -465,9 +515,17 @@ impl BuildTool {
             return;
         }
         if self.preparation.automatic.on_terrain != settings.arrange_cache_on_surface {
-            // Changing the sampling site is an explicit retry, including failed pack siblings.
-            self.reset_auto_preparation();
-            self.preparation.automatic.on_terrain = settings.arrange_cache_on_surface;
+            // A different site can recover a refused rez. It cannot establish
+            // whether a previously unanswered creation left a copy on the land.
+            let automatic = &mut self.preparation.automatic;
+            let mut unresolved = std::mem::take(&mut automatic.attempted);
+            unresolved.retain(|_, failure| failure.unresolved_birth);
+            *automatic = Automatic {
+                scope: automatic.scope,
+                attempted: unresolved,
+                on_terrain: settings.arrange_cache_on_surface,
+                ..Default::default()
+            };
         }
         let sources = &self.object_placer.sources;
         let scope = (sources.selected, sources.manual_revision);
@@ -480,7 +538,10 @@ impl BuildTool {
             automatic.paused = false;
             automatic.passive = None;
             automatic.blocked_site = None;
-            if let Some(item) = sources.current_item(world) {
+            if let Some(item) = scope
+                .0
+                .and_then(|row| super::super::object_placer_source::object(&world.inventory, row))
+            {
                 automatic.attempted.remove(&item);
             }
         }
@@ -523,30 +584,50 @@ impl BuildTool {
         }
         let busy = &self.preparation.streaming;
         let retiring = &self.preparation.retiring;
-        let eligible = |id: &Uuid| {
+        let attempted = &automatic.attempted;
+        let available = |id: &Uuid| {
             !busy.iter().any(|r| r.offer.items.front() == Some(id))
                 && !retiring.iter().any(|r| r.item == *id)
                 && scene.arrange_can_sample(*id)
-                && world
-                    .inventory
-                    .items
-                    .get(id)
-                    .is_some_and(|row| automatic.attempted.get(id).is_none_or(|(asset, _)| *asset != row.asset_id))
                 && crate::app::inventory_drag::placer_cargo(world, *id).is_some_and(|row| row.id == *id)
         };
-        let mut item = sources
-            .current_item(world)
+        let first_pass = |id: &Uuid| {
+            available(id)
+                && attempted
+                    .get(id)
+                    .is_none_or(|failure| world.inventory.items[id].asset_id != failure.asset)
+        };
+        let selected_item = sources.current_item(world);
+        let mut item = selected_item
             .into_iter()
             .chain(scene.arrange_missing_preview_items(world))
-            .find(&eligible);
-        if item.is_none() && !automatic.pack_queue.is_empty() && scene.arrange_pack_has_room(sources) {
+            .find(&first_pass);
+        let pack_room = || scene.arrange_pack_has_room(sources);
+        if item.is_none() && !automatic.pack_queue.is_empty() && pack_room() {
             while let Some(id) = automatic.pack_queue.front().copied() {
-                if eligible(&id) {
+                if first_pass(&id) {
                     item = Some(id);
                     break;
                 }
                 automatic.pack_queue.pop_front();
             }
+        }
+        // A failed sibling may already have left the one-shot pack queue.
+        // Visit due retries after untouched entries, even with a different
+        // sibling selected. Choosing another pack cannot resurrect a stale job.
+        if item.is_none() {
+            item = attempted
+                .iter()
+                .filter_map(|(id, failure)| Some((failure.retry_at?, *id)))
+                .filter(|(at, id)| {
+                    *at <= now
+                        && available(id)
+                        && (selected_item == Some(*id)
+                            || scene.arrange_missing_preview_items(world).any(|missing| missing == *id)
+                            || sources.pack_contains_original(id) && pack_room())
+                })
+                .min()
+                .map(|(_, id)| id);
         }
         let Some(id) = item else {
             self.preparation.automatic.passive = None;
@@ -567,7 +648,16 @@ impl BuildTool {
                 && let Some(row) = world.inventory.items.get(&id)
             {
                 let automatic = &mut self.preparation.automatic;
-                automatic.attempted.insert(id, (row.asset_id, Some(reason.into())));
+                automatic.attempted.insert(
+                    id,
+                    FailedSample {
+                        asset: row.asset_id,
+                        attempts: 1,
+                        unresolved_birth: false,
+                        retry_at: None,
+                        message: reason.into(),
+                    },
+                );
                 automatic.passive = None;
                 return;
             }
@@ -613,21 +703,53 @@ impl BuildTool {
         );
     }
 
-    fn stop_preview_run(&mut self, run: &mut Run, world: &World, now: Instant, reason: String) {
-        if let Some(&id) = run.offer.items.front() {
-            if reason != aurora_i18n::tr!("arrange-prepare-stopped") {
-                log::debug!(
-                    "Scene Builder preview failed for {:?} ({}): {:?}",
-                    world.inventory.items.get(&id).map_or("<unavailable>", |row| row.name.as_str()),
-                    if run.on_terrain { "terrain" } else { "overhead" },
-                    reason
-                );
+    fn stop_preview_run(&mut self, run: &mut Run, world: &World, now: Instant, mut end: SampleEnd, mut reason: String) {
+        if matches!(end, SampleEnd::Interrupted) && run.stage.receipt.as_ref().is_some_and(|receipt| receipt.root.is_none()) {
+            end = SampleEnd::Unconfirmed;
+            reason = aurora_i18n::tr!("arrange-cache-birth-unconfirmed").into();
+        }
+        if run.offer.automatic
+            && !matches!(end, SampleEnd::Interrupted)
+            && let Some(&id) = run.offer.items.front()
+            && let Some(row) = world.inventory.items.get(&id)
+        {
+            // The source might have been replaced while the old sample streamed.
+            // A failure of that old revision cannot blacklist its replacement.
+            let asset = run.stage.receipt.as_ref().map_or(row.asset_id, |receipt| receipt.asset);
+            let previous = self.preparation.automatic.attempted.get(&id).filter(|old| old.asset == asset);
+            let attempts = previous.map_or(1, |old| old.attempts.saturating_add(1));
+            let retry_at = (matches!(end, SampleEnd::Retryable) && attempts < MAX_CACHE_ATTEMPTS)
+                .then(|| now + Duration::from_secs(if attempts == 1 { 2 } else { 6 }));
+            log::info!(
+                "Scene Builder preview {id}: attempt {attempts}/{MAX_CACHE_ATTEMPTS}, {}, {reason}",
+                if retry_at.is_some() { "queued retry" } else { "stopped" }
+            );
+            if matches!(end, SampleEnd::Retryable) {
+                reason = if retry_at.is_some() {
+                    aurora_i18n::tr!(
+                        "arrange-cache-retrying",
+                        next = attempts + 1,
+                        total = MAX_CACHE_ATTEMPTS,
+                        reason = reason.as_str()
+                    )
+                } else {
+                    aurora_i18n::tr!("arrange-cache-exhausted", total = attempts, reason = reason.as_str())
+                }
+                .to_string();
             }
-            if let Some((_, problem)) = self.preparation.automatic.attempted.get_mut(&id) {
-                *problem = Some(reason.clone());
-            }
+            self.preparation.automatic.attempted.insert(
+                id,
+                FailedSample {
+                    asset,
+                    attempts,
+                    unresolved_birth: matches!(end, SampleEnd::Unconfirmed),
+                    retry_at,
+                    message: reason.clone(),
+                },
+            );
         }
         self.retire_prepare_sample(run, world, now);
+        self.preparation.automatic.next_poll = None;
         self.preparation.notice = reason;
     }
 
@@ -661,6 +783,8 @@ impl BuildTool {
                     .is_some_and(|r| r.root.is_some() && !r.cancelled && !r.disputed)
             {
                 self.preparation.streaming.push(run);
+                // The identity lane is available on the next viewer tick.
+                self.preparation.automatic.next_poll = None;
             } else {
                 self.preparation.run = Some(run);
             }
@@ -673,9 +797,6 @@ impl BuildTool {
     fn advance_cache_run(&mut self, mut run: Run, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) -> Option<Run> {
         if self.draft_publishing() && run.offer.automatic && run.stage.receipt.is_none() && run.removed.is_none() {
             // An unsent warmup has no simulator work to reconcile.
-            if let Some(item) = run.offer.items.front() {
-                self.preparation.automatic.attempted.remove(item);
-            }
             return None;
         }
         let valid = !run.interrupted
@@ -691,20 +812,25 @@ impl BuildTool {
                 .chain(world.rlva_select_limit())
                 .all(|d| run.contact.distance(world.agent.position) <= d);
         if !valid {
-            let reason = if run.offer.automatic
-                && !run.interrupted
-                && now >= run.deadline
-                && let Some(receipt) = run.stage.receipt.as_ref().filter(|r| !r.cancelled && !r.disputed)
+            let (end, reason) = if run
+                .stage
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.root.is_none() && receipt.disputed)
             {
-                if receipt.root.is_some() {
-                    aurora_i18n::tr!("arrange-auto-capture-timeout")
-                } else {
-                    aurora_i18n::tr!("arrange-auto-rez-timeout")
+                (SampleEnd::Unconfirmed, aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
+            } else if run.offer.automatic && !run.interrupted && now >= run.deadline && self.current_offer(world, &run.offer) {
+                match &run.stage.receipt {
+                    None => (SampleEnd::Retryable, aurora_i18n::tr!("arrange-cache-preflight-timeout")),
+                    Some(r) if r.root.is_some() && !r.disputed && !r.cancelled => {
+                        (SampleEnd::Retryable, aurora_i18n::tr!("arrange-cache-appearance-incomplete"))
+                    }
+                    _ => (SampleEnd::Unconfirmed, aurora_i18n::tr!("arrange-cache-birth-unconfirmed")),
                 }
             } else {
-                aurora_i18n::tr!("arrange-prepare-stopped")
+                (SampleEnd::Interrupted, aurora_i18n::tr!("arrange-prepare-stopped"))
             };
-            self.stop_preview_run(&mut run, world, now, reason.into());
+            self.stop_preview_run(&mut run, world, now, end, reason.into());
             return None;
         }
         if let Some(root) = run.removed {
@@ -745,7 +871,13 @@ impl BuildTool {
         if crate::app::inventory_drag::placer_cargo(world, id).is_none()
             || (run.stage.receipt.is_none() && self.object_placer.receipt.is_some())
         {
-            self.stop_preview_run(&mut run, world, now, aurora_i18n::tr!("arrange-prepare-stopped").into());
+            self.stop_preview_run(
+                &mut run,
+                world,
+                now,
+                SampleEnd::Interrupted,
+                aurora_i18n::tr!("arrange-prepare-stopped").into(),
+            );
             return None;
         }
         if run.stage.sources.selected != Some(id) {
@@ -761,8 +893,10 @@ impl BuildTool {
         std::mem::swap(&mut self.object_placer, &mut run.stage);
         let started = self.object_placer.receipt.is_some();
         let mut stop = false;
+        let mut end = SampleEnd::Terminal;
         let mut reason = None;
         if started {
+            let previous_root = self.object_placer.receipt.as_ref().and_then(|receipt| receipt.root);
             self.update_placer_receipt(world, now);
             if run.first_update.is_none()
                 && self
@@ -775,6 +909,16 @@ impl BuildTool {
             }
             stop = self.object_placer.receipt.as_ref().is_none_or(|r| r.disputed || r.cancelled)
                 || self.object_placer.retry_on_click.is_some();
+            if stop && self.object_placer.receipt.as_ref().is_some_and(|receipt| receipt.disputed) {
+                end = SampleEnd::Unconfirmed;
+                reason = Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed").into());
+            }
+            if stop && previous_root.is_some_and(|root| world.objects.index_of_uuid(&root).is_none()) {
+                // Loss of interest in a UUID can look like deletion. No cleanup
+                // was acknowledged, so do not create another copy automatically.
+                end = SampleEnd::Unconfirmed;
+                reason = Some(aurora_i18n::tr!("arrange-cache-sample-vanished").into());
+            }
             if stop
                 && let Some(receipt) = self
                     .object_placer
@@ -791,7 +935,8 @@ impl BuildTool {
                         },
                     );
                 } else if now.saturating_duration_since(receipt.started) >= REPLY_TIMEOUT {
-                    reason = Some(aurora_i18n::tr!("arrange-auto-rez-timeout").into());
+                    end = SampleEnd::Unconfirmed;
+                    reason = Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed").into());
                 }
             }
         } else {
@@ -801,7 +946,7 @@ impl BuildTool {
             if self.object_placer.parcel.build_right(world, now) == crate::world::land::BuildRight::Denied {
                 let message = aurora_i18n::tr!("arrange-auto-denied").to_owned();
                 if run.offer.automatic {
-                    self.preparation.automatic.attempted.remove(&id);
+                    end = SampleEnd::Interrupted;
                     self.preparation.automatic.blocked_site = Some((world.agent.position, now + Duration::from_secs(30), message.clone()));
                 }
                 reason = Some(message);
@@ -882,7 +1027,7 @@ impl BuildTool {
         }
         if stop {
             let reason = reason.unwrap_or_else(|| aurora_i18n::tr!("arrange-prepare-stopped").into());
-            self.stop_preview_run(&mut run, world, now, reason);
+            self.stop_preview_run(&mut run, world, now, end, reason);
             return None;
         }
         if run.offer.automatic
@@ -903,7 +1048,6 @@ impl BuildTool {
                     "Scene Builder cache {id}: yielded verified sample to Make Live after {} ms",
                     elapsed.as_millis()
                 );
-                self.preparation.automatic.attempted.remove(&id);
                 self.preparation.automatic.pack_key = None;
                 self.retire_prepare_sample(&mut run, world, now);
                 return None;
@@ -935,6 +1079,15 @@ impl BuildTool {
             }
             run.appearance_ready = None;
             run.identity_ready = None;
+            if let Some((turn, authored, min, max, native_plant)) = scene.arrange_template_pose(world, id)
+                && let Some(sample) = run.stage.samples.get(&id)
+                && sample.fresh_rez
+                && receipt.root == Some(sample.root)
+                && sample.authored_size == authored
+                && let Some(row) = world.inventory.items.get(&id)
+            {
+                self.object_info.bounds(row, authored, turn, min, max, native_plant);
+            }
             run.stage.remember_draft_scale(world, id);
             if let Some(s) = run.stage.samples.remove(&id) {
                 self.object_placer.samples.insert(id, s);

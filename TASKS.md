@@ -1,4 +1,5 @@
 # Aurora Viewer — task tracking
+- 🟡 Scene Builder 28 (fork, 2026-11-30). Restore object measurements across logins, retry incomplete previews automatically, and overlap measured Make Live placements. [Build notes and live checks](docs/SCENE_BUILDER_28.md).
 - 🟡 Scene Builder 27 (fork, 2026-11-30). Retain manual headings, finish selection drags on release, prioritize visible line snaps, and overlap verified preview and publication work. [Build notes and live checks](docs/SCENE_BUILDER_27.md).
 - 🟡 Arrange 26 (fork, 2026-11-30). Align placement transform controls, lock individual dimensions, select saved lines from the viewport, and route Escape and Delete by focus and selection. Windows and grid checks are in [the walkthrough](tools/arrange-windows/TRY.md).
 - 🟡 Arrange 25 (fork, 2026-11-30). Release refused preview requests from the cache queue, offer sampling on received terrain, publish saved placements through a real surface, and add point undo and Continuous stop during line input. Windows and simulator verification cases are in [the fork walkthrough](tools/arrange-windows/TRY.md).

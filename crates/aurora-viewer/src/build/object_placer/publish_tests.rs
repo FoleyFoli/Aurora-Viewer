@@ -830,6 +830,142 @@ fn arrange_publish_only_overlaps_a_verified_duplicate_with_room_on_the_same_parc
 }
 
 #[test]
+fn scene_builder_make_live_waits_for_cache_removal_only_when_its_capacity_is_needed() {
+    for roomy in [false, true] {
+        let (mut h, mut scene, _) = batch_fixture();
+        h.world.agent.position = h.point + Vec3::Z;
+        let ids = saved_entries(&mut h, 1);
+        let item = h.first;
+        h.tool.object_placer.sources.select(&h.world.inventory, item);
+        h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+        let (temporary, _) = wait_for_auto_sample(&mut h, &scene, item);
+        scene.install_test_arrange_template(item);
+        let mut removal = None;
+        for _ in 0..24 {
+            h.now += Duration::from_millis(100);
+            h.tool.update_placer_receipt(&h.world, h.now);
+            h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+            if let Some(i) = h
+                .tool
+                .out
+                .iter()
+                .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::DeRez { .. })))
+            {
+                removal = Some(h.tool.out.remove(i));
+            }
+            h.pump(None);
+            if removal.is_some() {
+                break;
+            }
+        }
+        let removal = removal.expect("the cache sent its verified removal");
+        assert!(h.tool.preparing_previews());
+        assert_eq!(h.sends, 1);
+        if !roomy {
+            let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+            parcel.sim_max_prims = parcel.sim_total_prims + UNMEASURED_HEADROOM;
+            h.tool.object_placer.parcel.invalidate();
+        }
+        h.tool.publish_local_entries(&h.world, &ids);
+        for _ in 0..18 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+            h.tool
+                .advance_draft_publish(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+            h.pump(None);
+        }
+        assert!(h.world.objects.index_of_uuid(&temporary).is_some());
+        assert_eq!(
+            h.sends,
+            if roomy { 2 } else { 1 },
+            "Make Live should reserve capacity for the known temporary root"
+        );
+        h.tool.out.push(removal);
+        h.pump(None);
+        for _ in 0..60 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+            h.tool
+                .advance_draft_publish(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+            h.pump(None);
+        }
+        assert!(h.world.objects.index_of_uuid(&temporary).is_none());
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 1);
+        assert_eq!(h.sends, 2);
+    }
+}
+
+#[test]
+fn scene_builder_make_live_overlaps_repeated_verified_scale_but_serializes_a_new_stretch() {
+    use crate::build::local_draft::DraftStatus;
+
+    for repeated in [true, false] {
+        let mut h = Harness::new();
+        let ids = saved_entries(&mut h, 7);
+        let scale = [1.125, 0.9, 1.0];
+        let other = [1.125, 0.9, 1.2];
+        let book = h.tool.draft_book.as_mut().unwrap();
+        for (slot, size) in [(2, scale), (4, scale), (6, if repeated { scale } else { other })] {
+            let mut entry = book.entry(ids[slot]).unwrap().clone();
+            entry.scale = size;
+            book.update(entry).unwrap();
+        }
+        for &id in &[ids[0], ids[2]] {
+            h.tool.publish_local_entries(&h.world, &[id]);
+            for _ in 0..80 {
+                draft_frame(&mut h);
+            }
+            assert!(
+                matches!(
+                    h.tool.draft_book.as_ref().unwrap().entry(id).unwrap().status,
+                    DraftStatus::Published(_)
+                ),
+                "warming dimensions failed: {} {}",
+                h.tool.status,
+                h.tool.draft_session.notice
+            );
+        }
+        let authored = h.tool.object_placer.samples[&h.first].authored_size;
+        assert!(
+            h.tool.object_placer.samples[&h.first]
+                .quote(authored * Vec3::from_array(scale))
+                .is_some()
+        );
+        h.tool.publish_local_entries(&h.world, &[ids[4], ids[6]]);
+        let mut costs = Vec::new();
+        let mut peak = 0;
+        for tick in 0..120 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+            if tick < 20 {
+                let mut queued = std::mem::take(&mut h.tool.out);
+                for cmd in queued.drain(..) {
+                    if matches!(&cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost") {
+                        costs.push(cmd);
+                    } else {
+                        h.tool.out.push(cmd);
+                    }
+                }
+            } else if tick == 20 {
+                assert!(!costs.is_empty());
+                h.tool.out.append(&mut costs);
+            }
+            peak = peak.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
+            h.pump(None);
+        }
+        assert_eq!(peak, if repeated { 2 } else { 1 });
+        for slot in [4, 6] {
+            let entry = h.tool.draft_book.as_ref().unwrap().entry(ids[slot]).unwrap();
+            let DraftStatus::Published(root) = entry.status else {
+                panic!("unconfirmed scaled placement")
+            };
+            let object = h.world.objects.get(h.world.objects.index_of_uuid(&root).unwrap()).unwrap();
+            assert!(same_dimensions(object.scale, authored * Vec3::from_array(entry.scale)));
+        }
+    }
+}
+
+#[test]
 fn scene_builder_overlaps_three_measured_placements_across_two_originals() {
     let mut h = Harness::new();
     let ids = saved_entries(&mut h, 6);

@@ -224,6 +224,7 @@ struct RowResponse {
 #[derive(Clone, Copy)]
 pub(super) struct CacheBadges<'a> {
     pub scene: Option<&'a crate::scene::Scene>,
+    pub info: &'a crate::build::object_info::ObjectInfoCache,
     pub preparation: &'a crate::build::object_placer::prepare::Preparation,
 }
 impl CacheBadges<'_> {
@@ -242,7 +243,12 @@ impl CacheBadges<'_> {
         } else if self.preparation.preparing_items().any(|id| id == item) {
             ("clock-filled", p.amber, aurora_i18n::tr!("arrange-cache-working"))
         } else if let Some(why) = self.preparation.item_problem(item) {
-            ("alert-triangle-filled", p.amber, why)
+            let icon = if self.preparation.retry_pending(item) {
+                "clock-filled"
+            } else {
+                "alert-triangle-filled"
+            };
+            (icon, p.amber, why)
         } else {
             ("circle-dashed", p.muted, aurora_i18n::tr!("arrange-cache-cold"))
         })
@@ -262,6 +268,7 @@ fn tree_row(
     opened: bool,
     icon: (&str, egui::Color32),
     badge: Option<(&str, egui::Color32, &str)>,
+    cost: Option<crate::build::object_info::Cost>,
 ) -> RowResponse {
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
@@ -316,6 +323,28 @@ fn tree_row(
         compact::glyph(ui, badge, icon, color);
         if ui.rect_contains_pointer(badge) {
             row_resp.clone().on_hover_text(tip);
+        }
+    }
+    if let Some(cost) = cost {
+        let label = format!("{} LI", cost.displayed_li());
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let galley = ui.painter().layout_no_wrap(label, font, p.muted);
+        let width = galley.size().x + 8.;
+        if right.width() > width + 36. {
+            let at = egui::pos2(right.max.x - width + 4., right.center().y - galley.size().y * 0.5);
+            let tip_rect = egui::Rect::from_min_size(at, galley.size());
+            ui.painter().galley(at, galley, p.muted);
+            right.max.x -= width;
+            if ui.rect_contains_pointer(tip_rect) {
+                let [x, y, z] = cost.size;
+                row_resp.clone().on_hover_text(aurora_i18n::tr!(
+                    "arrange-object-measurement",
+                    li = cost.displayed_li(),
+                    x = format!("{x:.3}"),
+                    y = format!("{y:.3}"),
+                    z = format!("{z:.3}")
+                ));
+            }
         }
     }
     let mut name = ui.new_child(
@@ -373,6 +402,7 @@ pub(super) fn compact_active(
         false,
         icon,
         cache.badge(original, p),
+        inv.items.get(&original).and_then(|row| cache.info.get(row)?.cost),
     );
     state.row_commands(&response.body, inv, sources, id, requests);
 }
@@ -442,6 +472,7 @@ pub(super) fn show(
                     };
                     let selected = Some(row.id) == if inline { source_row } else { draft };
                     let eligible = inline && folder_source && s.eligible_inline_row(inv, row.id);
+                    let original = model::object(inv, row.id);
                     let result = tree_row(
                         ui,
                         p,
@@ -453,7 +484,8 @@ pub(super) fn show(
                         inline && s.browser.hidden(inv, row.id),
                         opened,
                         icon,
-                        model::object(inv, row.id).and_then(|id| cache.badge(id, p)),
+                        original.and_then(|id| cache.badge(id, p)),
+                        original.and_then(|id| cache.info.get(inv.items.get(&id)?)?.cost),
                     );
                     if inline && bg.has_focus() && Some(row.id) == draft && !selected {
                         ui.painter().rect_stroke(

@@ -1049,7 +1049,7 @@ fn valid_children(root: Uuid, children: &[Uuid]) -> bool {
     !root.is_nil() && children.windows(2).all(|p| p[0] < p[1]) && children.iter().all(|id| !id.is_nil() && *id != root)
 }
 
-fn hash_name(bytes: &[u8]) -> String {
+pub(super) fn hash_name(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

@@ -17052,8 +17052,12 @@ arrange-following-cursor = カーソルに追従中
 arrange-gesture-hint = Ctrl：回転 · Ctrl+Shift：拡大縮小 · { $offset }：オフセット · { $lock }：固定／解除
 arrange-auto-hint = 外観が未取得の場合、近くの建築可能な土地にサンプルを置いて自動的に読み込みます。
 arrange-auto-loading = プレビューを読み込み中です。一時的に置かれたサンプルは他の住人にも見える場合があります。
-arrange-auto-capture-timeout = サンプルの外観を時間内に読み込めませんでした。オブジェクトを選び直して再試行してください。
-arrange-auto-rez-timeout = シミュレーターからサンプルの作成確認が届きませんでした。区画を確認してから、オブジェクトを選び直して再試行してください。
+arrange-cache-appearance-incomplete = サンプルは現れましたが、外観の読み込みが完了しませんでした。
+arrange-cache-birth-unconfirmed = どのサンプルが作成されたかを確認できませんでした。このオブジェクトをもう一度要求する前に区画を確認してください。
+arrange-cache-preflight-timeout = オブジェクトの準備に必要な区画情報を時間内に取得できませんでした。
+arrange-cache-sample-vanished = 外観の読み込みが完了する前にサンプルがシーンから消えました。
+arrange-cache-retrying = { $reason } 全 { $total } 回中 { $next } 回目の自動試行を待っています。
+arrange-cache-exhausted = { $reason } { $total } 回試行したため準備を停止しました。
 arrange-auto-denied = この区画にはサンプルを置けません。近くの建築可能な土地に移動してください。
 
 arrange-prepare-action = プレビューを準備
@@ -17183,3 +17187,5 @@ arrange-cache-terrain = 地面でプレビューを準備
 arrange-cache-terrain-tip = アバターの下の地面に一時的なサンプルを出現させます。他の住人にも見えます。上空で準備する場合はオフにしてください。
 arrange-overhead-rez-refused = リージョンが上空でのオブジェクト作成を拒否しました。地上で再試行するには「地面でプレビューを準備」をオンにしてください。
 arrange-cache-terrain-unavailable = アバターの下に届く範囲の地面がありません。プレビューを準備するには地面に近づいてください。
+
+arrange-object-measurement = 前回の測定値は { $x } × { $y } × { $z } m で { $li } LI です。サイズを変更すると土地負荷が変わる場合があります。

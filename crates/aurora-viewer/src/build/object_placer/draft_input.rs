@@ -25,6 +25,7 @@ pub(in crate::build) struct LayoutInputs {
     item: Option<Uuid>,
     inventory: u64,
     appearances: u64,
+    measurements: u64,
     filter_revision: u64,
     random_item: bool,
     slope: bool,
@@ -35,12 +36,19 @@ pub(in crate::build) struct LayoutInputs {
 }
 
 impl ObjectPlacer {
-    pub(in crate::build) fn layout_inputs(&self, world: &World, scene: &Scene, transform: LayoutTransform) -> LayoutInputs {
+    pub(in crate::build) fn layout_inputs(
+        &self,
+        world: &World,
+        scene: &Scene,
+        transform: LayoutTransform,
+        measurements: u64,
+    ) -> LayoutInputs {
         let item = self.sources.current_item(world);
         LayoutInputs {
             item,
             inventory: world.inventory.generation,
             appearances: scene.arrange_template_revision(),
+            measurements,
             filter_revision: self.sources.filter_revision,
             random_item: self.sources.random,
             slope: self.follow_slope,
@@ -339,14 +347,23 @@ impl BuildTool {
                 .get(&item)
                 .filter(|s| world.inventory.items.get(&item).is_some_and(|it| it.asset_id == s.asset));
             let template = scene.arrange_template_pose(world, item);
+            let measured = world
+                .inventory
+                .items
+                .get(&item)
+                .and_then(|row| self.object_info.get(row))
+                .filter(|info| sample.is_none_or(|s| s.authored_size.to_array() == info.authored_size));
+            let historical_pose = measured.and_then(|info| info.pose());
             let authored_size = template
                 .map(|(_, size, ..)| size)
                 .or_else(|| sample.map(|s| s.authored_size))
+                .or_else(|| measured.map(|i| Vec3::from(i.authored_size)))
                 .unwrap_or(Vec3::ONE)
                 .max(Vec3::splat(0.001));
             let authored_rotation = template
                 .map(|(rotation, ..)| rotation)
                 .or_else(|| sample.map(|s| s.authored_rotation))
+                .or_else(|| historical_pose.map(|(rotation, ..)| rotation))
                 .unwrap_or(Quat::IDENTITY);
             let live = sample
                 .and_then(|s| world.objects.index_of_uuid(&s.root))
@@ -376,7 +393,7 @@ impl BuildTool {
             )
             .to
             .center;
-            if let Some((_, _, lo, hi, native_plant)) = template {
+            if let Some((_, _, lo, hi, native_plant)) = template.or_else(|| historical_pose.filter(|_| live.is_none())) {
                 root = if native_plant {
                     contact
                 } else {
@@ -406,7 +423,7 @@ impl BuildTool {
             if !world.rlva_can_place_at(root) || Self::region_at(world, root).is_none_or(|(r, _)| r != region) {
                 continue;
             }
-            let quote = sample.and_then(|s| s.quote(size));
+            let quote = sample.and_then(|s| s.quote(size)).or_else(|| measured.and_then(|i| i.quote(size)));
             if line
                 && (p.max_li.is_some() || !p.allow_unmeasured)
                 && !sample

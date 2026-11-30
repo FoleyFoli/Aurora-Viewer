@@ -4862,6 +4862,8 @@ impl App {
                     let grid = crate::world::chat_log::grid_name(&self.settings.grid, &self.settings.custom_login_uri, false);
                     let account_dir = crate::settings::account_dir(&l.agent_id);
                     self.build
+                        .load_object_measurements(&account_dir, l.agent_id, &self.settings.login_uri());
+                    self.build
                         .object_placer
                         .load_account_offsets(l.agent_id, account_dir.clone(), &grid);
                     crate::world::parcel_env::Saves::load(account_dir.join(crate::world::parcel_env::file_name(&grid)))

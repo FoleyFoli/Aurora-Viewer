@@ -963,7 +963,9 @@ impl BuildTool {
             .as_ref()
             .is_some_and(|s| s.source.is_some_and(|r| r.random) && d.repeat_count > s.slots.len());
         if drafts && !d.existing && (d.saved.is_none() || d.replace_slots || growing_random_pack) {
-            let inputs = self.object_placer.layout_inputs(world, scene, d.transform);
+            let inputs = self
+                .object_placer
+                .layout_inputs(world, scene, d.transform, self.object_info.revision);
             if d.inputs != Some(inputs) {
                 d.inputs = Some(inputs);
                 d.dirty = true;

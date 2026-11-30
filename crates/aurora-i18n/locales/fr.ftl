@@ -17260,8 +17260,12 @@ arrange-following-cursor = Suit le pointeur
 arrange-gesture-hint = Ctrl : rotation · Ctrl+Maj : échelle · { $offset } : décalage · { $lock } : verrouiller ou libérer
 arrange-auto-hint = Les apparences manquantes sont chargées automatiquement à partir d’un exemplaire sur un terrain proche où vous pouvez construire.
 arrange-auto-loading = Chargement d’un aperçu. Les autres résidents peuvent voir l’exemplaire temporaire.
-arrange-auto-capture-timeout = L’exemplaire est apparu, mais son apparence n’a pas fini de charger. Sélectionnez de nouveau l’objet pour réessayer.
-arrange-auto-rez-timeout = Le simulateur n’a pas confirmé la création de l’exemplaire. Inspectez la parcelle, puis sélectionnez de nouveau l’objet pour réessayer.
+arrange-cache-appearance-incomplete = L’exemplaire est apparu, mais son apparence n’a pas fini de charger.
+arrange-cache-birth-unconfirmed = Le simulateur n’a pas confirmé quel exemplaire a été créé. Vérifiez la parcelle avant de redemander cet objet.
+arrange-cache-preflight-timeout = La parcelle n’a pas fourni à temps les informations nécessaires à la préparation de l’objet.
+arrange-cache-sample-vanished = L’exemplaire a quitté la scène avant le chargement de son apparence.
+arrange-cache-retrying = { $reason } La tentative automatique { $next } sur { $total } est en attente.
+arrange-cache-exhausted = { $reason } La préparation s’est arrêtée après { $total } tentatives.
 arrange-auto-denied = La parcelle ne permet pas de créer un exemplaire ici. Placez-vous sur un terrain proche où vous pouvez construire.
 
 arrange-prepare-action = Préparer les aperçus
@@ -17391,3 +17395,5 @@ arrange-cache-terrain = Préparer les aperçus sur le terrain
 arrange-cache-terrain-tip = Crée les copies temporaires sur le terrain sous votre avatar. Les autres résidents peuvent les voir. Désactivez cette option pour les créer en hauteur.
 arrange-overhead-rez-refused = La région a refusé la création en hauteur. Pour réessayer au sol, activez « Préparer les aperçus sur le terrain ».
 arrange-cache-terrain-unavailable = Aucun terrain à portée sous votre avatar. Rapprochez-vous du sol pour préparer les aperçus.
+
+arrange-object-measurement = Dernière mesure : { $li } LI à { $x } × { $y } × { $z } m. Le redimensionnement peut modifier l’impact sur le terrain.

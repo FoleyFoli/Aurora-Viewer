@@ -554,7 +554,8 @@ impl BuildTool {
                 brush.height,
                 brush.avoid_crowding,
                 mode,
-                self.object_placer.layout_inputs(world, scene, brush.transform),
+                self.object_placer
+                    .layout_inputs(world, scene, brush.transform, self.object_info.revision),
             );
             if brush.hover == Some(key) {
                 return;

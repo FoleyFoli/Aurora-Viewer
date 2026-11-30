@@ -1,19 +1,19 @@
 # Scene Builder interaction map
 
-**Build 27 · feature/arrange.** A local object is a placement in this computer’s saved regional draft. A live object is in the region. Open **Build → Scene Builder** to start in **Select**. **Place**, **Line**, and **Brush** use the active inventory object shown between the arrows.
+**Build 28 · feature/arrange.** A local object is a placement in this computer’s saved regional draft. A live object is in the region. Open **Build → Scene Builder** to start in **Select**. **Place**, **Line**, and **Brush** use the active inventory object shown between the arrows.
 
 [Object browser](#picking-objects) · [Right-click](#viewport-right-click) · [Selection and transforms](#select-and-transform) · [Line](#line) · [Esc and camera](#camera-cancel-and-keyboard) · [Make Live](#local-drafts-make-live-and-clear) · [Open decisions](#open-decisions)
 
 <a id="next-design-review"></a>
 <a id="planned-interactions-for-a-later-build"></a>
 
-The [Build 22 map and original Build 23 proposals](https://github.com/FoleyFoli/Aurora-Viewer/blob/31f66a6c0c07ef8d5a74091734026393ba0f0fb4/docs/ARRANGE_INTERACTIONS.md) preserve the earlier design decisions. The [Build 27 notes](SCENE_BUILDER_27.md) cover the controls, timing logs, and verification status. The Windows kit includes a [hands-on walkthrough](../tools/arrange-windows/TRY.md).
+The [Build 22 map and original Build 23 proposals](https://github.com/FoleyFoli/Aurora-Viewer/blob/31f66a6c0c07ef8d5a74091734026393ba0f0fb4/docs/ARRANGE_INTERACTIONS.md) preserve the earlier design decisions. The [Build 28 notes](SCENE_BUILDER_28.md) describe object measurements, automatic retries, and Make Live. The [Build 27 notes](SCENE_BUILDER_27.md) cover the control changes and timing logs. The Windows kit includes a [hands-on walkthrough](../tools/arrange-windows/TRY.md).
 
 <a id="picking-assets"></a>
 
 ## Picking objects
 
-| When I… | Build 27 does this |
+| When I… | Build 28 does this |
 | --- | --- |
 | Open the browser | Starts the Inventory branch collapsed. The selected row, eligible folder members, and active object have separate indicators. The active name sits between full-width navigation arrows. |
 | Search or expand a folder | The search field shares the pinned header with folder and link actions. Search can find rows in collapsed branches and shows their paths. Typing, opening a branch, dragging a row, or opening a context menu leaves the current placement source alone. Choosing a result applies it. |
@@ -50,7 +50,7 @@ A manual Place rotation set numerically or with Ctrl-drag carries into the next 
 
 The **Selection options** button beside **Pick object from scene** contains **Include shared objects I can move**. It stays in the toolbar across Select, Place, Line, and Brush. The selection summary appears when something is selected. While Scene Builder is open, an eligible world object also offers **Use as placement source** in its context menu.
 
-| When I… | Build 27 does this |
+| When I… | Build 28 does this |
 | --- | --- |
 | Hover, then click an object | Outlines the object. A local line member also shows its guide and selects the whole editable row. Clicking an object keeps it stationary. |
 | Click empty ground or sky | With an eligible browser object, clears scene selection and arms Place. That click is consumed. The first copy needs a separate valid placement click. With no eligible source, clears selection and stays in Select. |
@@ -106,9 +106,13 @@ Hold Shift and move vertically for height offset, Ctrl and move horizontally for
 
 ## Preparing an object's appearance
 
-With Scene Builder open in local mode, choosing a source prioritizes its appearance while idle in Select. Choosing a folder also schedules eligible objects in the background, subject to the nested-folder setting and the resident cache budget. A verified existing world copy can supply a template. An appearance becomes ready after visible geometry reaches high detail, its base textures are available and the observed linkset has settled. Auxiliary material textures can continue streaming. Individual distant previews can use their ordinary display LOD. Changing packs or starting publication gives the new work priority. Up to three verified or identifying temporary samples can share the preparation window, including copies awaiting removal. Only one new sample waits for identity at a time. The browser and the collapsed source row show current cache status. Hover the indicator for details, including a static flexible part.
+With Scene Builder open in local mode, choosing a source prioritizes its appearance while idle in Select. Choosing a folder also schedules eligible objects in the background, subject to the nested-folder setting and the resident cache budget. A verified existing world copy can supply a template. An appearance becomes ready after visible geometry reaches high detail, its base textures reach their normal viewer display (including a confirmed missing-image fallback) and the observed linkset has settled. Auxiliary material textures can continue streaming. Individual distant previews can use their ordinary display LOD. Changing packs or starting publication gives the new work priority. Up to three verified or identifying temporary samples can share the preparation window, including copies awaiting removal. Only one new sample waits for identity at a time. The browser and the collapsed source row show current cache status. Hover the indicator for details, including a static flexible part.
 
 When a physical sample is needed, the target is directly above the avatar, normally 100 m. The available draw distance, selection reach and altitude headroom can reduce the height. If less than 32 m of separation is available, preparation waits. The overhead request uses a fixed point. A region may refuse a position in open air. To prepare on a physical surface, enable **Prepare previews on terrain**. This retries eligible uncached sources on received terrain beneath your avatar, within reach. A rejected sample releases the queue after a short wait for late replies. Removal requires a verified sample identity. Other residents in range may see it. Ordinary rigid prims and meshes can share one cached linkset. Flexible prims use a static local appearance. An asset with rigged geometry or a mesh missing its authored High LOD shows a warning.
+
+If a parcel-information request times out or an identified copy's appearance stalls, the browser retries the original up to twice after cleanup. Other pack members can prepare during the delay. A persistent failure keeps its reason in the browser. A request whose world copy could never be identified stops to avoid creating a second copy.
+
+Object measurements are saved on this computer per account, grid and original inventory item. A returning draft can use the measured footprint and cost at the recorded dimensions while its appearance streams. See [Build 28](SCENE_BUILDER_28.md) for data fields, clearing the measurements, and live publication checks.
 
 <a id="switching-tools-and-cancelling"></a>
 
