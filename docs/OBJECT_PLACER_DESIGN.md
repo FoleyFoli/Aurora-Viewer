@@ -7,6 +7,15 @@ The native tool now has separate pack and asset arrows, modifier-key adjustments
 and Scene surface as its default. The acceptance cases below describe the prototype.
 For current controls and an offline test of the viewer, see the [Asset Placement guide](OBJECT_PLACER_CLIENT.md).
 
+## Design notes after Build 22
+
+The following are proposed interaction checks for a later build. The [Arrange interaction map](ARRANGE_INTERACTIONS.md#next-design-review) records the gestures.
+
+- Draw the same hedge row twice. Use **Curve** with three distinct clicks, then **Complex Curve** with the same three clicks and a repeat on the endpoint. Compare the preview, final guide, and object positions. For a continuous row, start the next span along the previous curve’s forward tangent, then move off the guide to make a deliberate corner.
+- With auto-finalize on, complete one Continuous span and start another. Esc should keep only the completed span locally and leave Line ready. A second Esc should return to **Select**. Re-enter Line and check the chosen drawing shape, including after inspecting a saved line of another shape.
+- Compare a click and a drag starting on the same empty patch of ground. With an active browser object, the click arms **Place**, the drag selects a box, and neither creates a copy. Check the first placement requires its own click and that Esc returns to Select.
+- Select a bench and two hedges from one six-hedge line. Right-click either selected hedge. The menu should count one bench and one whole line. Test restoring all seven objects and the guide with one local Undo. Check **Ctrl+Shift** exposes native Stretch for this selection when all seven objects qualify, and **Ctrl+Shift+Alt** still operates the camera.
+
 ## Interaction
 
 Selecting **Asset Placement** activates it. Choose an inventory object or an asset pack. Aim at a valid location to hold a real copy, move the cursor to position it, and click to place one object. A stationary press-and-hold anchors the copy for fine adjustment. Release places the displayed pose. A selected object stays pinned across clicks. A selected folder supplies the next object from its pack. The selected tool handles every placement until the resident switches tools, closes the placer, or presses Escape. This first release targets copyable scenery represented by one root, including ordinary linked objects.

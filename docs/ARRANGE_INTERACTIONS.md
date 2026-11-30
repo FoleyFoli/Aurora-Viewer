@@ -153,6 +153,50 @@ Choose **Line** with an eligible object to start a guide. A fresh session defaul
 
 **Proposed after Build 22.** The tables below record requested behavior. Where a gesture, default, or scope still needs a decision, the recommendation is identified explicitly.
 
+### Line drawing and smooth joins
+
+Each letter below is one click. A repeated letter means a fresh click within the visible snap zone of the **last point placed**. Hovering there only previews the result. Clicking the start twice, before the line has any length, leaves the start in place.
+
+| Selected shape | My clicks | Proposed result |
+| --- | --- | --- |
+| Straight | A → B | Finish a straight line at B. |
+| Curve | A → B → B, or A → B → C | The repeat finishes straight at B. A distinct C finishes the basic curve at C with B as its bend handle. |
+| Complex Curve | A → B → B | Finish straight at B. Stay in Complex Curve for the next line. |
+| Complex Curve | A → B → C → C | Finish at C with exactly the same guide and object positions as Curve A → B → C. The preview must show that simpler curve before the finishing click. |
+| Complex Curve | A → B → C → D | Finish the full curve with two independent handles, B and C. |
+| Continuous | A → B → B, or A → B → C | Add one straight or basic curved span. Its endpoint is the start of the next span. Keep spacing continuous across the join and count any object at the join once. |
+| Continuous, between completed spans | Click away to start the next handle, or choose **Finish chain** | Continue the same row or finish it as a single line. **Suggested shortcut:** a fresh click on the shared endpoint before placing another handle also finishes the chain. Finishing explicitly can auto-finalize the completed row once. |
+
+| When I… | Proposed response |
+| --- | --- |
+| Aim the first handle of a new Continuous span | Near a straight-through join, snap the handle along the **forward tangent** at the previous endpoint. The two handles lie on opposite sides of the join (180°). Slide along the guide to change the next bend’s reach, or move outside the snap zone to make a corner. A straight incoming span uses its direction of travel. |
+| Approach competing snap targets | **Recommended:** the last point’s finish zone wins, then an eligible existing endpoint or path, then angle assistance. Show the winning guide at the cursor. For 180°, use the horizontal heading and retain the chosen surface elevation, as for 90°. Omit the tangent cue when the incoming span has no usable horizontal direction. A single **Angle snap** toggle can cover 90° bends and 180° joins, independently of **Snap to lines**. |
+| Leave Line with Curve selected and later return | Start the next new line in **Curve**. Remember the last explicitly chosen drawing shape. Opening a saved Complex Curve uses its own shape for that edit. On finishing or deselecting it, restore the preferred new-line shape. **Recommended:** persist this preference across viewer restarts, with Straight as the first-use default. |
+| Start drawing or use Alt camera | Indicate the next point and active snap directly on the guide. Remove the persistent “Click to set the start point” and “Hold Alt and left-drag to move the camera” text from the normal Line UI. Keep gesture help available on demand. |
+
+### Switching tools and cancelling
+
+| Where I am | What I do | Proposed result |
+| --- | --- | --- |
+| Select, with an eligible object active in the browser | Short, unmodified left-click on empty ground or sky | Clear the scene selection and enter **Place** with the displayed browser object. Consume this click. A preview appears at the next valid surface and the next placement click places the first copy. A scene selection alone never supplies a copy source. |
+| Select, with no eligible browser object | Click empty space | Clear the scene selection and stay in Select. An empty-space drag still draws a selection box. Decide click versus drag on release. Shift/Ctrl selection, gizmo hits, and Alt camera keep their gestures. |
+| Place | Press Esc | Discard the uncommitted preview or adjustment and return to **Select** with the source remembered. Line and Brush remain explicit tool choices. |
+| Line, drawing an unfinished line or Continuous chain | Press Esc | Discard unfinished points and stay in **Line**, ready to draw again. Keep any completed Continuous spans together as a local row. Esc never submits the chain, even with **Finalize after edits** on. |
+| Line, editing a saved line | Press Esc | Discard any uncommitted handle drag, deselect the row, and stay in **Line**. Previously accepted local edits remain available. **Finish edit** is the action that can publish them. |
+| Line, ready for a new start with no edit active | Press Esc | Return to **Select**. Thus one Esc exits an idle Line tool, and two exit a line in progress. A popup or armed eyedropper consumes its own Esc first. |
+
+### Viewport Delete and scale
+
+| When I… | Proposed response |
+| --- | --- |
+| Right-click a selected object in Select and choose **Delete selection** | Preserve the selection as the menu opens. Show its scope, e.g. **1 bench + 1 line (6 hedges)**. Remove the captured local selection together. A selected line contributes its guide and each member once. One Undo restores the entire local operation. |
+| Right-click outside the selection | Show the new target as selected before offering Delete. An independent object targets just itself. A member of an editable local line targets that whole line. Empty space offers no object Delete. Browser **Hide from Arrange** and **Remove link from pack** still apply only inside the browser. |
+| Select live objects, or combine live objects and local drafts | Live-only Delete uses the viewer’s permissions and confirmation. **Recommended:** disable combined Delete for mixed local/live selections until each scope has an explicit action. Queued or unconfirmed entries cannot be silently skipped or removed as local drafts. |
+| Hold **Ctrl+Shift** | In Place or during an active selection move, vertical mouse movement adjusts eligible uniform scale. In idle Select, the chord shows the native **Stretch** gizmo for an eligible selection. Drag its handle to scale, or use the explicit Stretch control. List the chord in Arrange shortcuts and in the control’s tooltip. |
+| Scale a group or combine modifiers | Require every member to be eligible. Uniform scale changes sizes and spacing about the same visible pivot, including selected line guides. Shift alone adds to selection, Ctrl alone removes, and a box drag keeps the operation it started with. Ctrl+Shift+Alt retains native camera pan. |
+
+**Build 22 evidence.** Ordinary Arrange Esc routes to Select. New guides fall back to Straight when the previous guide is gone. Place already recognizes Ctrl+Shift, while neutral Select uses a separate Stretch gizmo. The live-world context menu’s Delete path takes the clicked root ID. Single-target deletion of a multi-selection is user-reported in Arrange, with that live path confirmed in source. [Line interaction](../crates/aurora-viewer/src/build/arrange_line/interaction.rs) · [New line defaults](../crates/aurora-viewer/src/build/arrange_line.rs) · [Esc routing](../crates/aurora-viewer/src/build/ui/keyboard.rs) · [Modifier routing](../crates/aurora-viewer/src/app/placement_input.rs) · [Local Stretch](../crates/aurora-viewer/src/build/draft_gizmo.rs) · [World context menu](../crates/aurora-viewer/src/app/context_menu.rs)
+
 ### Object browser and panel
 
 | When I… | Proposed response |
@@ -187,7 +231,7 @@ Build 22’s eyedropper click uses a world-object hit. Select also tests local g
 | One editable local line | Show its source and line rules, including spacing, object rotation along the path, and side/height offsets. Those values affect copies relative to the guide. Moving or rotating the entire line carries the guide and copies together. **Finish edit** retains its existing publication boundary. |
 | Multiple local objects or lines | Show common Place-style transforms. Height raises or lowers the whole group equally. Rotation turns the group about one pivot. Fields with different starting values show **Mixed**. Line handles, spacing, and per-line source replacement are available only with one line selected. Choosing an object in the browser sets the future placement source. |
 
-**Recommended move gesture.** A plain click selects and leaves the object in place. Dragging an already-selected body past the normal drag threshold picks up the existing selection at the point grabbed. The preview follows the cursor as in Place. Release over a valid target commits one move and keeps the selection. An explicit **Move selection** action offers the hands-free Place gesture of aiming and then clicking to drop. Esc restores the starting poses and selection. While Select is idle, Shift/Ctrl at mouse-down always add/remove. Once a move is active, Shift or V adjusts height, Ctrl rotates, and Ctrl+Shift adjusts eligible uniform scale. Native Alt camera suspends the preview without dropping it.
+**Recommended move gesture.** A plain click on an object selects it and leaves it in place. Dragging an already-selected body past the normal drag threshold picks up the existing selection at the point grabbed. The preview follows the cursor as in Place. Release over a valid target commits one move and keeps the selection. An explicit **Move selection** action offers the hands-free Place gesture of aiming and then clicking to drop. Esc restores the starting poses and selection. While Select is idle, Shift alone adds and Ctrl alone removes. Once a move is active, Shift or V adjusts height, Ctrl rotates, and Ctrl+Shift adjusts eligible uniform scale. Native Alt camera suspends the preview without dropping it.
 
 **Group geometry.** Preserve spacing and relative heights during translation, including over uneven ground. Rotate the entire formation about one visible pivot. Move each independent object and each line with its guide exactly once. A deliberate uniform scale changes the formation's spacing and object sizes together and requires every member to support it. One accepted gesture creates one undo step. An invalid destination leaves the original group intact. Movement never creates additional copies. Publication follows the existing completion rules.
 
