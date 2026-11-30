@@ -1,6 +1,6 @@
 # Arrange interaction map
 
-**Build 22 · feature/arrange**. A local object belongs to this computer’s saved regional draft. A live object exists in the region. The tools are **Select**, **Place**, **Line** and **Brush**. For the previous behavior, see the [Build 21 interaction map](https://github.com/FoleyFoli/Aurora-Viewer/blob/51167f193cde6e818a92cda2bb8c1b4c2930f602/docs/ARRANGE_INTERACTIONS.md).
+**Build 22 · feature/arrange**. A local object belongs to this computer’s saved regional draft. A live object exists in the region. The tools are **Select**, **Place**, **Line** and **Brush**. [Next design review](#next-design-review) records proposed changes. The Build 22 tables describe the shipped client. See also the [Build 21 interaction map](https://github.com/FoleyFoli/Aurora-Viewer/blob/51167f193cde6e818a92cda2bb8c1b4c2930f602/docs/ARRANGE_INTERACTIONS.md).
 
 ## What changed in Build 22
 
@@ -149,6 +149,60 @@ Choose **Line** with an eligible object to start a guide. A fresh session defaul
 | Appearance-cache improvements | **Deferred** | The current priority is tool interaction. Local drafts persist inventory references and transforms. Appearance samples can reload on return. |
 | Named shortcut profiles, automatic fence-end fitting and tree lean/clustering | **Discussed** | These have no current Arrange control. Individual Arrange shortcuts can already be rebound. |
 
+## Next design review
+
+**Proposed after Build 22.** The tables below record requested behavior. Where a gesture, default, or scope still needs a decision, the recommendation is identified explicitly.
+
+### Object browser and panel
+
+| When I… | Proposed response |
+| --- | --- |
+| Open Arrange with an object remembered | The **Inventory** branch starts collapsed. The active object is still visible in the cycling row. Opening the branch, expanding a folder, or right-clicking a row leaves the active source, tool, and scene selection alone. |
+| Type in the browser header | The inline search field fills the left side. **Folder+**, **Delete**, and **Add from Inventory** stay right-aligned on that row. Search shows matching rows with enough path to distinguish identical names, including in collapsed folders. Choosing a result applies it. Clearing the search restores my previous expansion state. |
+| Cycle objects | A large left arrow and right arrow sit at the opposite edges of a full-width row, with the active object's name centered between them. A long name truncates on one line and has a full-name tooltip. The arrows keep their positions across changes of name, eligibility, or appearance. |
+| Collapse the browser or scroll the options | The collapsed tree becomes one non-scrolling active-object row directly above the arrows. Both arrows remain usable. Expanding restores the previous tree height and position. The browser and tool strip stay pinned while the options below scroll. See the scrolling decision below for long trees. |
+| Choose a tool or cancel | **Select**, **Place**, **Line**, and **Brush** share a row with a separate **Cancel** at the far right. These positions stay fixed as values and selection change. |
+| Right-click a row and choose **Find original** | Opens the main Inventory, expands the enclosing folders, scrolls to the exact object or folder, and selects it. A pack link resolves to its original. An unavailable or broken target gives a row-level explanation. The operation leaves the current Arrange edit intact. |
+| Drag an object within the browser | **Recommended:** Inventory → pack creates a link. Pack link → another pack moves that link. Highlight valid destinations during the drag. An invalid target or a drop back on the same folder leaves both folders intact. Real Inventory folders are browse-only destinations. |
+| Click **Delete** on an Inventory row | The prompt reads **Hide “Hedge” from Arrange?** This hides that occurrence, or the subtree for a folder, from Arrange browsing, search, and cycling. A separately curated pack link can still be used. Provide **Show hidden** and **Restore**. Remember exclusions per account and grid. |
+| Click **Delete** on a pack link | The prompt reads **Remove “Hedge” link from “Garden”?** It removes that inventory link only. Right-click menus use the same action names and consequences. **Don’t ask again in Arrange** applies only to this browser’s confirmations. Native Inventory keeps its own preference. |
+| Hide or remove the currently active row | Existing placements and a selected line retain their saved objects. If eligible objects remain in the chosen set, the arrows offer the next one for future placement. Organizing the browser is a separate action from explicitly choosing a replacement for a line. |
+
+### Feedback and eyedropper
+
+| When I… | Proposed response |
+| --- | --- |
+| Rapidly change objects while previews load, succeed, or fail | The controls stay in place. With development diagnostics enabled, a **Debug history** button opens a separate window with timestamped preparation and appearance events. A failure needing a decision, such as a draft that failed to save, offers a fixed-position action with details on demand. |
+| Arm the eyedropper and hover over a local preview or its placeholder | Outline the visible target that a click would sample. Clicking uses that member’s recorded eligible inventory original. Sampling one hedge on a randomized line picks that hedge's object. Respect occlusion so a foreground preview intercepts a pick aimed through it. |
+| Sample a live object, miss, or press Esc | For a live object, use a verified original or let me choose among inventory matches with their paths. A miss, unavailable original, or cancelled match leaves the source and edit intact. Esc exits sampling first. Keep the tool, selected line or group, and browser visible throughout. |
+| Shift-drag or Ctrl-drag a selection box | While dragging, outline what would actually be **added** or **removed**, with a visible + or − cue in addition to color. Update as objects enter or leave the box. A hit on one eligible line member previews its whole line and guide once. Release applies exactly that preview. Esc keeps the original selection. |
+
+Build 22’s eyedropper click uses a world-object hit. Select also tests local geometry and markers, and local entries store their inventory item. This explains a missed local target. The precise cause of any particular live-world miss remains unverified. The marquee currently clears hover during the drag and computes selection on release. Preparation and notice rows are inserted above other controls. [Eyedropper input](../crates/aurora-viewer/src/build/object_placer/direct.rs) · [Local picks and marquee](../crates/aurora-viewer/src/build/object_placer/selection.rs) · [Draft entries](../crates/aurora-viewer/src/build/local_draft.rs) · [Appearance rows](../crates/aurora-viewer/src/build/ui/placer.rs) · [Notice row](../crates/aurora-viewer/src/build/ui/make_live.rs)
+
+### Selection controls and movement
+
+| My scene selection | Controls and effects proposed for Select |
+| --- | --- |
+| One independent local object | Show the relevant Place controls immediately, including height, rotation, and eligible scale with precise input. Edits apply to that placement. Preserve the defaults for future copies. |
+| One editable local line | Show its source and line rules, including spacing, object rotation along the path, and side/height offsets. Those values affect copies relative to the guide. Moving or rotating the entire line carries the guide and copies together. **Finish edit** retains its existing publication boundary. |
+| Multiple local objects or lines | Show common Place-style transforms. Height raises or lowers the whole group equally. Rotation turns the group about one pivot. Fields with different starting values show **Mixed**. Line handles, spacing, and per-line source replacement are available only with one line selected. Choosing an object in the browser sets the future placement source. |
+
+**Recommended move gesture.** A plain click selects and leaves the object in place. Dragging an already-selected body past the normal drag threshold picks up the existing selection at the point grabbed. The preview follows the cursor as in Place. Release over a valid target commits one move and keeps the selection. An explicit **Move selection** action offers the hands-free Place gesture of aiming and then clicking to drop. Esc restores the starting poses and selection. While Select is idle, Shift/Ctrl at mouse-down always add/remove. Once a move is active, Shift or V adjusts height, Ctrl rotates, and Ctrl+Shift adjusts eligible uniform scale. Native Alt camera suspends the preview without dropping it.
+
+**Group geometry.** Preserve spacing and relative heights during translation, including over uneven ground. Rotate the entire formation about one visible pivot. Move each independent object and each line with its guide exactly once. A deliberate uniform scale changes the formation's spacing and object sizes together and requires every member to support it. One accepted gesture creates one undo step. An invalid destination leaves the original group intact. Movement never creates additional copies. Publication follows the existing completion rules.
+
+### Decisions to settle before building
+
+| Question | Recommendation |
+| --- | --- |
+| How should an expanded tree expose folders that extend beyond its height? | Let the **expanded tree** scroll inside its own bounds when the pointer is over the rows. The header and arrows stay pinned. With the browser collapsed, only the lower options scroll. |
+| Can dragging reorder the objects inside one pack? | Support moving links **between** packs first. If manual ordering is wanted within a pack, arrows and sequential placement should follow that same saved order. |
+| What should Delete do to a pack folder or a real object someone stored directly inside one? | Offer **Hide from Arrange**. Reserve inventory removal for an individually identified pack link. This keeps originals safe even in a folder containing both links and real objects. |
+| What does height mean for an older placement with no saved surface contact? | Show a signed **Height adjustment** from its current position. Use a surface-relative offset only when the contact is known. A group height adjustment translates everyone equally. |
+| Which selections get the new move behavior first? | Start with editable local drafts, including local lines plus independent local objects. Keep live-only selection on its existing permission-aware transforms. A combined local/live selection can be inspected without offering a common move until partial live failures have a defined recovery behavior. |
+
+**Acceptance examples.** Rapidly cycle a measured object, an unloaded object, and one with a long name while clicking the same arrow. Sample a local randomized hedge in front of a live object. Preview adding and removing a bench and one hedge line with a box. Move that selection over a slope, cancel once, then commit and undo once. Hide an Inventory original and remove its separate pack link, then confirm the original is still present and the main Inventory retains its delete prompt setting.
+
 ## Keeping this map current
 
-For a new design conversation, start with the Build 22 table. Record a requested change as **current gesture → observed result → requested result**. Mark unresolved alternatives **Open**. Mark a rule implemented only when the implementation is identifiable. Cite the build and source, test or viewer observation. Record reports that disagree with the map alongside the relevant rule until reproduced. The [client walkthrough](OBJECT_PLACER_CLIENT.md) and [original prototype study](OBJECT_PLACER_DESIGN.md) provide historical detail.
+For a new design conversation, start with the shipped build table and the next design review. Record a requested change as **current gesture → observed result → requested result**. Mark unresolved alternatives **Open**. Mark a rule implemented only when the implementation is identifiable. Cite the build and source, test or viewer observation. Record reports that disagree with the map alongside the relevant rule until reproduced. The [client walkthrough](OBJECT_PLACER_CLIENT.md) and [original prototype study](OBJECT_PLACER_DESIGN.md) provide historical detail.
