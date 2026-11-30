@@ -1,0 +1,73 @@
+//! Preserve a group's exact member poses and inventory choices when its guide moves.
+//! On a later reshape the stored offsets are interpreted in the new surface frames.
+use super::*;
+use crate::build::manip::Drag;
+use std::collections::HashMap;
+
+impl SavedLine {
+    fn transformed_anchors(&self, drag: &Drag, off: Vec3) -> Vec<Vec3> {
+        self.anchors
+            .iter()
+            .map(|point| drag.local_point(off + Vec3::from_array(*point)))
+            .collect()
+    }
+
+    pub(in crate::build) fn transformed(
+        &self,
+        world: &World,
+        scene: &Scene,
+        drag: &Drag,
+        off: Vec3,
+        poses: &HashMap<Uuid, DraftEntry>,
+        surfaces: &mut GroupSurfaces,
+    ) -> Option<SavedLine> {
+        let mut row = self.clone();
+        let anchors = self.transformed_anchors(drag, off);
+        if anchors
+            .iter()
+            .any(|p| !p.is_finite() || !world.rlva_can_place_at(*p) || BuildTool::region_at(world, *p).map(|r| r.0) != world.main_region)
+        {
+            return None;
+        }
+        row.anchors = anchors.iter().map(|p| (*p - off).to_array()).collect();
+        let factor = drag.local_group_scale();
+        row.spacing *= factor;
+        row.lateral *= factor;
+        if !row.follow_path {
+            // Preserve the formation's world-facing heading even if the resident
+            // later replaces its objects and the old per-slot rotations disappear.
+            let yaw = row.yaw_deg.to_radians();
+            let heading = drag.rotation * Vec3::new(yaw.cos(), yaw.sin(), 0.);
+            if heading.truncate().length_squared() > 1e-8 {
+                row.yaw_deg = heading.y.atan2(heading.x).to_degrees();
+            }
+        }
+        row.height = row.height * factor + drag.delta.z;
+        let path = Path::new(row.mode, &anchors, row.smooth);
+        let (stops, tangents) = repeat_stops(&path, row.members.len(), row.spacing, row.mode);
+        if stops.len() != row.members.len() {
+            return None;
+        }
+        let mode = if row.terrain { SurfaceMode::Terrain } else { SurfaceMode::Scene };
+        let excluded = HashSet::new();
+        row.slots.clear();
+        for ((id, at), tangent) in row.members.iter().zip(stops).zip(tangents) {
+            let entry = poses.get(id)?;
+            let foot = lateral_position(at, tangent, row.lateral);
+            let hit = surfaces.below(world, scene, foot, mode, &excluded)?;
+            if !world.rlva_can_place_at(hit.point) {
+                return None;
+            }
+            let frame = slot_frame(hit.normal, slot_heading(tangent, row.follow_path, row.yaw_deg), row.follow_slope);
+            let root = off + Vec3::from_array(entry.position);
+            row.slots.push(LineSlot {
+                item: entry.item,
+                rotation: (frame.inverse() * Quat::from_array(entry.rotation)).normalize().to_array(),
+                offset: (frame.inverse() * (root - (hit.point + Vec3::Z * row.height))).to_array(),
+                scale: entry.scale,
+                estimated_li: entry.estimated_li,
+            });
+        }
+        Some(row)
+    }
+}

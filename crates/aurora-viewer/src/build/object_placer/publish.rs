@@ -75,8 +75,8 @@ fn draft_region_identity(world: &World) -> Option<Uuid> {
 }
 
 impl BuildTool {
-    #[cfg(test)]
-    pub(in crate::build) fn use_memory_draft(&mut self, world: &World) {
+    /// The offline workshop and its regression fixtures keep their journal in memory.
+    pub(crate) fn use_memory_draft(&mut self, world: &World) {
         self.bind_draft_account(world.agent_id, "workshop".into());
         self.draft_session.region = world.main_region;
         self.draft_session.identity = draft_region_identity(world);
@@ -104,6 +104,9 @@ impl BuildTool {
         if self.draft_session.region != region || self.draft_session.identity != identity {
             self.cancel_draft_preparation(world);
             self.reset_draft_gestures();
+            if self.open && self.tool == Tool::ObjectPlacer {
+                self.start_arrange_selection();
+            }
             let state = &mut self.draft_session;
             state.pending.clear();
             state.active = None;

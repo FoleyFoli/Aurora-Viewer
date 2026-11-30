@@ -217,7 +217,9 @@ pub(crate) struct PlacerSources {
     pub(crate) random: bool,
     pub(crate) include_subpacks: bool,
     pub(crate) picker: Option<Picker>,
+    inline_import: bool,
     standalone: bool,
+    pub(in crate::build) inline_source: bool,
     // Once the resident manages or chooses a source, automatic example setup
     // can finish installing inventory without changing what is being placed.
     manual_source: bool,
@@ -249,6 +251,7 @@ pub(crate) struct PlacerSources {
     // Original -> first visible curated row, including any recursive members.
     offered_rows: HashMap<Uuid, Uuid>,
     allowed: Vec<Uuid>,
+    eligible_originals: HashSet<Uuid>,
     seen: HashSet<Uuid>,
     remembered: HashMap<Uuid, Uuid>,
     child: HashMap<Uuid, Uuid>,
@@ -286,6 +289,7 @@ impl PlacerSources {
         self.cache = None;
         self.candidates.clear();
         self.allowed.clear();
+        self.eligible_originals.clear();
         self.offered_rows.clear();
         self.sample = Default::default();
     }
@@ -293,27 +297,39 @@ impl PlacerSources {
     /// Preserve the currently browsed pack alias if it already contains the sampled original.
     /// A local inventory source never implicitly creates or edits a pack.
     pub(crate) fn select_sample(&mut self, inv: &Inventory, item: Uuid) {
-        let row = self
-            .display_row(inv)
+        let row = self.sample_row(inv, item);
+        self.select(inv, row);
+    }
+
+    pub(crate) fn select_inline_sample(&mut self, inv: &Inventory, item: Uuid) {
+        let row = self.sample_row(inv, item);
+        self.select_inline(inv, row);
+    }
+
+    fn sample_row(&self, inv: &Inventory, item: Uuid) -> Uuid {
+        self.display_row(inv)
             .filter(|row| object(inv, *row) == Some(item))
             .or_else(|| self.offered_rows.get(&item).copied().filter(|row| object(inv, *row) == Some(item)))
-            .unwrap_or(item);
-        self.select(inv, row);
+            .unwrap_or(item)
     }
 
     /// Restore the originating pack and focus the picked member within it.
     /// Missing pack links fall back to the original eligible inventory item.
-    pub(super) fn restore_line_offer(&mut self, inv: &Inventory, row: Uuid, item: Uuid) {
-        let row = if pack_folder(inv, row) || object(inv, row).is_some() {
+    pub(super) fn restore_line_offer(&mut self, inv: &Inventory, row: Uuid, item: Uuid, inline_source: bool) {
+        let row = if selectable_folder(inv, row) || object(inv, row).is_some() {
             row
         } else {
             item
         };
-        if object(inv, item).is_none() && !pack_folder(inv, row) && object(inv, row).is_none() {
+        if object(inv, item).is_none() && !selectable_folder(inv, row) && object(inv, row).is_none() {
             self.clear_source();
             return;
         }
-        self.select(inv, row);
+        if inline_source || (selectable_folder(inv, row) && !pack_folder(inv, row)) {
+            self.select_inline(inv, row);
+        } else {
+            self.select(inv, row);
+        }
         if object(inv, item) == Some(item) {
             self.offered = Some(item);
             self.explicit_offer = true;
@@ -342,7 +358,16 @@ impl PlacerSources {
         self.picker = Some(Picker::Inventory { folder: inv.root, to });
     }
 
+    pub(in crate::build) fn import_into_inline_tree(&mut self, inv: &Inventory, to: Option<Uuid>) {
+        self.browse_inventory(inv, to);
+        self.inline_import = true;
+    }
+
     fn restore_pack_picker(&mut self, to: Option<Uuid>) {
+        if self.inline_import {
+            self.close_picker();
+            return;
+        }
         self.picker = Some(Picker::Packs(to));
         self.picker_cache = None;
         self.checked.clear();
@@ -357,6 +382,7 @@ impl PlacerSources {
     }
 
     pub(crate) fn close_picker(&mut self) {
+        self.inline_import = false;
         self.picker = None;
         self.picker_item = None;
         self.picker_cache = None;
@@ -406,16 +432,40 @@ impl PlacerSources {
 
     pub(crate) fn select_default(&mut self, inv: &Inventory, id: Uuid) {
         if !self.manual_source {
-            self.set_source(inv, id, false);
+            self.set_source(inv, id, false, false);
         }
     }
 
     pub(crate) fn select(&mut self, inv: &Inventory, id: Uuid) {
-        self.set_source(inv, id, true);
+        self.set_source(inv, id, true, false);
     }
 
-    fn set_source(&mut self, inv: &Inventory, id: Uuid, manual: bool) {
-        if !pack_folder(inv, id) && object(inv, id).is_none() {
+    /// Choosing an object pins that object. Choosing a folder uses its eligible descendants
+    /// according to the active nested-folder and LI rules, also for ordinary inventory folders.
+    pub(crate) fn select_inline(&mut self, inv: &Inventory, id: Uuid) {
+        if self.inline_source && self.selected == Some(id) && self.picker.is_none() {
+            // Reselecting a failed preview retries the sample without changing a random line’s recipe.
+            self.manual_revision = self.manual_revision.wrapping_add(1);
+            self.sample = Default::default();
+            return;
+        }
+        self.set_source(inv, id, true, true);
+    }
+
+    pub(in crate::build) fn eligible_inline_row(&self, inv: &Inventory, row: Uuid) -> bool {
+        let Some(scope) = self.selected.filter(|id| inv.folders.contains_key(id)) else {
+            return false;
+        };
+        let Some(parent) = inv.items.get(&row).map(|item| item.parent) else {
+            return false;
+        };
+        (parent == scope || (self.random && self.include_subpacks && folder_within(inv, parent, scope)))
+            && object(inv, row).is_some_and(|id| self.eligible_originals.contains(&id))
+    }
+
+    fn set_source(&mut self, inv: &Inventory, id: Uuid, manual: bool, inline: bool) {
+        let folder = if inline { selectable_folder(inv, id) } else { pack_folder(inv, id) };
+        if !folder && object(inv, id).is_none() {
             return;
         }
         self.manual_source |= manual;
@@ -424,7 +474,7 @@ impl PlacerSources {
             self.explicit_revision = self.manual_revision;
             self.sample = Default::default();
         }
-        if self.selected == Some(id) && pack_folder(inv, id) {
+        if self.selected == Some(id) && folder && self.inline_source == inline {
             self.close_picker();
             return;
         }
@@ -435,11 +485,13 @@ impl PlacerSources {
             self.child.insert(parent, id);
         }
         self.selected = Some(id);
-        self.standalone = !pack_folder(inv, id) && pack_parent(inv, id).is_none();
+        self.inline_source = inline;
+        self.standalone = !folder && (inline || pack_parent(inv, id).is_none());
         self.creation = None;
         self.cache = None;
         self.candidates.clear();
         self.allowed.clear();
+        self.eligible_originals.clear();
         let initial = object(inv, id);
         self.offered = initial.or_else(|| self.remembered.get(&id).copied());
         self.explicit_offer = initial.is_some();
@@ -456,7 +508,7 @@ impl PlacerSources {
         self.creating = false;
         self.pending = None;
         self.write_request = Some(request);
-        self.creation = self.picker.map(|_| (focus, Instant::now(), self.picker_item));
+        self.creation = Some((focus, Instant::now(), self.picker_item));
         self.new_name.clear();
     }
 
@@ -487,22 +539,32 @@ impl PlacerSources {
         if self.write_request.is_none()
             && let Some((child, started, before)) = self.creation
         {
-            if self.picker_item != before || !matches!(self.picker, Some(Picker::Packs(_))) || started.elapsed() > Duration::from_secs(60) {
+            if self.picker_item != before
+                || matches!(self.picker, Some(Picker::Inventory { .. }))
+                || started.elapsed() > Duration::from_secs(60)
+            {
                 self.creation = None;
             } else if Self::curated_row(inv, child) {
                 self.picker_item = Some(child);
-                self.picker = Some(Picker::Packs(if pack_folder(inv, child) {
-                    Some(child)
-                } else {
-                    pack_parent(inv, child)
-                }));
+                if self.picker.is_some() {
+                    self.picker = Some(Picker::Packs(if pack_folder(inv, child) {
+                        Some(child)
+                    } else {
+                        pack_parent(inv, child)
+                    }));
+                }
                 self.creation = None;
             }
         }
         if !self.standalone
-            && self
-                .selected
-                .is_some_and(|id| !pack_folder(inv, id) && pack_parent(inv, id).is_none_or(|p| !inv.folders[&p].items.contains(&id)))
+            && self.selected.is_some_and(|id| {
+                let folder_valid = if self.inline_source {
+                    selectable_folder(inv, id) && folder_within(inv, id, inv.root)
+                } else {
+                    pack_folder(inv, id)
+                };
+                !folder_valid && pack_parent(inv, id).is_none_or(|p| !inv.folders[&p].items.contains(&id))
+            })
         {
             self.manual_source = true;
             self.selected = None;
@@ -633,6 +695,8 @@ impl PlacerSources {
         if self.allowed != allowed {
             self.filter_revision = self.filter_revision.wrapping_add(1);
         }
+        self.eligible_originals.clear();
+        self.eligible_originals.extend(allowed.iter().copied());
         self.allowed = allowed;
         if self
             .offered
@@ -722,7 +786,7 @@ impl PlacerSources {
         if self.offered == Some(current)
             && self.pack_scope(inv).is_some()
             && object(inv, current) == Some(current)
-            && (self.random || self.selected.is_some_and(|id| pack_folder(inv, id)))
+            && (self.random || self.selected.is_some_and(|id| selectable_folder(inv, id)))
         {
             self.explicit_offer = false;
             self.advance(current);
@@ -755,7 +819,9 @@ impl PlacerSources {
     }
     pub(crate) fn pack_scope(&self, inv: &Inventory) -> Option<Uuid> {
         let selected = self.selected?;
-        if pack_folder(inv, selected) {
+        if self.inline_source {
+            selectable_folder(inv, selected).then_some(selected)
+        } else if pack_folder(inv, selected) {
             Some(selected)
         } else {
             pack_parent(inv, selected)
@@ -772,7 +838,11 @@ impl PlacerSources {
     /// shuffle. A standalone object has no pack and no adjacent asset.
     pub(crate) fn next_asset(&self, inv: &Inventory, forward: bool) -> Option<Uuid> {
         self.pack_scope(inv)?;
-        let pool = if self.allowed.is_empty() { &self.candidates } else { &self.allowed };
+        let pool = if self.allowed.is_empty() && !self.inline_source {
+            &self.candidates
+        } else {
+            &self.allowed
+        };
         neighbour(pool.iter().copied(), self.offered?, forward)
     }
 
@@ -1157,6 +1227,40 @@ pub(crate) mod tests {
         item(&mut inv, 21, 5, "Pine link", Some(11));
         item(&mut inv, 22, 4, "Another Oak link", Some(10));
         inv
+    }
+
+    #[test]
+    fn arrange_inline_inventory_folder_cycles_only_eligible_children_and_pins_a_single_object() {
+        let mut inv = inventory();
+        let mut s = PlacerSources::default();
+        s.select_inline(&inv, id(6));
+        s.refresh(&mut inv);
+        s.apply_filter(vec![id(10), id(11)]);
+        assert_eq!(s.pack_scope(&inv), Some(id(6)));
+        assert_eq!(s.offered_item(&inv), Some(id(10)));
+        assert!(s.eligible_inline_row(&inv, id(10)) && !s.eligible_inline_row(&inv, id(12)));
+        let revision = s.explicit_revision;
+        s.choose_member(&inv, s.next_asset(&inv, true).unwrap());
+        assert_eq!((s.selected, s.offered_item(&inv)), (Some(id(6)), Some(id(11))));
+        assert_eq!(s.explicit_revision, revision);
+        s.placed(&inv, id(11));
+        assert_eq!(s.offered_item(&inv), Some(id(10)));
+
+        s.random = true;
+        s.select_inline(&inv, id(20));
+        s.refresh(&mut inv);
+        s.apply_filter(s.candidates.clone());
+        assert_eq!(s.candidates, [id(10)]);
+        assert_eq!(s.next_asset(&inv, true), None);
+        assert!(s.random);
+        let mut restored = PlacerSources {
+            random: true,
+            ..Default::default()
+        };
+        restored.restore_line_offer(&inv, id(20), id(10), true);
+        restored.refresh(&mut inv);
+        assert_eq!((restored.selected, restored.candidates), (Some(id(20)), vec![id(10)]));
+        assert!(restored.random);
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub fn status_text(tool: &BuildTool, s: &BuildSettings, mods: Mods) -> &'static 
             EditMode::Move => aurora_i18n::tr!("build-ui-tools-drag-to-move-shift-drag-to-copy"),
         },
         Tool::Create => aurora_i18n::tr!("build-ui-tools-click-in-the-world-to-build"),
+        Tool::ObjectPlacer if tool.arrange_selecting() => aurora_i18n::tr!("arrange-select-help"),
+        Tool::ObjectPlacer if tool.arrange_line.is_some() => aurora_i18n::tr!("arrange-line-camera-hint"),
+        Tool::ObjectPlacer if tool.brush_enabled() && tool.local_mode => aurora_i18n::tr!("arrange-draft-brush-hint"),
         Tool::ObjectPlacer => aurora_i18n::tr!("placer-place-hint"),
         Tool::Land => {
             if s.land_action > land_action::REVERT {
@@ -658,6 +661,9 @@ impl BuildTool {
             self.reset_placement_group();
         }
         if t == Tool::ObjectPlacer {
+            if self.tool != t && self.local_mode {
+                self.start_arrange_selection();
+            }
             self.shape_capture = false;
         }
         self.manip.cancel();

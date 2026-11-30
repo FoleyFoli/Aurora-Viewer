@@ -298,7 +298,10 @@ impl BuildTool {
         for (i, hit) in hits.iter().enumerate() {
             let slot = start + i;
             let noise = bits(seed, slot);
-            let item = if line && slot != 0 && !pool.is_empty() {
+            // The inline tree's focused row can move without changing a random
+            // line's pool. Include its first slot in the seeded draw as well.
+            // Older pack workflows explicitly offered their first placement.
+            let item = if !pool.is_empty() && (slot != 0 || p.sources.inline_source) {
                 pool[(noise % pool.len() as u64) as usize]
             } else if !line && !direct && slot != 0 {
                 p.sources.repeat_variant(noise, first)

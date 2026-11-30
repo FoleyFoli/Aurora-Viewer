@@ -6,6 +6,7 @@ struct Manager {
     inv: Inventory,
     tool: BuildTool,
     frame: u32,
+    inline: bool,
 }
 
 impl Manager {
@@ -19,6 +20,7 @@ impl Manager {
             inv,
             tool,
             frame: 0,
+            inline: false,
         };
         this.draw(vec![], 340., 300.);
         this
@@ -34,7 +36,16 @@ impl Manager {
                 events,
                 ..Default::default()
             },
-            |ui| picker(ui, &p, &mut self.tool, &mut self.inv),
+            |ui| {
+                if self.inline {
+                    self.tool.object_placer.sources.refresh(&mut self.inv);
+                    let s = &mut self.tool.object_placer.sources;
+                    s.apply_filter(s.candidates.clone());
+                    inline_objects(ui, &p, &mut self.tool, &mut self.inv);
+                } else {
+                    picker(ui, &p, &mut self.tool, &mut self.inv);
+                }
+            },
         );
         output.textures_delta.clear();
     }
@@ -170,4 +181,60 @@ fn focused_tree_owns_f2_and_keyboard_disclosure() {
     assert!(m.rect(("pack-tree-row", id(5))).top() > m.rect(("pack-tree-row", id(4))).top());
     m.draw(key(egui::Key::ArrowDown), 340., 300.);
     assert_eq!(m.tool.object_placer.sources.picker_item, Some(id(5)));
+}
+
+#[test]
+fn arrange_inline_disclosure_browses_but_clicking_an_object_commits_without_a_picker() {
+    let mut m = Manager::new();
+    m.inline = true;
+    m.tool.object_placer.sources.close_picker();
+    m.draw(vec![], 340., 300.);
+    let pack = m.rect(("pack-tree-row", id(4)));
+    m.click(egui::pos2(pack.left() + 22., pack.center().y), egui::PointerButton::Primary);
+    assert_eq!(m.tool.object_placer.sources.selected, Some(id(4)));
+    let oak = m.rect(("pack-tree-row", id(20)));
+    m.click(oak.center(), egui::PointerButton::Primary);
+    assert_eq!(m.tool.object_placer.sources.selected, Some(id(20)));
+    assert!(m.tool.object_placer.sources.picker.is_none());
+    assert_eq!(m.tool.object_placer.sources.candidates, [id(10)]);
+}
+
+#[test]
+fn arrange_inline_folder_and_cycle_clicks_keep_brush_and_its_selected_folder() {
+    let mut m = Manager::new();
+    m.inline = true;
+    m.tool.object_placer.sources.close_picker();
+    m.tool.local_mode = true;
+    let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+    std::mem::swap(&mut world.inventory, &mut m.inv);
+    m.tool.set_brush_enabled(&world, true);
+    std::mem::swap(&mut world.inventory, &mut m.inv);
+    let erasing = m.tool.arrange_brush.erasing;
+    m.draw(vec![], 340., 300.);
+
+    let root = m.rect(("pack-tree-row", id(1)));
+    m.click(egui::pos2(root.left() + 8., root.center().y), egui::PointerButton::Primary);
+    assert_eq!(m.tool.object_placer.sources.selected, Some(id(4)));
+    m.click(m.rect(("pack-tree-row", id(6))).center(), egui::PointerButton::Primary);
+    let src = &m.tool.object_placer.sources;
+    assert_eq!((src.selected, src.display_row(&m.inv)), (Some(id(6)), Some(id(12))));
+    let revision = src.explicit_revision;
+    m.click(m.rect(("arrange-inline-cycle", true)).center(), egui::PointerButton::Primary);
+    let src = &m.tool.object_placer.sources;
+    assert_eq!((src.selected, src.display_row(&m.inv)), (Some(id(6)), Some(id(10))));
+    assert_eq!(src.explicit_revision, revision);
+    assert_eq!((m.tool.brush_enabled(), m.tool.arrange_brush.erasing), (true, erasing));
+}
+
+#[test]
+fn arrange_inline_empty_collection_keeps_inventory_visible() {
+    let mut m = Manager::new();
+    m.inline = true;
+    m.tool.object_placer.sources.close_picker();
+    m.tool.object_placer.sources.clear_source();
+    m.inv.folders.get_mut(&id(2)).unwrap().children.clear();
+    m.draw(vec![], 228., 200.);
+    let personal = m.rect(("pack-tree-row", id(1)));
+    assert!(personal.width() < 228. && personal.width() > 150.);
+    assert!(m.tool.object_placer.sources.selected.is_none());
 }

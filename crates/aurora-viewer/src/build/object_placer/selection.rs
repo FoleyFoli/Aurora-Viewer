@@ -14,6 +14,12 @@ enum Target {
     World(Uuid),
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum LocalSelection {
+    Object(Uuid),
+    Line(Uuid),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Press {
     start: Pixel,
@@ -26,9 +32,9 @@ pub(in crate::build) struct Selection {
     enabled: bool,
     live_members: Vec<(usize, Uuid)>,
     finish_world_drag: bool,
-    local: HashSet<Uuid>,
+    local: HashSet<LocalSelection>,
     // First selected stays the native primary for the grid, pivot and rotation.
-    order: Vec<Uuid>,
+    order: Vec<LocalSelection>,
     hover: Option<Target>,
     sampled: Option<(Pixel, glam::Mat4, Instant)>,
     press: Option<Press>,
@@ -42,11 +48,54 @@ impl BuildTool {
 
     pub(crate) fn selected_draft_ids(&self) -> Vec<Uuid> {
         let Some(book) = &self.draft_book else { return Vec::new() };
-        self.arrange_select
-            .order
-            .iter()
-            .filter_map(|id| book.entry(*id).filter(|e| e.status == DraftStatus::Local).map(|e| e.id))
-            .collect()
+        let mut ids = Vec::new();
+        for selection in &self.arrange_select.order {
+            let members = match selection {
+                LocalSelection::Line(id) => book.line(*id).map_or(&[][..], |line| line.members.as_slice()),
+                LocalSelection::Object(id) => std::slice::from_ref(id),
+            };
+            ids.extend(
+                members
+                    .iter()
+                    .filter(|id| book.entry(**id).is_some_and(|e| e.status == DraftStatus::Local)),
+            );
+        }
+        ids
+    }
+
+    pub(crate) fn single_selected_local_line(&self) -> Option<Uuid> {
+        let [LocalSelection::Line(id)] = self.arrange_select.order.as_slice() else {
+            return None;
+        };
+        let line = self.draft_book.as_ref()?.line(*id)?;
+        (self.placement_group.count() == 0 && self.editable_selection_line(line)).then_some(*id)
+    }
+
+    fn editable_selection_line(&self, line: &crate::build::local_draft::SavedLine) -> bool {
+        self.draft_book.as_ref().is_some_and(|book| book.line_editable(line))
+            && !line.members.iter().any(|id| self.entry_queued_for_publish(*id))
+    }
+
+    pub(in crate::build) fn selected_local_lines(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.arrange_select.order.iter().filter_map(|target| match target {
+            LocalSelection::Line(id) => Some(*id),
+            _ => None,
+        })
+    }
+
+    pub(in crate::build) fn hovered_local_line(&self) -> Option<Uuid> {
+        let Some(Target::Draft(id)) = self.arrange_select.hover else {
+            return None;
+        };
+        let line = self.draft_book.as_ref()?.line_for_member(id)?;
+        self.editable_selection_line(line).then_some(line.id)
+    }
+
+    pub(crate) fn start_arrange_selection(&mut self) {
+        self.arrange_select = Selection {
+            enabled: true,
+            ..Default::default()
+        };
     }
 
     pub(crate) fn enter_arrange_select(&mut self, world: &World) {
@@ -56,10 +105,7 @@ impl BuildTool {
         self.arrange_sample_cancel();
         self.arrange_ready(world);
         self.clear_draft_aims();
-        self.arrange_select = Selection {
-            enabled: true,
-            ..Default::default()
-        };
+        self.start_arrange_selection();
         self.placement_aim.contact = None;
     }
 
@@ -87,7 +133,13 @@ impl BuildTool {
     pub(crate) fn arrange_local_highlighted(&self, id: Uuid) -> bool {
         self.open
             && self.tool == Tool::ObjectPlacer
-            && (self.arrange_select.local.contains(&id) || self.arrange_select.hover == Some(Target::Draft(id)))
+            && (self.arrange_select.hover == Some(Target::Draft(id))
+                || self.arrange_select.local.contains(&LocalSelection::Object(id))
+                || self
+                    .draft_book
+                    .as_ref()
+                    .and_then(|book| book.line_for_member(id))
+                    .is_some_and(|line| self.arrange_select.local.contains(&LocalSelection::Line(line.id))))
     }
 
     pub(crate) fn arrange_world_contours(&self, world: &World, prims: &mut HashSet<usize>) {
@@ -100,6 +152,22 @@ impl BuildTool {
                 prims.extend(family(world, root));
             }
         }
+    }
+
+    fn row_within_selection_reach(&self, world: &World, member: Uuid, reach: Option<f32>) -> bool {
+        let Some(limit) = reach else { return true };
+        let Some(book) = &self.draft_book else { return false };
+        let Some(row) = book.line_for_member(member) else { return true };
+        if !self.editable_selection_line(row) {
+            return true;
+        }
+        let Some(off) = world.main_region.and_then(|region| world.region_offset(region)) else {
+            return false;
+        };
+        row.members.iter().all(|id| {
+            book.entry(*id)
+                .is_some_and(|e| (off + glam::Vec3::from_array(e.position)).distance_squared(world.agent.position) <= limit * limit)
+        })
     }
 
     /// Returns the nearest drawn draft or eligible live root. Any nearer world
@@ -117,6 +185,7 @@ impl BuildTool {
         if let Some((id, t)) = scene.pick_arrange_local(world, ray, far) {
             let point = ray.0 + t * ray.1;
             if reach.is_none_or(|max| point.distance(world.agent.position) <= max)
+                && self.row_within_selection_reach(world, id, reach)
                 && self
                     .draft_book
                     .as_ref()
@@ -141,7 +210,7 @@ impl BuildTool {
     fn is_line_member(&self, id: Uuid) -> bool {
         self.draft_book
             .as_ref()
-            .is_some_and(|b| b.line_for_member(id).is_some_and(|line| b.line_editable(line)))
+            .is_some_and(|b| b.line_for_member(id).is_some_and(|line| self.editable_selection_line(line)))
     }
 
     pub(crate) fn arrange_over_line_member(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) -> bool {
@@ -395,21 +464,32 @@ impl BuildTool {
             self.clear_arrange_selection();
             self.arrange_select.local.clear();
             self.arrange_select.order.clear();
+        } else if let Some(book) = &self.draft_book {
+            // Undo, Clear or a completed publication may have retired a selected
+            // target before the next additive click.
+            self.arrange_select.local.retain(|target| match target {
+                LocalSelection::Object(id) => book.entry(*id).is_some_and(|entry| entry.status == DraftStatus::Local),
+                LocalSelection::Line(id) => book.line(*id).is_some_and(|line| book.line_editable(line)),
+            });
+            self.arrange_select
+                .order
+                .retain(|target| self.arrange_select.local.contains(target));
         }
         for hit in hits {
             match hit {
                 Target::Draft(id) => {
+                    let Some(book) = self.draft_book.as_ref() else { continue };
+                    let target = if self.arrange_selecting() {
+                        book.line_for_member(id)
+                            .filter(|line| self.editable_selection_line(line))
+                            .map_or(LocalSelection::Object(id), |line| LocalSelection::Line(line.id))
+                    } else {
+                        LocalSelection::Object(id)
+                    };
                     if mods.ctrl {
-                        self.arrange_select.local.remove(&id);
-                    } else if self
-                        .draft_book
-                        .as_ref()
-                        .and_then(|book| book.entry(id))
-                        .is_some_and(|e| e.status == DraftStatus::Local)
-                    {
-                        if self.arrange_select.local.insert(id) {
-                            self.arrange_select.order.push(id);
-                        }
+                        self.arrange_select.local.remove(&target);
+                    } else if book.entry(id).is_some_and(|e| e.status == DraftStatus::Local) && self.arrange_select.local.insert(target) {
+                        self.arrange_select.order.push(target);
                     }
                 }
                 Target::World(id) => {
@@ -440,7 +520,7 @@ impl BuildTool {
             mods.alt || self.object_placer.world_menu_paused || self.object_placer.sources.picker.is_some() || world.rlva_drops_picks();
         if neutral && !self.has_selection_press() {
             self.draft_gizmo_hover(world, s, scene, cursor, blocked);
-            if self.draft_gizmo_up(world, cursor, blocked) {
+            if self.draft_gizmo_up(world, scene, blocked) {
                 return true;
             }
         }
@@ -458,7 +538,10 @@ impl BuildTool {
         if dragged {
             let rect = egui::Rect::from_two_pos(press.start.into(), cursor.into());
             let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
-            let local = scene.box_arrange_local(world, &self.cam, rect, s.select_surrounding, reach);
+            let mut local = scene.box_arrange_local(world, &self.cam, rect, s.select_surrounding, reach);
+            if reach.is_some() && !press.mods.ctrl {
+                local.retain(|id| self.row_within_selection_reach(world, *id, reach));
+            }
             let live = self.arrange_box_hits(world, s, Some(scene), press.start, cursor);
             self.apply_arrange_hits(
                 world,
@@ -471,7 +554,8 @@ impl BuildTool {
                 return true;
             }
             self.apply_arrange_hits(world, hit, press.mods);
-            if press.mods.shift
+            if !neutral
+                && press.mods.shift
                 && !press.mods.ctrl
                 && let Some(Target::Draft(id)) = hit
                 && self.is_line_member(id)
@@ -479,6 +563,16 @@ impl BuildTool {
             {
                 self.arrange_select.enabled = false;
                 self.arrange_select.hover = None;
+            }
+        }
+        if neutral {
+            let target = self.single_selected_local_line();
+            if target != self.active_line_id() {
+                if let Some(id) = target {
+                    self.edit_selected_local_line(world, id);
+                } else {
+                    self.cancel_arrange_line();
+                }
             }
         }
         true

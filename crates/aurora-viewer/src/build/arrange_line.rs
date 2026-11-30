@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 mod interaction;
+mod transformed;
 pub(crate) use interaction::LineSnapKind;
 
 type Pixel = (f32, f32);
@@ -25,7 +26,8 @@ pub(crate) const MAX_ROOTS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SourceControls {
-    revision: u64,
+    row: Option<Uuid>,
+    source_revision: u64,
     random: bool,
     nested: bool,
     max_li: Option<u32>,
@@ -35,7 +37,13 @@ struct SourceControls {
 impl SourceControls {
     fn read(p: &super::object_placer::ObjectPlacer) -> Self {
         Self {
-            revision: p.sources.manual_revision,
+            row: p.sources.selected,
+            // Cycling the focused member of a random folder is only browsing.
+            source_revision: if p.sources.random {
+                p.sources.explicit_revision
+            } else {
+                p.sources.manual_revision
+            },
             random: p.sources.random,
             nested: p.sources.include_subpacks,
             max_li: p.max_li,
@@ -57,6 +65,8 @@ pub(crate) struct Draft {
     pub(crate) limit_hit: bool,
     pub(crate) repeat_count: usize,
     saved: Option<SavedLine>,
+    // The opening recipe distinguishes a real edit from simply inspecting a row.
+    opened_line: Option<SavedLine>,
     cached_paths: Vec<(Uuid, Vec<Vec3>, Vec<Vec3>)>,
     paths_revision: Option<u64>,
     last_snap: Option<(interaction::SnapQuery, Option<(Vec3, LineSnapKind)>)>,
@@ -118,6 +128,16 @@ fn distribute(poly: &[Vec3], count: usize) -> (f32, Vec<Vec3>) {
         })
         .collect();
     (length, stops)
+}
+
+fn spaced_object_count(length: f32, spacing: f32) -> usize {
+    if !length.is_finite() || length < 0.02 {
+        return 0;
+    }
+    // An exact endpoint can round a few ulps below the final interval after
+    // region-space transforms. Keep a partial interval empty at editing precision.
+    let rounding = (4. * f32::EPSILON * length).max(0.00005);
+    (((length + rounding) / spacing).floor() as usize).saturating_add(1)
 }
 
 fn repeat_stops(path: &Path, count: usize, spacing: f32, mode: LineMode) -> (Vec<Vec3>, Vec<Vec3>) {
@@ -249,6 +269,7 @@ impl BuildTool {
             snapped: None,
             region: world.main_region,
             saved: None,
+            opened_line: None,
             cached_paths: vec![],
             paths_revision: None,
             last_snap: None,
@@ -294,21 +315,30 @@ impl BuildTool {
     }
 
     pub(crate) fn edit_arrange_line_member(&mut self, world: &World, member: Uuid) -> bool {
+        let Some(book) = &self.draft_book else { return false };
+        let Some(line) = book.line_for_member(member) else { return false };
+        self.open_editable_line(world, line.id, book.entry(member).map(|entry| entry.item))
+    }
+
+    /// A sole selected line is an edit target without changing the viewport's Select tool.
+    pub(crate) fn edit_selected_local_line(&mut self, world: &World, id: Uuid) -> bool {
+        self.open_editable_line(world, id, None)
+    }
+
+    fn open_editable_line(&mut self, world: &World, id: Uuid, picked: Option<Uuid>) -> bool {
         if !self.local_mode || !self.draft_context_matches(world) || world.rlva.has("showinv") || world.rlva_drops_picks() {
             return false;
         }
         let Some(book) = &self.draft_book else { return false };
-        let Some(line) = book.line_for_member(member) else { return false };
+        let Some(line) = book.line(id) else { return false };
         if !book.line_editable(line) || line.members.iter().any(|id| self.entry_queued_for_publish(*id)) {
             return false;
         }
-        let id = line.id;
-        let item = book.entry(member).map(|e| e.item);
         if self.arrange_line.is_none() {
             self.arrange_ready(world);
             self.begin_arrange_line(world);
         }
-        self.load_saved_line(world, id, item);
+        self.load_saved_line(world, id, picked);
         self.active_line_id() == Some(id)
     }
 
@@ -330,13 +360,26 @@ impl BuildTool {
             // pack/rule choices. Keep the slots and use the clicked item for
             // the editor until the resident explicitly changes a rule.
             let source = line.source;
-            let item = picked.or_else(|| source.map(|s| s.item)).unwrap_or(line.slots[0].item);
-            p.sources.random = source.is_some_and(|s| s.random);
-            p.sources.include_subpacks = source.is_some_and(|s| s.include_subpacks);
-            p.max_li = source.and_then(|s| s.max_li);
-            p.allow_unmeasured = source.is_none_or(|s| s.allow_unmeasured);
+            // A gizmo or Undo can reload just the geometry. A random folder's
+            // browsed member is independent of the recipe's original offer.
+            let keep_offer = picked.is_none()
+                && !d.replace_slots
+                && d.source_controls == SourceControls::read(p)
+                && d.saved.as_ref().is_some_and(|prior| prior.id == id && prior.source == source);
+            if !keep_offer {
+                let item = picked.or_else(|| source.map(|s| s.item)).unwrap_or(line.slots[0].item);
+                p.sources.random = source.is_some_and(|s| s.random);
+                p.sources.include_subpacks = source.is_some_and(|s| s.include_subpacks);
+                p.max_li = source.and_then(|s| s.max_li);
+                p.allow_unmeasured = source.is_none_or(|s| s.allow_unmeasured);
+                p.sources.restore_line_offer(
+                    &world.inventory,
+                    source.map_or(item, |s| s.row),
+                    item,
+                    source.is_some_and(|s| s.inline_source),
+                );
+            }
             p.follow_slope = line.follow_slope;
-            p.sources.restore_line_offer(&world.inventory, source.map_or(item, |s| s.row), item);
             d.seed = source.map_or(line.id.as_u128() as u64, |s| s.seed);
         }
         d.source_controls = SourceControls::read(&self.object_placer);
@@ -382,6 +425,9 @@ impl BuildTool {
         d.frozen = queued || !book.line_editable(line);
         d.valid = !d.frozen;
         d.revision = book.revision();
+        if d.opened_line.as_ref().is_none_or(|previous| previous.id != id) {
+            d.opened_line = Some(line.clone());
+        }
         d.saved = Some(line.clone());
         d.dirty = false;
         d.limit_hit = false;
@@ -403,8 +449,12 @@ impl BuildTool {
         if let Some(book) = &mut self.draft_book {
             match book.delete_line(id) {
                 Ok(()) => {
-                    self.cancel_arrange_line();
-                    self.begin_arrange_line(world);
+                    if self.arrange_selecting() {
+                        self.enter_arrange_select(world);
+                    } else {
+                        self.cancel_arrange_line();
+                        self.begin_arrange_line(world);
+                    }
                 }
                 Err(error) => self.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string()),
             }
@@ -447,6 +497,7 @@ impl BuildTool {
                 d.snapped = None;
             }
             d.saved = None;
+            d.opened_line = None;
             d.preview_members.clear();
             d.surface = None;
             d.save_on_refresh = false;
@@ -696,7 +747,8 @@ impl BuildTool {
             self.cancel_arrange_line();
             return;
         }
-        if let Some(d) = &mut self.arrange_line
+        if !self.arrange_selecting()
+            && let Some(d) = &mut self.arrange_line
             && !d.existing
             && let Some(book) = &self.draft_book
             && d.paths_revision != Some(book.revision())
@@ -782,11 +834,23 @@ impl BuildTool {
         } else {
             let length = path.length();
             d.length = length;
-            let count = if length.is_finite() && length >= 0.02 {
-                ((length / d.spacing).floor() as usize).saturating_add(1)
-            } else {
-                0
-            };
+            // Group transforms preserve membership even when flattening a scaled
+            // curve changes its measured arc length slightly. A source, facing
+            // or offset edit keeps that count. A real guide or pitch edit resamples.
+            let unchanged_guide = d.saved.as_ref().filter(|saved| {
+                !d.drawing
+                    && d.tentative.is_none()
+                    && d.spacing == saved.spacing
+                    && d.smooth == saved.smooth
+                    && d.points.len() == saved.anchors.len()
+                    && world.main_region.and_then(|region| world.region_offset(region)).is_some_and(|off| {
+                        d.points
+                            .iter()
+                            .zip(&saved.anchors)
+                            .all(|(point, local)| *point == off + Vec3::from_array(*local))
+                    })
+            });
+            let count = unchanged_guide.map_or_else(|| spaced_object_count(length, d.spacing), |line| line.members.len());
             d.limit_hit = count > if drafts { MAX_ROOTS } else { super::arrange_brush::LIMIT };
             d.repeat_count = count;
             d.valid = count > 0
@@ -911,6 +975,7 @@ impl BuildTool {
         let recipe = if old.is_none() || d.replace_slots {
             let p = &self.object_placer;
             p.sources.selected.zip(p.sources.current_item(world)).map(|(row, item)| LineSource {
+                inline_source: p.sources.inline_source,
                 row,
                 item,
                 seed: d.seed,
@@ -958,8 +1023,6 @@ impl BuildTool {
             slots,
             members: entries.iter().map(|e| e.id).collect(),
         };
-        let changed = old != Some(&line) || entries.iter().any(|e| book.entry(e.id) != Some(e));
-        let finalize_edit = self.local_mode && old.is_some() && !d.drawing && changed;
         let finish = d.finish_after_save && self.local_mode;
         match book.save_line(line.clone(), entries) {
             Ok(()) => {
@@ -972,8 +1035,8 @@ impl BuildTool {
                 d.preview_members.clear();
                 self.clear_draft_aims();
                 self.status.clear();
-                if finish || finalize_edit {
-                    self.finish_saved_line(world, finish);
+                if finish {
+                    self.finish_new_line(world);
                 }
                 true
             }
@@ -984,13 +1047,55 @@ impl BuildTool {
         }
     }
 
-    fn finish_saved_line(&mut self, world: &World, new_line: bool) {
+    fn finish_new_line(&mut self, world: &World) {
         let members = self.arrange_line.as_ref().and_then(|d| d.saved.as_ref()).map(|s| s.members.clone());
-        if new_line {
-            self.begin_new_line(world);
-        }
+        self.begin_new_line(world);
         if let Some(members) = members {
             self.finalize_line_edit(world, &members);
+        }
+    }
+
+    /// Edits are journaled while the resident compares sources and settings.
+    /// Only the explicit end of this edit session may trigger automatic publication.
+    pub(crate) fn finish_local_line_edit(&mut self, world: &World, scene: &Scene) {
+        self.line_refresh(world, scene);
+        let Some(d) = &self.arrange_line else { return };
+        if !self.local_mode
+            || d.opened_line.is_none()
+            || d.drawing
+            || d.frozen
+            || !d.valid
+            || d.replace_slots
+            || !self.draft_context_matches(world)
+            || self.active_line_publishing()
+            || world.teleporting
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+            || !world.rlva_can_rez(None)
+        {
+            return;
+        }
+        if !d.preview_members.is_empty() && !self.save_current_line(world) {
+            return;
+        }
+        let Some(d) = &self.arrange_line else { return };
+        let (Some(opened), Some(saved)) = (&d.opened_line, &d.saved) else {
+            return;
+        };
+        if opened != saved && self.draft_session.finalize_after_edits {
+            // A stopped or unresolved queue keeps this row editable. Never
+            // dismiss a Finish request as successful if it could not enqueue.
+            let members = saved.members.clone();
+            self.finalize_line_edit(world, &members);
+            if !members.iter().all(|id| self.entry_queued_for_publish(*id)) {
+                self.status = aurora_i18n::tr!("arrange-draft-paused").into();
+                return;
+            }
+        }
+        if self.arrange_selecting() {
+            self.enter_arrange_select(world);
+        } else {
+            self.begin_new_line(world);
         }
     }
 
@@ -1043,6 +1148,9 @@ impl BuildTool {
     }
 
     pub(super) fn line_draw(&self, p: &Painter3d) {
+        if self.arrange_selecting() {
+            return; // The Select overlay draws selected and hovered guides with the native gizmo.
+        }
         let Some(d) = self.arrange_line.as_ref() else { return };
         // These are screen overlays. Project the same world coordinates used for picking.
         for (_, poly, _) in d
@@ -1103,11 +1211,29 @@ impl BuildTool {
                 p.painter.circle_stroke(pos, 7., egui::Stroke::new(1.5, color));
                 if let Some(kind) = d.snapped {
                     let label = match kind {
+                        LineSnapKind::Straight => aurora_i18n::tr!("arrange-line-finish-straight"),
                         LineSnapKind::Endpoint => aurora_i18n::tr!("arrange-line-hit-end"),
                         LineSnapKind::Node => aurora_i18n::tr!("arrange-line-snap-node"),
                         LineSnapKind::Path => aurora_i18n::tr!("arrange-line-hit-path"),
                         LineSnapKind::RightAngle => aurora_i18n::tr!("arrange-line-hit-right"),
                     };
+                    if kind == LineSnapKind::RightAngle {
+                        let index = d.pressed.and_then(|(_, handle, _)| handle).unwrap_or(d.points.len());
+                        if let Some((before, pivot)) = d.angle_axes(index) {
+                            let incoming = (before - pivot).truncate();
+                            let outgoing = (at - pivot).truncate();
+                            let arm = p
+                                .cam
+                                .meters_for_points(pivot, 12.)
+                                .min(incoming.length() * 0.45)
+                                .min(outgoing.length() * 0.45);
+                            let incoming = incoming.normalize_or_zero().extend(0.);
+                            let outgoing = outgoing.normalize_or_zero().extend(0.);
+                            let corner = pivot + (incoming + outgoing) * arm;
+                            p.line_cased(pivot + incoming * arm, corner, color, 1.5);
+                            p.line_cased(corner, pivot + outgoing * arm, color, 1.5);
+                        }
+                    }
                     let origin = pos + egui::vec2(11., -10.);
                     let font = egui::FontId::proportional(12.);
                     p.painter.text(
@@ -1127,6 +1253,13 @@ impl BuildTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arrange_line_exact_end_interval_survives_float_rounding_without_fitting_a_short_row() {
+        assert_eq!(spaced_object_count(9.99999, 2.), 6);
+        assert_eq!(spaced_object_count(9.99, 2.), 5);
+        assert_eq!(spaced_object_count(12., 2.), 7);
+    }
+
     #[test]
     fn arrange_line_group_preview_keeps_world_intact_and_apply_sets_root_centres_once() {
         use aurora_net::build::BuildCmd;

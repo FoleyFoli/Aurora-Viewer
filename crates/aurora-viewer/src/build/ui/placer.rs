@@ -345,22 +345,6 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
             return;
         }
     }
-    if tool.arrange_selecting() && tool.object_placer.sources.picker.is_none() {
-        ui.weak(tr!("arrange-select-help"));
-        if !tool.status.is_empty() {
-            ui.weak(&tool.status);
-        }
-        if !tool.selected_draft_ids().is_empty() {
-            draft_entries::selection(ui, p, tool, world, env.scene);
-        }
-        if tool.placement_group.enabled && !tool.placement_group.roots().is_empty() {
-            if tool.selected_draft_ids().is_empty() {
-                tool.draft_gizmo_controls(ui, p, world, env.scene);
-            }
-            group::panel(ui, p, tool, world, env.scene);
-        }
-        return;
-    }
     if !tool.local_mode && !tool.missing_draft_scope(world) && tool.placement_group.enabled && tool.arrange_line.is_none() {
         group::panel(ui, p, tool, world, env.scene);
         return;
@@ -422,11 +406,130 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
     parcel_footer(ui, p, engine.parcel.build_right(world, Instant::now()), &lines);
 }
 
+/// The inline object tree shares the Build floater's width. Only its own rows
+/// scroll, so the source controls below stay reachable in a narrow floater.
+fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory) {
+    use crate::ui::inventory::pack_commands::PackCommand;
+    let s = &mut tool.object_placer.sources;
+    let chosen = s.selected;
+    let target = super::placer_tree::destination(inv, chosen);
+    let pack_entry = chosen.filter(|id| crate::build::pack_edit::member(inv, *id));
+    let available = !s.pending();
+    let in_collection =
+        chosen.is_none_or(|row| crate::build::pack_edit::row_destination(inv, row).is_some()) || model::pack_root(inv).is_none();
+    let name_field = ui.scope_id().with("arrange-new-folder");
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(available && in_collection, egui::Button::new(tr!("common-new-folder")))
+            .clicked()
+        {
+            s.picker_item = chosen;
+            s.new_name.clear();
+            s.creating = true;
+            ui.memory_mut(|m| m.request_focus(name_field));
+        }
+        let delete = ui.add_enabled(available && pack_entry.is_some(), egui::Button::new(tr!("common-delete")));
+        if delete.clicked()
+            && let Some(item) = pack_entry
+        {
+            tool.ui.requests.push(Request::PlacerCommand {
+                item,
+                anchor: delete.rect.left_bottom(),
+                command: PackCommand::Delete,
+            });
+        }
+        if widgets::action_icon(
+            ui,
+            p,
+            "package-import",
+            tr!("placer-add"),
+            available && in_collection,
+            egui::vec2(28., 24.),
+        )
+        .clicked()
+        {
+            s.import_into_inline_tree(inv, target);
+        }
+    });
+    if s.creating {
+        ui.horizontal(|ui| {
+            let field = ui.add_sized(
+                egui::vec2((ui.available_width() - 61.).max(15.), 23.),
+                egui::TextEdit::singleline(&mut s.new_name)
+                    .id(name_field)
+                    .hint_text(tr!("common-name")),
+            );
+            let submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enabled = available && !s.new_name.trim().is_empty();
+            let save = widgets::action_icon(ui, p, "check", tr!("placer-create"), enabled, egui::vec2(24., 23.)).clicked();
+            if enabled && (save || submit) {
+                s.queue(PackEdit::Create {
+                    folder: super::placer_tree::destination(inv, s.picker_item),
+                    name: s.new_name.trim().to_owned(),
+                });
+                s.creating = false;
+            } else if widgets::action_icon(ui, p, "x", tr!("common-cancel"), true, egui::vec2(24., 23.)).clicked() {
+                s.creating = false;
+            }
+        });
+    }
+    if s.picker.is_some() {
+        return;
+    }
+    let key = egui::Id::unique("arrange-inline-tree-height");
+    let height = ui.data(|data| data.get_temp::<f32>(key)).unwrap_or(132.);
+    let width = ui.available_width().max(1.);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("arrange-tree")
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(child.clip_rect().intersect(rect));
+    tool.ui.placer_tree.layer = Some(ui.layer_id());
+    super::placer_tree::show(&mut child, p, inv, s, &mut tool.ui.placer_tree, &mut tool.ui.requests);
+    let (bar, grip) = ui.allocate_exact_size(egui::vec2(width, 8.), egui::Sense::drag());
+    let grip = grip.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    if grip.dragged() {
+        let next = (height + grip.drag_delta().y).clamp(63., 560.);
+        ui.data_mut(|data| data.insert_temp(key, next));
+    }
+    ui.painter().hline(
+        bar.center().x - 15. ..=bar.center().x + 15.,
+        bar.center().y,
+        egui::Stroke::new(2., p.ink.gamma_multiply(0.5)),
+    );
+    ui.horizontal(|ui| {
+        for (forward, icon, label) in [
+            (false, "chevron-left", tr!("placer-prev-asset")),
+            (true, "chevron-right", tr!("placer-next-asset")),
+        ] {
+            let next = s.next_asset(inv, forward);
+            let button = ui.add_enabled_ui(next.is_some(), |ui| widgets::icon_toggle_sized(ui, p, icon, label, false, 32.));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(egui::Id::unique(("arrange-inline-cycle", forward)), button.response.rect));
+            if button.inner
+                && let Some(id) = next
+            {
+                s.choose_member(inv, id);
+            }
+        }
+        let name = s
+            .display_row(inv)
+            .filter(|row| model::object(inv, *row).is_some())
+            .map(|row| model::label(inv, row))
+            .unwrap_or("—");
+        ui.add(egui::Label::new(name).truncate())
+            .on_hover_text(tr!("arrange-source-line", name = name));
+    });
+}
+
 fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, env: &mut Env) {
     let placing = tool.arrange_placing();
     let ready_hint = tool.arrange_cursor_hint();
     let engine = &mut tool.object_placer;
-    let inv = &world.inventory;
     let now = Instant::now();
     let room = (!tool.local_mode)
         .then(|| {
@@ -478,76 +581,83 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
             ui.weak(tr!("arrange-auto-hint"));
         }
     }
+    if tool.local_mode {
+        inline_objects(ui, p, tool, &mut world.inventory);
+    } else {
+        let inv = &world.inventory;
+        let s = &mut tool.object_placer.sources;
+        let selected = s.selected;
+        let folder = selected.is_some_and(|id| inv.folders.contains_key(&id));
+        let offered = s.display_row(inv).or(item).or(selected);
+        let scope = s.pack_scope(inv);
+        let picture = if inv.can_preview(0) {
+            let shown = |id| crate::ui::inventory::thumbnail::tile_picture(inv, id);
+            offered.and_then(shown).or_else(|| item.and_then(shown))
+        } else {
+            None
+        };
+        let thumb = picture.and_then(|id| {
+            tool.ui.wanted_images.insert(id);
+            env.images.get(&id)
+        });
+        let name = offered.map_or(tr!("placer-choose"), |id| model::label(inv, id));
+        let pack = if item.is_some() { scope } else { s.parent(inv) };
+        let caption = if let Some(pack) = pack {
+            model::label(inv, pack).to_owned()
+        } else {
+            item.and_then(|id| inv.items.get(&id))
+                .map(|it| crate::ui::inventory::inventory_path(inv, it.parent))
+                .unwrap_or_default()
+        };
+        let icon = pack_entry_icon(inv, offered, false, p);
+        let pack_targets = [s.next_pack(inv, false), s.next_pack(inv, true)];
+        let asset_targets = [s.next_asset(inv, false), s.next_asset(inv, true)];
+        let can_open = folder
+            && selected.is_some_and(|id| {
+                let f = &inv.folders[&id];
+                f.state != crate::world::inventory::FetchState::Fetched || !f.children.is_empty() || !f.items.is_empty()
+            });
+        let frame = ui.scope(|ui| {
+            widgets::surface(ui, p, |ui| {
+                preview_card(ui, p, env.icons, thumb, icon, name, &caption);
+                navigation(
+                    ui,
+                    p,
+                    pack_targets.map(|v| v.is_some()),
+                    asset_targets.map(|v| v.is_some()),
+                    &tool.ui.placement_cycle_keys,
+                    can_open,
+                    s.parent(inv).is_some(),
+                )
+            })
+        });
+        match frame.inner {
+            Some(Navigation::Pack(i)) => {
+                if let Some(id) = pack_targets[i] {
+                    s.cycle_pack(inv, id);
+                }
+            }
+            Some(Navigation::Asset(i)) => {
+                if let Some(id) = asset_targets[i] {
+                    s.choose_member(inv, id);
+                }
+            }
+            Some(Navigation::Manage) => s.browse(inv),
+            Some(Navigation::Up) => s.up(inv),
+            Some(Navigation::Open) => s.open(&mut world.inventory),
+            None => {}
+        }
+        let to = selected
+            .filter(|id| model::pack_folder(&world.inventory, *id))
+            .or_else(|| s.parent(&world.inventory))
+            .or_else(|| model::pack_root(&world.inventory));
+        if let Some(edit) = dropped_pack_entries(ui, p, frame.response.rect, &world.inventory, to, !s.pending()) {
+            s.queue(edit);
+        }
+    }
     let engine = &mut tool.object_placer;
     let s = &mut engine.sources;
-    let selected = s.selected;
-    let folder = selected.is_some_and(|id| inv.folders.contains_key(&id));
-    let offered = s.display_row(inv).or(item).or(selected);
-    let scope = s.pack_scope(inv);
-    let picture = if inv.can_preview(0) {
-        let shown = |id| crate::ui::inventory::thumbnail::tile_picture(inv, id);
-        offered.and_then(shown).or_else(|| item.and_then(shown))
-    } else {
-        None
-    };
-    let thumb = picture.and_then(|id| {
-        tool.ui.wanted_images.insert(id);
-        env.images.get(&id)
-    });
-    let name = offered.map_or(tr!("placer-choose"), |id| model::label(inv, id));
-    let pack = if item.is_some() { scope } else { s.parent(inv) };
-    let caption = if let Some(pack) = pack {
-        model::label(inv, pack).to_owned()
-    } else {
-        item.and_then(|id| inv.items.get(&id))
-            .map(|it| crate::ui::inventory::inventory_path(inv, it.parent))
-            .unwrap_or_default()
-    };
-    let icon = pack_entry_icon(inv, offered, false, p);
-    let pack_targets = [s.next_pack(inv, false), s.next_pack(inv, true)];
-    let asset_targets = [s.next_asset(inv, false), s.next_asset(inv, true)];
-    let can_open = folder
-        && selected.is_some_and(|id| {
-            let f = &inv.folders[&id];
-            f.state != crate::world::inventory::FetchState::Fetched || !f.children.is_empty() || !f.items.is_empty()
-        });
-    let frame = ui.scope(|ui| {
-        widgets::surface(ui, p, |ui| {
-            preview_card(ui, p, env.icons, thumb, icon, name, &caption);
-            navigation(
-                ui,
-                p,
-                pack_targets.map(|v| v.is_some()),
-                asset_targets.map(|v| v.is_some()),
-                &tool.ui.placement_cycle_keys,
-                can_open,
-                s.parent(inv).is_some(),
-            )
-        })
-    });
-    match frame.inner {
-        Some(Navigation::Pack(i)) => {
-            if let Some(id) = pack_targets[i] {
-                s.cycle_pack(inv, id);
-            }
-        }
-        Some(Navigation::Asset(i)) => {
-            if let Some(id) = asset_targets[i] {
-                s.choose_member(inv, id);
-            }
-        }
-        Some(Navigation::Manage) => s.browse(inv),
-        Some(Navigation::Up) => s.up(inv),
-        Some(Navigation::Open) => s.open(&mut world.inventory),
-        None => {}
-    }
-    let to = selected
-        .filter(|id| model::pack_folder(&world.inventory, *id))
-        .or_else(|| s.parent(&world.inventory))
-        .or_else(|| model::pack_root(&world.inventory));
-    if let Some(edit) = dropped_pack_entries(ui, p, frame.response.rect, &world.inventory, to, !s.pending()) {
-        s.queue(edit);
-    }
+    let scope = s.pack_scope(&world.inventory);
     ui.add_enabled_ui(scope.is_some(), |ui| widgets::checkbox(ui, p, &mut s.random, tr!("placer-random")));
     ui.indent("placer-subpacks", |ui| {
         ui.add_enabled_ui(scope.is_some() && s.random, |ui| {
@@ -574,6 +684,24 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     .inner
     .on_hover_text(tr!("placer-allow-tip"));
     widgets::divider(ui, p);
+    if tool.arrange_selecting() {
+        if !tool.selected_draft_ids().is_empty() {
+            draft_entries::selection(ui, p, tool, world, env.scene);
+        }
+        if tool.placement_group.enabled && !tool.placement_group.roots().is_empty() {
+            if tool.selected_draft_ids().is_empty() {
+                tool.draft_gizmo_controls(ui, p, world, env.scene);
+            }
+            group::panel(ui, p, tool, world, env.scene);
+        }
+        if tool.arrange_line.is_none() {
+            ui.weak(tr!("arrange-select-help"));
+            if !tool.status.is_empty() {
+                ui.weak(&tool.status);
+            }
+            return;
+        }
+    }
     if tool.arrange_line.is_some() {
         arrange_layout::line_panel(ui, p, tool, world, env.scene);
         return;
@@ -583,42 +711,7 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
         return;
     }
     let engine = &mut tool.object_placer;
-    ui.horizontal(|ui| {
-        ui.label(tr!("placer-place-on"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut locked = engine.position_locked();
-            let tip_label = tr!("placer-lock-position");
-            let enough = ui.available_width()
-                >= ui
-                    .painter()
-                    .layout_no_wrap(
-                        tip_label.to_owned(),
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        ui.visuals().text_color(),
-                    )
-                    .size()
-                    .x
-                    + ui.spacing().icon_width
-                    + ui.spacing().icon_spacing;
-            let can_lock = engine.can_lock_position(world);
-            let response = if enough {
-                ui.add_enabled_ui(can_lock, |ui| widgets::checkbox(ui, p, &mut locked, tip_label))
-                    .inner
-            } else {
-                widgets::action_icon(ui, p, position_lock_icon(locked), tip_label, can_lock, egui::vec2(24., 22.))
-            };
-            if response.clicked() {
-                engine.toggle_position_lock(world);
-            }
-            let mut tip = tip_label.to_owned();
-            if !tool.ui.placement_lock_key.is_empty() {
-                tip.push_str(&format!(" ({})", tool.ui.placement_lock_key));
-            }
-            tip.push('\n');
-            tip.push_str(tr!("placer-lock-help"));
-            response.on_hover_text(&tip).on_disabled_hover_text(&tip);
-        });
-    });
+    ui.label(tr!("placer-place-on"));
     ui.horizontal_wrapped(|ui| {
         widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Scene, tr!("placer-scene"));
         widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Terrain, tr!("placer-terrain"));
@@ -986,10 +1079,6 @@ fn single_line(ui: &mut egui::Ui, text: &str, strong: bool, height: f32) -> egui
     ui.add_sized([ui.available_width().max(1.0), height], egui::Label::new(label).truncate())
 }
 
-fn position_lock_icon(locked: bool) -> &'static str {
-    if locked { "lock-filled" } else { "lock-open" }
-}
-
 /// Use the same skin key, link marker and tint as the corresponding inventory row.
 pub(super) fn pack_entry_icon(inv: &Inventory, id: Option<Uuid>, open: bool, p: &Palette) -> (&'static str, egui::Color32) {
     if let Some(folder) = id.and_then(|id| inv.folders.get(&id)) {
@@ -1155,14 +1244,12 @@ mod tests {
     use super::{budget_lines, navigation, preview_card, single_line};
 
     #[test]
-    fn placer_compact_lock_and_preview_use_embedded_inventory_skin_keys() {
+    fn placer_tree_and_preview_use_inventory_skin_keys() {
         use crate::build::object_placer_source::tests::{id, inventory};
-        use crate::ui::icons::embedded;
 
         let mut inv = inventory();
         let p = crate::theme::Theme::default().palette();
         let icon = |inv: &super::Inventory, n, open| super::pack_entry_icon(inv, Some(id(n)), open, &p);
-        assert!(embedded(super::position_lock_icon(true)) && embedded(super::position_lock_icon(false)));
         assert_eq!(icon(&inv, 4, false), ("Inv_FolderClosed", p.violet_light));
         assert_eq!(icon(&inv, 4, true), ("Inv_FolderOpen", p.violet_light));
         assert_eq!(icon(&inv, 10, false), ("Inv_Object", p.amber));

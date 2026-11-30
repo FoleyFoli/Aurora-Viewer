@@ -1958,6 +1958,14 @@ impl Drag {
         }
     }
 
+    pub(super) fn local_group_scale(&self) -> f32 {
+        if matches!(self.part, Part::Corner(_)) { self.factor.x } else { 1. }
+    }
+
+    pub(super) fn local_point(&self, position: Vec3) -> Vec3 {
+        self.local_pose(position, Quat::IDENTITY, Vec3::ONE).0
+    }
+
     pub(super) fn local_pose(&self, pos: Vec3, rot: Quat, size: Vec3) -> (Vec3, Quat, Vec3) {
         match self.mode {
             EditMode::Rotate => (

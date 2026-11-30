@@ -414,6 +414,7 @@ impl BuildTool {
             if !self.arrange_can_start_here(world) {
                 return false;
             }
+            self.leave_arrange_select();
             self.object_placer.world_menu_paused = false;
             self.object_placer.direct.placing = true;
             return self.direct_draft_hover(world, s, scene, cursor, Mods::default());

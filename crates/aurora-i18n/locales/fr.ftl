@@ -17050,7 +17050,7 @@ placer-unattributed = La région n’a pas fourni l’identifiant de la source. 
 
 ## Object Placer
 
-placer-title = Placement de ressources
+placer-title = Placement d’objets
 placer-context = Placer dans le monde…
 placer-open = Ouvrir
 placer-manage-short = Packs
@@ -17116,7 +17116,7 @@ placer-min-scale = Échelle min.
 placer-max-scale = Échelle max.
 placer-scale-gesture = 100 % correspond aux dimensions d’origine de l’objet en inventaire. Maintenez Ctrl+Maj sur l’aperçu et déplacez la souris vers le haut pour agrandir ou vers le bas pour réduire. Vous pouvez aussi saisir une valeur ici.
 placer-scale-waiting = L’échelle devient disponible dès que l’objet en cours de placement est identifié.
-placer-scale-linked = Le placement de ressources redimensionne les prims individuelles. Cet objet est un ensemble lié.
+placer-scale-linked = Le placement d’objets redimensionne les prims individuelles. Cet objet est un ensemble lié.
 placer-scale-grass = L’herbe Linden épouse naturellement le relief du terrain.
 placer-scale-restricted = Les droits de modification ou les restrictions en vigueur empêchent le redimensionnement de cet objet.
 placer-scale-active = Échelle · Déplacez la souris vers le haut pour agrandir ou vers le bas pour réduire.
@@ -17125,8 +17125,8 @@ placer-number-help = Cliquez pour saisir une valeur. Utilisez les flèches pour 
 placer-adjust-hint = Ctrl : rotation · Maj : décalage · Ctrl+Maj : échelle
 
 placer-collection-empty = Ajoutez des objets ou des dossiers depuis votre inventaire pour constituer cette collection.
-placer-pack-loading = Chargement des dossiers de ressources…
-placer-packs-readonly = Cet inventaire ne permet pas d’enregistrer les dossiers de ressources pour le moment.
+placer-pack-loading = Chargement du pack d’objets…
+placer-packs-readonly = Cet inventaire ne permet pas d’enregistrer des packs d’objets pour le moment.
 placer-no-hit = Aucune surface accessible ici. Visez le terrain ou un objet dans votre périmètre de construction.
 placer-click-again = La cible a changé ou la parcelle n’a pas répondu à temps. Cliquez de nouveau pour placer ici.
 placer-waiting-parcel = Vérification de la parcelle de destination. Gardez le pointeur ici pour terminer ce placement.
@@ -17144,7 +17144,7 @@ placer-history-changed = Le propriétaire, l’ensemble lié ou les droits de mo
 placer-history-wait = Le simulateur n’a pas pu terminer cette étape de l’historique de placement.
 placer-history-unavailable = L’objet enregistré est indisponible. Cette étape de l’historique de placement a été ignorée.
 
-placer-mode-assets = Placer des éléments
+placer-mode-assets = Placer des objets
 placer-mode-objects = Sélectionner des objets
 placer-mode-assets-short = Placer
 placer-mode-objects-short = Sélectionner
@@ -17198,7 +17198,7 @@ arrange-ready-prop = Cliquez pour sélectionner. Faites glisser pour déplacer.
 arrange-ready-support = Cliquez pour un aperçu. Faites glisser une surface modifiable pour la déplacer.
 arrange-selection-line = Sélection : { $name }
 
-arrange-direct-layout = Direct
+arrange-direct-layout = Placer
 arrange-line-layout = Ligne
 arrange-brush-layout = Pinceau
 arrange-repeat = Répéter l’objet
@@ -17326,7 +17326,7 @@ arrange-line-spacing-help = Distance entre les placements le long du guide. Un d
 arrange-line-measures = { $length } m · { $objects } objets
 
 arrange-selecting = Sélection
-arrange-select-help = Cliquez ou faites glisser pour sélectionner. Maj ajoute, Ctrl retire. Maj+clic sur un objet d’une ligne ouvre son éditeur.
+arrange-select-help = Cliquez pour sélectionner un objet ou sa ligne. Maj ajoute, Ctrl retire. Faites glisser pour sélectionner une zone.
 arrange-local-precision = Modifier la transformation
 arrange-clear-local-help = Effacer tous les objets du brouillon de cette région.
 arrange-finalize-edits = Placer dans la région après modification
@@ -17337,3 +17337,10 @@ arrange-publish-selection = Sélection ({ $count })
 arrange-publish-all = Tout ({ $count })
 arrange-publish-confirm = Placer tous les objets locaux dans la région ({ $count }) ?
 arrange-line-no-eligible = Aucun objet admissible. Choisissez un autre objet ou ajustez les limites d’impact sur le terrain.
+arrange-line-finish-edit = Terminer la modification
+arrange-editing-line = Modification de la ligne { $number }
+arrange-line-finish-straight = Terminer en ligne droite
+arrange-selected-line-help = Utilisez le manipulateur pour transformer la ligne. Choisissez Ligne pour modifier son tracé.
+arrange-tool-select = Sélectionner
+arrange-group-surface-unavailable = Impossible de déplacer la sélection. Chaque ligne nécessite une surface valide dans cette région.
+arrange-selection-line-scope = Lignes sélectionnées : { $lines } · Objets au total : { $objects }

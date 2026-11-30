@@ -120,10 +120,14 @@ impl BuildTool {
             self.choose_sample(world, Vec::new());
             return;
         }
-        if !self.local_mode || self.arrange_line.is_none() {
+        // Local tools consume the new source in place. Resetting to Ready here
+        // would drop the Brush action, current guide or world selection.
+        if self.local_mode {
+            self.object_placer.sources.select_inline_sample(&world.inventory, id);
+        } else {
             self.arrange_ready(world);
+            self.object_placer.sources.select_sample(&world.inventory, id);
         }
-        self.object_placer.sources.select_sample(&world.inventory, id);
     }
 
     pub(crate) fn arrange_sample_click(&mut self, world: &World, pick: Option<usize>) {
@@ -242,6 +246,41 @@ mod tests {
         world.objects.get_mut(index).unwrap().owner_id = agent;
         tool.open_build(crate::build::Tool::ObjectPlacer);
         (world, tool, index, Uuid::from_u128(8100))
+    }
+
+    #[test]
+    fn arrange_local_entry_and_object_choices_preserve_the_intended_tool() {
+        use crate::build::Tool;
+        let (world, mut tool, _, item) = workshop();
+        tool.use_memory_draft(&world);
+        tool.set_tool(Tool::Edit);
+        tool.open_build(Tool::ObjectPlacer);
+        assert!(tool.arrange_selecting());
+        tool.use_sample(&world, item);
+        assert!(tool.arrange_selecting());
+        assert_eq!(tool.object_placer.sources.current_item(&world), Some(item));
+
+        tool.leave_arrange_select();
+        tool.set_brush_enabled(&world, true);
+        assert!(tool.toggle_brush_eraser());
+        tool.use_sample(&world, item);
+        assert!(tool.brush_enabled());
+        assert!(tool.arrange_brush.erasing);
+
+        tool.set_brush_enabled(&world, false);
+        tool.begin_arrange_line(&world);
+        tool.use_sample(&world, item);
+        assert!(tool.arrange_line.is_some());
+        assert!(!tool.arrange_selecting());
+        tool.set_tool(Tool::Edit);
+        tool.set_tool(Tool::ObjectPlacer);
+        assert!(tool.arrange_selecting());
+        assert!(tool.arrange_line.is_none());
+
+        tool.leave_arrange_select();
+        tool.open = false;
+        tool.open_build(Tool::ObjectPlacer);
+        assert!(tool.arrange_selecting());
     }
 
     fn metadata(world: &World, index: usize, item: Uuid) -> ObjectProps {

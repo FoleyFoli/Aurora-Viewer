@@ -374,10 +374,11 @@ impl App {
     pub(super) fn placer_manager_open(&self) -> bool {
         self.build.open
             && self.build.tool == crate::build::Tool::ObjectPlacer
-            && matches!(
-                self.build.object_placer.sources.picker,
-                Some(crate::build::object_placer_source::Picker::Packs(_))
-            )
+            && (self.build.local_mode && self.build.object_placer.sources.picker.is_none()
+                || matches!(
+                    self.build.object_placer.sources.picker,
+                    Some(crate::build::object_placer_source::Picker::Packs(_))
+                ))
             && !self.world.rlva.has("showinv")
     }
 
@@ -673,9 +674,15 @@ impl App {
                     && (crate::build::object_placer_source::pack_folder(&self.world.inventory, id)
                         || crate::build::object_placer_source::object(&self.world.inventory, id).is_some())
                 {
-                    self.build.set_placement_group_enabled(&self.world, false);
+                    let arrange = crate::build::Tool::ObjectPlacer;
+                    let already_editing = self.build.open && self.build.tool == arrange && self.build.local_mode;
+                    if !already_editing {
+                        self.build.set_placement_group_enabled(&self.world, false);
+                        self.build.open_build(arrange);
+                        // The inventory context action explicitly asks to place this object.
+                        self.build.leave_arrange_select();
+                    }
                     self.build.object_placer.sources.select(&self.world.inventory, id);
-                    self.build.open_build(crate::build::Tool::ObjectPlacer);
                 }
             }
             InvAction::TakeTask(request) => self.take_task_inventory(*request),

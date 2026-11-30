@@ -586,3 +586,159 @@ fn arrange_local_duplicate_rechecks_member_versions_at_dispatch_and_falls_back_o
         );
     }
 }
+
+#[test]
+fn arrange_saved_line_compares_sources_and_spacing_before_finish_queues_the_final_members_once() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    for cursor in [(270., 300.), (410., 300.)] {
+        h.tool.arrange_down(&h.world, &settings, &scene, cursor, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, Mods::default());
+    }
+    let id = last_saved_line(&h.tool);
+    let original = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    // A Build 21 journal did not record the inline-tree flag and must
+    // keep its legacy pack/link behavior when reopened after upgrade.
+    let mut legacy = serde_json::to_value(original.source.unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("inline_source");
+    let restored: crate::build::local_draft::LineSource = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored, original.source.unwrap());
+    h.tool.set_finalize_after_edits(true);
+    h.tool.enter_arrange_select(&h.world);
+    assert!(h.tool.edit_selected_local_line(&h.world, id));
+    assert!(h.tool.arrange_selecting());
+    h.tool.finish_local_line_edit(&h.world, &scene);
+    assert!(!h.tool.draft_publishing(), "inspecting an untouched row is not a completed edit");
+
+    assert!(h.tool.edit_selected_local_line(&h.world, id));
+    h.tool.use_sample(&h.world, h.second);
+    h.tool.line_refresh(&h.world, &scene);
+    h.tool.set_line_spacing(original.spacing * 2.);
+    h.tool.line_refresh(&h.world, &scene);
+    h.tool.finish_line_spacing(&h.world);
+    let updated = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    assert_eq!(updated.anchors, original.anchors);
+    assert!(updated.slots.iter().all(|slot| slot.item == h.second));
+    assert!(updated.members.len() < original.members.len());
+    assert_eq!(h.tool.active_line_id(), Some(id));
+    assert!(h.tool.arrange_selecting());
+    assert!(!h.tool.draft_publishing());
+    assert!(h.tool.out.is_empty());
+    // A blocked replacement may never publish the previously saved candidate.
+    h.tool.object_placer.max_li = Some(1);
+    h.tool.object_placer.allow_unmeasured = false;
+    h.tool.line_refresh(&h.world, &scene);
+    h.tool.finish_local_line_edit(&h.world, &scene);
+    assert_eq!(h.tool.active_line_id(), Some(id));
+    assert!(!h.tool.draft_publishing());
+    h.tool.object_placer.max_li = None;
+    h.tool.object_placer.allow_unmeasured = true;
+    h.tool.line_refresh(&h.world, &scene);
+    h.tool.finish_local_line_edit(&h.world, &scene);
+    h.tool.finish_local_line_edit(&h.world, &scene);
+    assert_eq!(h.tool.active_line_id(), None);
+    assert!(h.tool.arrange_selecting());
+    assert!(updated.members.iter().all(|id| h.tool.entry_queued_for_publish(*id)));
+    for _ in 0..500 {
+        draft_frame(&mut h);
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    assert_eq!(h.sends + h.duplicates, updated.members.len());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, updated.members.len());
+}
+
+#[test]
+fn arrange_random_line_keeps_realized_slots_when_cycling_the_folder_indicator() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.random = true;
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, h.source);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    h.tool.object_placer.sources.apply_filter(vec![h.first, h.second]);
+    h.tool.begin_arrange_line(&h.world);
+    let start = (270., 300.);
+    let end = (410., 300.);
+    h.tool.arrange_down(&h.world, &settings, &scene, start, Mods::default());
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), start, Mods::default());
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), end, Mods::default(), false);
+    let items = |tool: &BuildTool| tool.line_aim_entries().iter().map(|entry| entry.item).collect::<Vec<_>>();
+    let projected = items(&h.tool);
+    assert!(projected.len() > 1);
+    let current = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let other = if current == h.first { h.second } else { h.first };
+    h.tool.object_placer.sources.choose_member(&h.world.inventory, other);
+    h.tool.line_refresh(&h.world, &scene);
+    assert_eq!(items(&h.tool), projected, "cycling cannot reroll even a tentative first slot");
+    h.tool.arrange_down(&h.world, &settings, &scene, end, Mods::default());
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), end, Mods::default());
+    let id = last_saved_line(&h.tool);
+    let saved = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    assert!(
+        saved
+            .source
+            .is_some_and(|recipe| recipe.random && recipe.inline_source && recipe.row == h.source)
+    );
+    h.tool.enter_arrange_select(&h.world);
+    assert!(h.tool.edit_selected_local_line(&h.world, id));
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    h.tool.object_placer.sources.apply_filter(vec![h.first, h.second]);
+    let current = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let next = if current == h.first { h.second } else { h.first };
+    h.tool.object_placer.sources.choose_member(&h.world.inventory, next);
+    assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(next));
+    let revision = h.tool.draft_book.as_ref().unwrap().revision();
+    h.tool.line_refresh(&h.world, &scene);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().revision(), revision);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&saved));
+    h.tool.select_saved_line(&h.world, id);
+    assert_eq!(
+        h.tool.object_placer.sources.current_item(&h.world),
+        Some(next),
+        "reloading the same guide preserves the focused member"
+    );
+    // Choosing a row explicitly *does* replace this line, including when the
+    // clicked object happens to be the folder's already-focused member.
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, next);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    h.tool.object_placer.sources.apply_filter(vec![next]);
+    h.tool.line_refresh(&h.world, &scene);
+    let replacement = h.tool.draft_book.as_ref().unwrap().line(id).unwrap();
+    assert_eq!(replacement.anchors, saved.anchors);
+    assert_eq!(replacement.members, saved.members);
+    assert!(replacement.source.is_some_and(|recipe| recipe.random && recipe.row == next));
+    assert!(replacement.slots.iter().all(|slot| slot.item == next));
+}
+
+#[test]
+fn arrange_new_straight_and_continuous_publish_at_their_own_completion_points() {
+    use crate::build::arrange_line::LineMode;
+    for mode in [LineMode::Straight, LineMode::Continuous] {
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        h.tool.leave_arrange_select();
+        h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+        h.tool.set_finalize_after_edits(true);
+        h.tool.begin_arrange_line(&h.world);
+        h.tool.set_line_mode(&h.world, mode);
+        for cursor in [(280., 300.), (384., 300.)] {
+            h.tool.arrange_down(&h.world, &settings, &scene, cursor, Mods::default());
+            h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, Mods::default());
+        }
+        if mode == LineMode::Continuous {
+            let end = (384., 395.);
+            h.tool.arrange_down(&h.world, &settings, &scene, end, Mods::default());
+            h.tool.arrange_up(&h.world, &settings, Some(&scene), end, Mods::default());
+            assert!(h.tool.active_line_id().is_some(), "completed first span is local");
+            assert!(!h.tool.draft_publishing());
+            h.tool.finish_continuous_line(&h.world);
+        }
+        let book = h.tool.draft_book.as_ref().unwrap();
+        let row = book.lines().next().unwrap();
+        assert!(row.members.iter().all(|id| h.tool.entry_queued_for_publish(*id)));
+        assert!(h.tool.active_line_id().is_none());
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().mode, mode);
+    }
+}

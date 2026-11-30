@@ -621,7 +621,9 @@ impl ObjectPlacer {
         self.lock_matches(world, lock).then_some(lock)
     }
 
-    pub(crate) fn can_lock_position(&self, world: &World) -> bool {
+    #[cfg(test)]
+    #[cfg(test)]
+    fn can_lock_position(&self, world: &World) -> bool {
         self.locked.is_some() || self.lock_candidate(world).is_some()
     }
 
@@ -2731,6 +2733,7 @@ mod tests {
 
     include!("object_placer/publish_tests.rs");
     include!("object_placer/prepare_tests.rs");
+    include!("object_placer/selection_tests.rs");
 
     struct Harness {
         world: World,
@@ -2857,8 +2860,13 @@ mod tests {
                         self.sends += 1;
                         assert!(rez.selected && !rez.remove);
                     }
-                    BuildCmd::Duplicate { placement_source: Some(_), .. } => {
-                        assert!(self.tool.dispatch_draft_copy(&self.world, &BuildSettings::default(), &command, true));
+                    BuildCmd::Duplicate {
+                        placement_source: Some(_), ..
+                    } => {
+                        assert!(
+                            self.tool
+                                .dispatch_draft_copy(&self.world, &BuildSettings::default(), &command, true)
+                        );
                         self.duplicates += 1;
                     }
                     BuildCmd::Transform { updates, .. } => self.transforms.extend(updates.iter().cloned()),
@@ -3124,11 +3132,11 @@ mod tests {
         let visible = previews.iter().find(|e| e.entry_id == Some(id)).unwrap();
         assert!(visible.position.distance(Vec3::from_array(before.position)) > 0.1);
         let end = visible.position;
-        assert!(h.tool.draft_gizmo_up(&h.world, to, true));
+        assert!(h.tool.draft_gizmo_up(&h.world, Some(&scene), true));
         assert_eq!(h.tool.draft_book.as_ref().unwrap().entry(id), Some(&before));
         assert!(h.tool.draft_gizmo_down(&h.world, &settings, &scene, grab));
         h.tool.draft_gizmo_hover(&h.world, &settings, Some(&scene), to, false);
-        assert!(h.tool.draft_gizmo_up(&h.world, to, false));
+        assert!(h.tool.draft_gizmo_up(&h.world, Some(&scene), false));
         let book = h.tool.draft_book.as_mut().unwrap();
         assert_eq!(book.revision(), revision + 1);
         assert!(Vec3::from_array(book.entry(id).unwrap().position).abs_diff_eq(end, 0.002));

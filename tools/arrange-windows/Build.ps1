@@ -3,7 +3,7 @@
 param([switch]$Test, [string]$RustBin, [switch]$Release, [string]$WorkRoot)
 
 $ErrorActionPreference = 'Stop'
-$sourceZip = Join-Path $PSScriptRoot 'Aurora-Arrange-21-Source.zip'
+$sourceZip = Join-Path $PSScriptRoot 'Aurora-Arrange-22-Source.zip'
 $target = 'x86_64-pc-windows-msvc'
 
 # Parse tool output without treating native stderr as a terminating PowerShell 5.1 error.
@@ -232,7 +232,7 @@ function Build-PlacerViewer {
         $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
         if (!(Test-Path -LiteralPath (Join-Path $root 'ARRANGE_VERSION') -PathType Leaf) -or
             !(Test-Path -LiteralPath (Join-Path $root 'Cargo.lock') -PathType Leaf)) {
-            throw 'Extract the entire Arrange 21 build kit, or run tools\arrange-windows\Build.cmd inside the Arrange 21 checkout.'
+            throw 'Extract the entire Arrange 22 build kit, or run tools\arrange-windows\Build.cmd inside the Arrange 22 checkout.'
         }
         # Keep each checkout's native build outputs in its own short directory.
         $sha = [Security.Cryptography.SHA256]::Create()
@@ -242,7 +242,7 @@ function Build-PlacerViewer {
         } finally { $sha.Dispose() }
     }
 
-    $cache = Join-Path $env:LOCALAPPDATA ('Arrange21\' + $key)
+    $cache = Join-Path $env:LOCALAPPDATA ('Arrange22\' + $key)
     [IO.Directory]::CreateDirectory($cache) | Out-Null
     $lockPath = Join-Path $cache 'build.lock'
     try { $buildLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -270,11 +270,11 @@ function Build-PlacerViewer {
             $root = Find-SourceRoot $unpacked
         }
         $tag = ([IO.File]::ReadAllText((Join-Path $root 'ARRANGE_VERSION'))).Trim()
-        if ($tag -cne 'v0.9.14-beta.20261128.2+10.g455492caf.arrange.21') { throw "Expected Arrange 21 source. Found version '$tag' in $root." }
+        if ($tag -cne 'v0.9.14-beta.20261128.2+10.g455492caf.arrange.22') { throw "Expected Arrange 22 source. Found version '$tag' in $root." }
         $toolchainText = [IO.File]::ReadAllText((Join-Path $root 'rust-toolchain.toml'))
         if ($toolchainText -notmatch '(?m)^\s*channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') { throw 'The pinned Rust compiler version is missing.' }
         $version = $Matches[1]
-        $packageFolder = if ($Release) { 'Viewer-21-Release' } else { 'Viewer-21' }
+        $packageFolder = if ($Release) { 'Viewer-22-Release' } else { 'Viewer-22' }
         $profileFolder = if ($Release) { 'release' } else { 'debug' }
         $out = Join-Path $PSScriptRoot $packageFolder
         $running = Get-Process -Name 'aurora-viewer' -ErrorAction SilentlyContinue | Where-Object {
@@ -288,9 +288,9 @@ function Build-PlacerViewer {
         Remove-Item Env:AURORA_UPDATE_TEST_VERSION -ErrorAction SilentlyContinue
         # CMake creates a nested Visual Studio scratch project here. A workspace-
         # relative build directory exceeded FileTracker's path limit on Windows.
-        if (!$WorkRoot) { $WorkRoot = Join-Path $env:LOCALAPPDATA 'A21' }
+        if (!$WorkRoot) { $WorkRoot = Join-Path $env:LOCALAPPDATA 'A22' }
         $workPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkRoot)
-        $env:CARGO_BUILD_BUILD_DIR = Join-Path $workPath ('21' + $key.Substring(0,14))
+        $env:CARGO_BUILD_BUILD_DIR = Join-Path $workPath ('22' + $key.Substring(0,14))
         [IO.Directory]::CreateDirectory($env:CARGO_BUILD_BUILD_DIR) | Out-Null
         Write-Host "Cargo intermediates: $env:CARGO_BUILD_BUILD_DIR"
         Push-Location -LiteralPath $root
@@ -341,12 +341,12 @@ function Build-PlacerViewer {
                 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($packagedExe)
                 $fileVersion = $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart -join '.'
                 $productVersion = $info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart -join '.'
-                if ($fileVersion -ne '0.9.14.21' -or $productVersion -ne '0.9.14.21') {
-                    throw "Expected Windows revision 0.9.14.21. Found file $fileVersion and product $productVersion."
+                if ($fileVersion -ne '0.9.14.22' -or $productVersion -ne '0.9.14.22') {
+                    throw "Expected Windows revision 0.9.14.22. Found file $fileVersion and product $productVersion."
                 }
             }
             if ($archiveBuild) {
-                [IO.File]::WriteAllText((Join-Path $out 'source-sha256.txt'), "$hash  Aurora-Arrange-21-Source.zip`r`n")
+                [IO.File]::WriteAllText((Join-Path $out 'source-sha256.txt'), "$hash  Aurora-Arrange-22-Source.zip`r`n")
             }
         } finally { Pop-Location }
         if ($Release) {

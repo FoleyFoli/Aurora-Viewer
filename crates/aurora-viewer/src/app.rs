@@ -2672,7 +2672,12 @@ impl App {
         // (the self-test reads the answer to the command it just sent)
         self.rlva_selftest.runner.boundary(outcome, &cmd);
         if !matches!(outcome, crate::world::rlva::Boundary::Send)
-            && let NetCommand::Build(duplicate @ aurora_net::build::BuildCmd::Duplicate { placement_source: Some(_), .. }) = &cmd {
+            && let NetCommand::Build(
+                duplicate @ aurora_net::build::BuildCmd::Duplicate {
+                    placement_source: Some(_), ..
+                },
+            ) = &cmd
+        {
             self.build.dispatch_draft_copy(&self.world, &self.settings.build, duplicate, false);
         }
         match outcome {
@@ -26588,7 +26593,9 @@ impl ApplicationHandler for App {
         // can intercept them. Other focused floaters keep their own bindings.
         let pack_key = self.build.open
             && self.build.tool == crate::build::Tool::ObjectPlacer
-            && self.build.object_placer.sources.picker.is_some()
+            && (self.build.object_placer.sources.picker.is_some()
+                || (self.build.local_mode
+                    && (crate::build::ui::pack_tree_focused(&self.egui_ctx) || self.inventory_ui.placer_commands_open())))
             && self.options_ui.capture.is_none()
             && !self.options_ui.joystick_capturing()
             && !self.toolbar_ui.shortcut_capturing()

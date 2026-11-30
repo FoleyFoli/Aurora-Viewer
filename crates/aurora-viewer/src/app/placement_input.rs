@@ -273,13 +273,11 @@ impl App {
         }
     }
 
-    /// A local line owns plain viewport clicks even when the camera floater's
-    /// Object View toggle is lit. Alt still owns a complete native camera drag.
+    /// The local editor owns ordinary viewport clicks in all four tools.
+    /// Alt still owns a complete native camera drag.
     pub(super) fn placement_object_view(&self) -> bool {
         self.object_view
-            && !(self.build.open
-                && self.build.tool == Tool::ObjectPlacer
-                && (self.build.arrange_selecting() || self.build.local_mode && self.build.arrange_line.is_some()))
+            && !(self.build.open && self.build.tool == Tool::ObjectPlacer && (self.build.arrange_selecting() || self.build.local_mode))
     }
 
     pub(super) fn placer_camera_owns_pointer(&self) -> bool {

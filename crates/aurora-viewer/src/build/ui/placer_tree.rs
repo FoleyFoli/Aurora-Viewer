@@ -26,6 +26,8 @@ pub(super) struct State {
     generation: Option<u64>,
     next_read: Option<Instant>,
     draft: Option<Uuid>,
+    source_row: Option<Uuid>,
+    inventory_root: Option<Uuid>,
     reveal: bool,
 }
 
@@ -37,34 +39,43 @@ impl State {
         self.generation = None;
     }
 
-    fn refresh(&mut self, inv: &mut Inventory, s: &mut PlacerSources) {
+    fn refresh(&mut self, inv: &mut Inventory, s: &mut PlacerSources, inline: bool) {
         let root = model::pack_root(inv);
-        if self.root != root {
+        let inventory_root = inline.then_some(inv.root);
+        if self.root != root || self.inventory_root != inventory_root {
             *self = Self {
                 root,
+                inventory_root,
                 layer: self.layer,
                 ..Default::default()
             };
             self.expanded.extend(root);
         }
-        let Some(root) = root else { return };
-        let draft = s
-            .picker_item
-            .filter(|id| model::pack_folder(inv, *id) || parent_pack(inv, *id).is_some());
+        if inline && self.source_row != s.selected {
+            self.source_row = s.selected;
+            s.picker_item = s.selected;
+        }
+        let draft = s.picker_item.filter(|id| {
+            if inline {
+                model::selectable_folder(inv, *id) || model::object(inv, *id).is_some()
+            } else {
+                model::pack_folder(inv, *id) || parent_pack(inv, *id).is_some()
+            }
+        });
         s.picker_item = draft;
         if self.draft != draft {
             self.reveal = draft.is_some();
             self.draft = draft;
-            let mut at = draft.and_then(|id| parent_pack(inv, id));
+            let mut at = draft.and_then(|id| crate::world::inventory::actions::parent(inv, id));
             let mut visited = HashSet::new();
             while let Some(id) = at.filter(|id| visited.insert(*id)) {
                 if self.expanded.insert(id) {
                     self.generation = None;
                 }
-                if id == root {
+                if Some(id) == root || Some(id) == inventory_root {
                     break;
                 }
-                at = parent_pack(inv, id);
+                at = crate::world::inventory::actions::parent(inv, id);
             }
         }
         let now = Instant::now();
@@ -74,7 +85,13 @@ impl State {
         self.rows.clear();
         self.next_read = None;
         let mut visited = HashSet::new();
-        let mut next = vec![(root, 0)];
+        let mut next = Vec::new();
+        if let Some(id) = inventory_root.filter(|id| inv.folders.contains_key(id)) {
+            next.push((id, 0));
+        }
+        if let Some(id) = root {
+            next.push((id, 0));
+        }
         while let Some((id, depth)) = next.pop() {
             if !visited.insert(id) {
                 continue;
@@ -100,7 +117,13 @@ impl State {
                 if loading {
                     self.next_read = Some(now + Duration::from_secs(1));
                 }
-                next.extend(model::entries(inv, id).into_iter().rev().map(|id| (id, depth + 1)));
+                next.extend(
+                    model::entries(inv, id)
+                        .into_iter()
+                        .rev()
+                        .filter(|id| Some(*id) != root)
+                        .map(|id| (id, depth + 1)),
+                );
             }
         }
         self.generation = Some(inv.generation);
@@ -135,12 +158,15 @@ struct RowResponse {
     rect: egui::Rect,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tree_row(
     ui: &mut egui::Ui,
     p: &Palette,
     row: Row,
     label: &str,
     selected: bool,
+    eligible: bool,
+    active: bool,
     opened: bool,
     icon: (&str, egui::Color32),
 ) -> RowResponse {
@@ -157,6 +183,8 @@ fn tree_row(
     row_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, ui.is_enabled(), selected, label));
     let bg = if selected {
         Some(p.violet.gamma_multiply(0.32))
+    } else if eligible {
+        Some(p.violet.gamma_multiply(0.14))
     } else if row_resp.hovered() {
         Some(p.raised)
     } else {
@@ -179,7 +207,12 @@ fn tree_row(
     }
     let icon_rect = egui::Rect::from_center_size(egui::pos2(caret_rect.right() + 10., rect.center().y), egui::Vec2::splat(17.));
     compact::glyph(ui, icon_rect, icon.0, icon.1);
-    let right = egui::Rect::from_min_max(egui::pos2(icon_rect.right() + 4., rect.top()), rect.max);
+    let mut right = egui::Rect::from_min_max(egui::pos2(icon_rect.right() + 4., rect.top()), rect.max);
+    if active {
+        right.max.x = (right.max.x - 18.).max(right.min.x);
+        let marker = egui::Rect::from_center_size(egui::pos2(rect.right() - 9., rect.center().y), egui::vec2(15., 15.));
+        compact::glyph(ui, marker, "check", p.amber);
+    }
     let mut name = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(("pack-label", row.id))
@@ -190,7 +223,7 @@ fn tree_row(
         egui::Label::new(
             egui::RichText::new(label.replace(['\r', '\n'], " "))
                 .font(tree::font())
-                .color(p.ink),
+                .color(if active { p.amber } else { p.ink }),
         )
         .truncate()
         .sense(egui::Sense::hover()),
@@ -215,18 +248,23 @@ pub(super) fn show(
     state: &mut State,
     requests: &mut Vec<Request>,
 ) {
-    state.refresh(inv, s);
+    let inline = s.picker.is_none();
+    state.refresh(inv, s, inline);
     let rect = ui.available_rect_before_wrap();
     let focus = super::pack_tree_focus_id();
     let bg = ui.interact(rect, focus, egui::Sense::click());
     let mut hovered_row = false;
     let mut choice = None;
+    let mut activate = None;
     let mut disclosure = None;
     let mut menu = None;
     let mut dropped = None;
     let mut selected_anchor = rect.left_top() + egui::vec2(5., 5.);
     let draft = s.picker_item;
     let writable = !s.pending();
+    let source_row = s.selected;
+    let active = s.display_row(inv).filter(|row| model::object(inv, *row).is_some());
+    let folder_source = source_row.is_some_and(|id| model::selectable_folder(inv, id));
     tree::frame(ui, p, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
@@ -247,7 +285,37 @@ pub(super) fn show(
                 for &row in &state.rows[range] {
                     let opened = state.expanded.contains(&row.id);
                     let icon = super::placer::pack_entry_icon(inv, Some(row.id), opened, p);
-                    let result = tree_row(ui, p, row, model::label(inv, row.id), Some(row.id) == draft, opened, icon);
+                    let label = if inline && row.id == inv.root {
+                        aurora_i18n::tr!("common-my-inventory")
+                    } else if inline && Some(row.id) == state.root {
+                        aurora_i18n::tr!("placer-packs")
+                    } else {
+                        model::label(inv, row.id)
+                    };
+                    let selected = Some(row.id) == if inline { source_row } else { draft };
+                    let eligible = inline && folder_source && s.eligible_inline_row(inv, row.id);
+                    let result = tree_row(
+                        ui,
+                        p,
+                        row,
+                        label,
+                        selected,
+                        eligible,
+                        inline && active == Some(row.id),
+                        opened,
+                        icon,
+                    );
+                    if inline && bg.has_focus() && Some(row.id) == draft && !selected {
+                        ui.painter().rect_stroke(
+                            result.rect,
+                            ui.visuals().widgets.inactive.corner_radius,
+                            egui::Stroke::new(1., p.violet),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if inline && result.body.clicked() && !s.pending() {
+                        activate = Some(row.id);
+                    }
                     if Some(row.id) == draft {
                         selected_anchor = result.rect.left_top();
                     }
@@ -259,12 +327,15 @@ pub(super) fn show(
                         disclosure = Some(row.id);
                         bg.request_focus();
                     }
-                    if result.body.secondary_clicked() {
+                    if result.body.secondary_clicked() && (!inline || crate::build::pack_edit::row_destination(inv, row.id).is_some()) {
                         menu = result.body.interact_pointer_pos().map(|anchor| (row.id, anchor));
                     }
                     if ui.rect_contains_pointer(result.rect) {
                         hovered_row = true;
-                        dropped = super::placer::dropped_pack_entries(ui, p, result.rect, inv, destination(inv, Some(row.id)), writable);
+                        if !inline || crate::build::pack_edit::row_destination(inv, row.id).is_some() {
+                            dropped =
+                                super::placer::dropped_pack_entries(ui, p, result.rect, inv, destination(inv, Some(row.id)), writable);
+                        }
                     }
                 }
             });
@@ -284,6 +355,13 @@ pub(super) fn show(
     }
     if let Some(id) = choice {
         s.picker_item = Some(id);
+    }
+    if let Some(id) = activate {
+        s.select_inline(inv, id);
+        s.picker_item = Some(id);
+        if inv.folders.contains_key(&id) && state.expanded.insert(id) {
+            state.generation = None;
+        }
     }
     if let Some(id) = disclosure {
         if state.expanded.contains(&id)
@@ -307,7 +385,7 @@ pub(super) fn show(
             menu = Some((root, anchor));
             bg.request_focus();
         }
-        if dropped.is_none() {
+        if dropped.is_none() && !inline {
             dropped = super::placer::dropped_pack_entries(ui, p, rect, inv, state.root, writable);
         }
     }
@@ -319,6 +397,7 @@ pub(super) fn show(
     }
     if bg.has_focus() && !s.creating && !s.pending() {
         if let Some(item) = s.picker_item.or(state.root)
+            && crate::build::pack_edit::row_destination(inv, item).is_some()
             && let Some(command) = crate::ui::inventory::pack_commands::shortcut(ui)
         {
             requests.push(Request::PlacerCommand {
@@ -342,11 +421,18 @@ pub(super) fn show(
             } else if key(egui::Key::ArrowLeft) {
                 if state.expanded.contains(&row.id) {
                     state.toggle(row.id);
-                } else if let Some(parent) = parent_pack(inv, row.id) {
+                } else if let Some(parent) =
+                    crate::world::inventory::actions::parent(inv, row.id).filter(|id| state.rows.iter().any(|row| row.id == *id))
+                {
                     s.picker_item = Some(parent);
                 }
             } else if key(egui::Key::Enter) {
-                s.confirm_pack_row(inv, row.id);
+                if inline {
+                    s.select_inline(inv, row.id);
+                    s.picker_item = Some(row.id);
+                } else {
+                    s.confirm_pack_row(inv, row.id);
+                }
             }
         }
     }

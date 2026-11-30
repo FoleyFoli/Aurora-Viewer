@@ -4,7 +4,7 @@ use super::{
     Bounds, BuildSettings, BuildTool, EditMode,
     draw::Painter3d,
     grid_of,
-    local_draft::{DraftEntry, DraftStatus},
+    local_draft::{DraftEntry, DraftStatus, SavedLine},
     manip::{Frame, Manip},
 };
 use crate::{scene::Scene, theme::Palette, ui::widgets, world::World};
@@ -22,8 +22,11 @@ pub(super) struct DraftGizmo {
     mode: EditMode,
     manip: Manip,
     originals: Vec<Member>,
+    original_lines: Vec<SavedLine>,
     scale_range: (f32, f32),
     preview: HashMap<Uuid, DraftEntry>,
+    guide_revision: Option<u64>,
+    guides: HashMap<Uuid, Vec<Vec3>>,
 }
 impl Default for DraftGizmo {
     fn default() -> Self {
@@ -31,8 +34,11 @@ impl Default for DraftGizmo {
             mode: EditMode::Move,
             manip: Manip::default(),
             originals: Vec::new(),
+            original_lines: Vec::new(),
             scale_range: (1., 1.),
             preview: HashMap::new(),
+            guide_revision: None,
+            guides: HashMap::new(),
         }
     }
 }
@@ -50,6 +56,7 @@ impl BuildTool {
     pub(crate) fn cancel_draft_gizmo(&mut self) {
         self.draft_gizmo.manip.cancel();
         self.draft_gizmo.originals.clear();
+        self.draft_gizmo.original_lines.clear();
         self.draft_gizmo.preview.clear();
     }
 
@@ -73,8 +80,12 @@ impl BuildTool {
         let axes = Quat::from_array(primary.rotation);
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let lines: std::collections::HashSet<_> = self.selected_local_lines().collect();
+        if lines.iter().any(|id| book.line(*id).is_none_or(|row| !book.line_editable(row))) {
+            return None;
+        }
         for id in ids {
-            if book.line_for_member(id).is_some() || self.entry_queued_for_publish(id) {
+            if self.entry_queued_for_publish(id) || book.line_for_member(id).is_some_and(|row| !lines.contains(&row.id)) {
                 return None;
             }
             let e = self.draft_gizmo.preview(book.entry(id)?);
@@ -110,13 +121,18 @@ impl BuildTool {
             bounds,
             pivot: if count == 1 || s.actual_root { root } else { bounds.center },
             grid: grid_of(s, Some(&bounds), self.manip.grid_ref.as_ref()),
-            prims: count,
+            prims: if lines.is_empty() { count } else { count.max(2) },
             size: s.gizmo_scale(),
         })
     }
 
     pub(crate) fn draft_gizmo_mode(&self) -> EditMode {
         self.draft_gizmo.mode
+    }
+
+    pub(in crate::build) fn set_draft_gizmo_mode(&mut self, mode: EditMode) {
+        self.cancel_draft_gizmo();
+        self.draft_gizmo.mode = mode;
     }
 
     pub(crate) fn draft_gizmo_controls(&mut self, ui: &mut egui::Ui, p: &Palette, world: &World, _scene: &Scene) {
@@ -130,8 +146,7 @@ impl BuildTool {
             })
         };
         if !scalable && self.draft_gizmo.mode == EditMode::Stretch {
-            self.cancel_draft_gizmo();
-            self.draft_gizmo.mode = EditMode::Move;
+            self.set_draft_gizmo_mode(EditMode::Move);
         }
         let modes = [EditMode::Move, EditMode::Rotate, EditMode::Stretch];
         let mut index = modes.iter().position(|m| *m == self.draft_gizmo.mode).unwrap_or(0);
@@ -145,8 +160,7 @@ impl BuildTool {
                 (tr!("build-compact-mode-stretch"), scalable),
             ],
         ) {
-            self.cancel_draft_gizmo();
-            self.draft_gizmo.mode = modes[index];
+            self.set_draft_gizmo_mode(modes[index]);
         }
     }
 
@@ -172,6 +186,10 @@ impl BuildTool {
         let Some(first) = members.first() else { return false };
         let first_pos = Vec3::from_array(first.entry.position) + off;
         let first_rotation = Quat::from_array(first.entry.rotation);
+        let original_lines = self
+            .selected_local_lines()
+            .filter_map(|id| book.line(id).cloned())
+            .collect::<Vec<_>>();
         let g = &mut self.draft_gizmo;
         if !g.manip.grab_local(
             s,
@@ -195,7 +213,12 @@ impl BuildTool {
                 hi.min(10. / ratio.max_element()).min(limits.max / size.max_element()),
             )
         });
+        for line in &original_lines {
+            g.scale_range.0 = g.scale_range.0.max(0.25 / line.spacing);
+            g.scale_range.1 = g.scale_range.1.min(256. / line.spacing);
+        }
         g.originals = members;
+        g.original_lines = original_lines;
         true
     }
 
@@ -234,6 +257,7 @@ impl BuildTool {
             return true;
         }
         drag.limit_local_stretch(g.scale_range);
+        g.preview.clear();
         let mut next = HashMap::with_capacity(g.originals.len());
         for member in &g.originals {
             let entry = &member.entry;
@@ -273,45 +297,116 @@ impl BuildTool {
         true
     }
 
-    pub(crate) fn draft_gizmo_up(&mut self, world: &World, _cursor: (f32, f32), cancel: bool) -> bool {
+    pub(crate) fn draft_gizmo_up(&mut self, world: &World, scene: Option<&Scene>, cancel: bool) -> bool {
         if self.draft_gizmo.manip.drag.is_none() {
             return false;
         }
-        let before = std::mem::take(&mut self.draft_gizmo.originals);
-        let mut poses = std::mem::take(&mut self.draft_gizmo.preview);
+        if !cancel {
+            self.commit_draft_gizmo(world, scene);
+        }
         self.cancel_draft_gizmo();
-        if cancel || !self.draft_context_matches(world) || world.rlva.has("showinv") || world.rlva_drops_picks() {
-            return true;
-        }
-        let Some(off) = world.main_region.and_then(|h| world.region_offset(h)) else {
-            return true;
-        };
-        let book = self.draft_book.as_ref().unwrap();
-        if before.iter().any(|m| {
-            book.entry(m.entry.id) != Some(&m.entry)
-                || self.entry_queued_for_publish(m.entry.id)
-                || poses
-                    .get(&m.entry.id)
-                    .is_some_and(|e| e.scale != m.entry.scale && !self.object_placer.draft_scalable(world, e.item))
-        }) {
-            return true;
-        }
-        let edited: Vec<_> = before
-            .iter()
-            .filter_map(|m| poses.remove(&m.entry.id).filter(|e| *e != m.entry))
-            .collect();
-        if edited.is_empty() || edited.iter().any(|e| !world.rlva_can_place_at(Vec3::from_array(e.position) + off)) {
-            return true;
-        }
-        let ids: Vec<_> = edited.iter().map(|e| e.id).collect();
-        match self.draft_book.as_mut().unwrap().update_many(edited) {
-            Ok(()) => self.finalize_local_edit(world, &ids),
-            Err(error) => self.status = tr!("arrange-draft-edit-error", error = error.to_string()),
-        }
         true
     }
 
-    pub(super) fn draw_draft_gizmo(&self, p: &mut Painter3d, world: &World, scene: &Scene, s: &BuildSettings) {
+    fn commit_draft_gizmo(&mut self, world: &World, scene: Option<&Scene>) {
+        if !self.draft_context_matches(world) || world.rlva.has("showinv") || world.rlva_drops_picks() {
+            return;
+        }
+        let Some(off) = world.main_region.and_then(|h| world.region_offset(h)) else {
+            return;
+        };
+        let book = self.draft_book.as_ref().unwrap();
+        let g = &self.draft_gizmo;
+        if g.originals.iter().any(|m| {
+            let Some(e) = g.preview.get(&m.entry.id) else { return true };
+            book.entry(m.entry.id) != Some(&m.entry)
+                || self.entry_queued_for_publish(m.entry.id)
+                || !world.rlva_can_place_at(Vec3::from_array(e.position) + off)
+                || (e.scale != m.entry.scale && !self.object_placer.draft_scalable(world, e.item))
+        }) || !g.originals.iter().any(|m| g.preview.get(&m.entry.id) != Some(&m.entry))
+            || g.original_lines.iter().any(|row| book.line(row.id) != Some(row))
+        {
+            return;
+        }
+        let mut rows = Vec::with_capacity(g.original_lines.len());
+        let mut surfaces = super::placer_surface::GroupSurfaces::default();
+        surfaces.sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
+        for row in &g.original_lines {
+            let Some(scene) = scene else { return };
+            let Some(new) = row.transformed(world, scene, g.manip.drag.as_ref().unwrap(), off, &g.preview, &mut surfaces) else {
+                self.status = tr!("arrange-group-surface-unavailable").to_owned();
+                return;
+            };
+            rows.push(new);
+        }
+        let entries = g
+            .originals
+            .iter()
+            .filter_map(|m| {
+                g.preview
+                    .get(&m.entry.id)
+                    .filter(|updated| **updated != m.entry || book.line_for_member(m.entry.id).is_some())
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        let ids = entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
+        match self.draft_book.as_mut().unwrap().transform_selection(rows, entries) {
+            Ok(()) => {
+                if self.single_selected_local_line().is_none_or(|id| self.active_line_id() != Some(id)) {
+                    self.finalize_local_edit(world, &ids);
+                }
+            }
+            Err(error) => self.status = tr!("arrange-draft-edit-error", error = error.to_string()),
+        }
+    }
+
+    fn draw_selected_guides(&mut self, p: &Painter3d, world: &World) {
+        if !self.arrange_selecting()
+            || !self.draft_context_matches(world)
+            || world.rlva_drops_picks()
+            || world.rlva.has("showinv")
+            || self.cam.hud.is_some()
+        {
+            return;
+        }
+        let Some(book) = &self.draft_book else { return };
+        let Some(off) = world.main_region.and_then(|h| world.region_offset(h)) else {
+            return;
+        };
+        let hovered = self.hovered_local_line();
+        let mut lines: Vec<_> = self.selected_local_lines().map(|id| (id, p.pal.violet_light)).collect();
+        if let Some(id) = hovered
+            && !lines.iter().any(|(selected, _)| *selected == id)
+        {
+            lines.push((id, p.pal.ink));
+        }
+        let g = &mut self.draft_gizmo;
+        if g.guide_revision != Some(book.revision()) {
+            g.guides.clear();
+            g.guide_revision = Some(book.revision());
+        }
+        for (id, color) in lines {
+            let Some(row) = book.line(id).filter(|row| book.line_editable(row)) else {
+                continue;
+            };
+            let curve = g.guides.entry(id).or_insert_with(|| {
+                let anchors = row.anchors.iter().copied().map(Vec3::from_array).collect::<Vec<_>>();
+                super::arrange_line_geometry::polyline_for(row.mode, &anchors, row.smooth)
+            });
+            let drag = g
+                .manip
+                .drag
+                .as_ref()
+                .filter(|_| !g.preview.is_empty() && g.original_lines.iter().any(|line| line.id == id));
+            let point = |local| drag.map_or(off + local, |drag| drag.local_point(off + local));
+            for segment in curve.windows(2) {
+                p.line_cased(point(segment[0]), point(segment[1]), color, 1.5);
+            }
+        }
+    }
+
+    pub(super) fn draw_draft_gizmo(&mut self, p: &mut Painter3d, world: &World, scene: &Scene, s: &BuildSettings) {
+        self.draw_selected_guides(p, world);
         if let Some(frame) = self.local_frame(world, scene, s) {
             self.draft_gizmo.manip.draw_handles(p, s, &frame, self.draft_gizmo.mode);
         }

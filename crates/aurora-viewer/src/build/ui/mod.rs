@@ -473,6 +473,15 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
         }
         return;
     }
+    if tool.open
+        && tool.tool == Tool::ObjectPlacer
+        && tool.local_mode
+        && pack_tree_focused(ctx)
+        && ctx.input(|i| i.key_pressed(egui::Key::Delete))
+    {
+        // A focused inline folder tree owns Delete even while a world line handle is selected.
+        return;
+    }
     if typing_before && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         return;
     }

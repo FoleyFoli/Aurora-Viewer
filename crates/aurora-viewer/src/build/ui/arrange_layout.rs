@@ -1,4 +1,4 @@
-//! The Direct, Line and Brush controls occupy the same row in the Build floater.
+//! The Select, Place, Line and Brush controls occupy the same row in the Build floater.
 use super::{BuildTool, Palette, Unit, World, precision, widgets};
 use crate::build::{
     arrange_line::{Draft, LineMode, MAX_ROOTS},
@@ -14,17 +14,18 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
     let saved_lines = tool.draft_book.as_ref().is_some_and(|b| b.lines().next().is_some());
     let selected = !tool.local_mode && (2..=MAX_ROOTS).contains(&tool.placement_group.count());
     let mut chosen = if tool.arrange_selecting() {
-        usize::MAX
-    } else if line {
-        1
-    } else if brush {
-        2
-    } else {
         0
+    } else if line {
+        2
+    } else if brush {
+        3
+    } else {
+        1
     };
     let ongoing = tool.arrange_batch_active() || tool.arrange_sample_busy() || (tool.preparing_previews() && !tool.auto_preparing());
     let can_switch = !tool.arrange_placing() || tool.draft_inventory_input();
     let options = [
+        (tr!("arrange-tool-select"), true),
         (tr!("arrange-direct-layout"), !ongoing),
         (
             tr!("arrange-line-layout"),
@@ -36,19 +37,24 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
         ),
     ];
     if widgets::segmented(ui, p, &mut chosen, &options) {
+        if chosen == 0 {
+            tool.enter_arrange_select(world);
+            return;
+        }
+        let editing_line = tool.arrange_selecting() && tool.active_line_id().is_some();
         tool.leave_arrange_select();
         if tool.draft_inventory_input() && tool.arrange_placing() {
             tool.arrange_ready(world);
         }
-        if chosen != 1 {
+        if chosen != 2 {
             tool.cancel_arrange_line();
         }
-        if chosen != 2 {
+        if chosen != 3 {
             tool.set_brush_enabled(world, false);
         }
         match chosen {
-            1 => tool.begin_arrange_line(world),
-            2 => tool.set_brush_enabled(world, true),
+            2 if !editing_line => tool.begin_arrange_line(world),
+            3 => tool.set_brush_enabled(world, true),
             _ => {}
         }
     }
@@ -110,6 +116,7 @@ fn pose_field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut f32, unit:
 
 pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, scene: &Scene) {
     tool.line_refresh(world, scene);
+    let selection = tool.arrange_selecting();
     if tool.draft_book.is_some() && tool.arrange_line.is_some() {
         let mut lines: Vec<_> = tool
             .draft_book
@@ -121,7 +128,7 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         let active = tool.active_line_id();
         let current = lines.iter().find(|(_, id)| Some(*id) == active).map(|(n, _)| *n);
         ui.horizontal_wrapped(|ui| {
-            if !lines.is_empty() {
+            if !selection && !lines.is_empty() {
                 egui::ComboBox::from_id_salt("arrange-saved-lines")
                     .selected_text(current.map_or_else(
                         || tr!("arrange-saved-lines").to_string(),
@@ -138,12 +145,13 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
                         }
                     });
             }
-            if ui
-                .add_enabled(
-                    tool.object_placer.sources.current_item(world).is_some(),
-                    egui::Button::new(tr!("arrange-line-new")),
-                )
-                .clicked()
+            if !selection
+                && ui
+                    .add_enabled(
+                        tool.object_placer.sources.current_item(world).is_some(),
+                        egui::Button::new(tr!("arrange-line-new")),
+                    )
+                    .clicked()
             {
                 tool.begin_new_line(world);
             }
@@ -188,7 +196,7 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     let line = tool.arrange_line.as_ref().unwrap();
     let (mut smooth, existing, spacing) = (line.smooth, line.existing, line.spacing);
     let draft_input = tool.draft_inventory_input();
-    if !existing && tool.local_mode {
+    if !selection && !existing && tool.local_mode {
         mode_picker(ui, tool, world, inventory);
     }
     let d = tool.arrange_line.as_mut().unwrap();
@@ -313,17 +321,20 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
             objects = objects
         ));
     }
-    ui.weak(if !existing && tool.draft_book.is_some() {
+    ui.weak(if selection {
+        tr!("arrange-selected-line-help")
+    } else if !existing && tool.draft_book.is_some() {
         line_hint(line)
     } else {
         tr!("arrange-line-help")
     });
-    if !existing && line.mode != LineMode::Legacy {
+    if !selection && !existing && line.mode != LineMode::Legacy {
         ui.weak(tr!("arrange-line-camera-hint"));
     }
     let continuous = line.mode == LineMode::Continuous && line.drawing;
     let continuous_saved = tool.active_line_id().is_some();
-    let show_apply = existing || !tool.local_mode || line.mode == LineMode::Legacy || (!line.drawing && tool.active_line_id().is_none());
+    let edit = tool.local_mode && continuous_saved && !line.drawing;
+    let show_apply = !edit && (existing || !tool.local_mode || line.mode == LineMode::Legacy || (!line.drawing && !continuous_saved));
     let valid = valid && (line.mode == LineMode::Legacy || !line.drawing || line.can_save_geometry());
     if limit {
         ui.colored_label(
@@ -357,6 +368,9 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
                 .clicked()
         {
             tool.finish_continuous_line(world);
+        }
+        if edit && ui.add_enabled(valid, egui::Button::new(tr!("arrange-line-finish-edit"))).clicked() {
+            tool.finish_local_line_edit(world, scene);
         }
         if show_apply && ui.add_enabled(valid && !continuous, egui::Button::new(verb)).clicked() {
             tool.apply_arrange_line(world, scene);

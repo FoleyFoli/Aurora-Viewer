@@ -28,15 +28,25 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
     let roots = tool.placement_group.roots();
     let count = roots.len() + tool.selected_draft_ids().len();
     let single = (count == 1 && roots.len() == 1).then(|| roots[0]);
+    let line_number = tool
+        .active_line_id()
+        .filter(|_| tool.arrange_line.as_ref().is_some_and(|line| !line.drawing))
+        .and_then(|id| tool.draft_book.as_ref()?.line(id))
+        .map(|line| line.number);
     ui.horizontal(|ui| {
-        ui.strong(state);
+        if let Some(number) = line_number {
+            ui.strong(tr!("arrange-editing-line", number = number.to_string()));
+        } else {
+            ui.strong(state);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let size = egui::vec2(25., 23.);
             if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
                 tool.arrange_sample_cancel();
                 tool.enter_arrange_select(world);
             }
-            if widgets::action_icon(ui, p, "color-picker", tr!("arrange-pick"), permitted && !sampling, size).clicked() {
+            if !tool.local_mode && widgets::action_icon(ui, p, "color-picker", tr!("arrange-pick"), permitted && !sampling, size).clicked()
+            {
                 tool.arrange_sample_begin(world);
             }
             if widgets::action_icon(ui, p, "search", tr!("arrange-search"), permitted && !sampling, size).clicked() {
@@ -52,7 +62,9 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
     } else {
         None
     };
-    single_line(ui, &tr!("arrange-source-line", name = source_name.unwrap_or("—")), false, 20.);
+    if !tool.local_mode {
+        single_line(ui, &tr!("arrange-source-line", name = source_name.unwrap_or("—")), false, 20.);
+    }
     if !tool.arrange_selecting() && !editing && count == 0 {
         return;
     }

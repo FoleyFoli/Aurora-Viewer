@@ -8,6 +8,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LineSnapKind {
+    Straight,
     Endpoint,
     Node,
     Path,
@@ -82,7 +83,7 @@ impl Draft {
 
     /// Earlier controls define the direction of a turn. Yaw on the asset is
     /// independent, and incoming segments can point in any map direction.
-    fn angle_axes(&self, index: usize) -> Option<(Vec3, Vec3)> {
+    pub(super) fn angle_axes(&self, index: usize) -> Option<(Vec3, Vec3)> {
         if index < 2 || index > self.points.len() {
             return None;
         }
@@ -220,7 +221,7 @@ impl BuildTool {
         {
             self.line_setting_changed();
         } else {
-            self.finish_saved_line(world, true);
+            self.finish_new_line(world);
         }
     }
 
@@ -260,6 +261,7 @@ impl BuildTool {
             return None;
         }
         if let Some(guide) = d.guide_dead_zone(&self.cam, cursor) {
+            d.snapped = Some(LineSnapKind::Straight);
             return Some(guide);
         }
         let candidate = if let Some(target) = d.path_target(&self.cam, cursor) {

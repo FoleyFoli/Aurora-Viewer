@@ -42,6 +42,7 @@ pub(crate) struct DraftEntry {
 }
 
 impl DraftEntry {
+    #[cfg(test)]
     pub(crate) fn new(item: Uuid, position: [f32; 3], rotation: [f32; 4], scale: [f32; 3], estimated_li: Option<u32>) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -80,6 +81,9 @@ pub(crate) struct LineSlot {
 /// lines contain only realized slots; replay keeps those poses intact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LineSource {
+    /// Build 22 inline tree selections distinguish a chosen object from its containing pack.
+    #[serde(default)]
+    pub inline_source: bool,
     pub row: Uuid,
     pub item: Uuid,
     pub random: bool,
@@ -159,6 +163,10 @@ enum Event {
     ClearLocal,
     Update(DraftEntry),
     UpdateMany(Vec<DraftEntry>),
+    TransformSelection {
+        lines: Vec<SavedLine>,
+        entries: Vec<DraftEntry>,
+    },
     Remove(Uuid),
     EraseBrush {
         group: Uuid,
@@ -210,6 +218,7 @@ pub(crate) struct DraftBook {
     // snapshot records the children of each confirmed simulator root.
     brush: HashMap<Uuid, Option<Vec<Uuid>>>,
     lines: HashMap<Uuid, SavedLine>,
+    line_members: HashMap<Uuid, Uuid>,
     next_line: u64,
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
@@ -352,7 +361,7 @@ impl DraftBook {
         self.lines.get(&id)
     }
     pub(crate) fn line_for_member(&self, id: Uuid) -> Option<&SavedLine> {
-        self.lines().find(|line| line.members.contains(&id))
+        self.line(*self.line_members.get(&id)?)
     }
     pub(crate) fn next_line_number(&self) -> u64 {
         self.next_line.saturating_add(1)
@@ -392,6 +401,12 @@ impl DraftBook {
     }
     pub(crate) fn update_many(&mut self, entries: Vec<DraftEntry>) -> io::Result<()> {
         self.record(Event::UpdateMany(entries))
+    }
+    pub(crate) fn transform_selection(&mut self, lines: Vec<SavedLine>, entries: Vec<DraftEntry>) -> io::Result<()> {
+        if lines.is_empty() {
+            return self.update_many(entries);
+        }
+        self.record(Event::TransformSelection { lines, entries })
     }
     pub(crate) fn remove(&mut self, id: Uuid) -> io::Result<()> {
         self.record(Event::Remove(id))
@@ -515,6 +530,32 @@ impl DraftBook {
                                 .is_some_and(|old| old.status == DraftStatus::Local && old.item == e.item)
                     })
             }
+            Event::TransformSelection { lines, entries } => {
+                // A formation move never drops a member, replaces its source, or
+                // lets a group drag alter only a few objects in a saved line.
+                let rows: HashSet<_> = lines.iter().map(|line| line.id).collect();
+                let ids: HashSet<_> = entries.iter().map(|e| e.id).collect();
+                !rows.is_empty()
+                    && rows.len() == lines.len()
+                    && ids.len() == entries.len()
+                    && lines.iter().all(|line| {
+                        line.valid()
+                            && self.line(line.id).is_some_and(|old| {
+                                old.number == line.number
+                                    && old.source == line.source
+                                    && old.members == line.members
+                                    && self.line_editable(old)
+                                    && line.members.iter().all(|id| ids.contains(id))
+                            })
+                    })
+                    && entries.iter().all(|e| {
+                        e.valid_local()
+                            && self
+                                .entry(e.id)
+                                .is_some_and(|old| old.status == DraftStatus::Local && old.item == e.item)
+                            && self.line_for_member(e.id).is_none_or(|row| rows.contains(&row.id))
+                    })
+            }
             Event::Update(e) => {
                 e.valid_local()
                     && self
@@ -609,6 +650,8 @@ impl DraftBook {
                     });
                     unresolved
                 });
+                self.line_members
+                    .retain(|member, row| self.lines.get(row).is_some_and(|line| line.members.contains(member)));
                 // Undo restores the original drawing order in one transaction.
                 changes.reverse();
                 self.push_edit(None, changes);
@@ -661,19 +704,13 @@ impl DraftBook {
                     self.attach_line_edit(before.id, Some(before), after);
                 }
             }
-            Event::UpdateMany(entries) => {
-                let mut changes = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let index = self.index[&entry.id];
-                    changes.push(Change {
-                        id: entry.id,
-                        index,
-                        before: Some(self.entries[index].clone()),
-                        after: Some(entry.clone()),
-                    });
-                    self.replace(entry.id, index, Some(entry));
+            Event::UpdateMany(entries) => self.apply_transforms(entries),
+            Event::TransformSelection { lines, entries } => {
+                self.apply_transforms(entries);
+                for line in lines {
+                    let old = self.line(line.id).cloned();
+                    self.attach_line_edit(line.id, old, Some(line));
                 }
-                self.push_edit(None, changes);
             }
             Event::Update(entry) => self.edit_one(entry.id, Some(entry)),
             Event::Undo => {
@@ -713,12 +750,31 @@ impl DraftBook {
         self.revision += 1;
     }
 
+    fn apply_transforms(&mut self, entries: Vec<DraftEntry>) {
+        let mut changes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let index = self.index[&entry.id];
+            changes.push(Change {
+                id: entry.id,
+                index,
+                before: Some(self.entries[index].clone()),
+                after: Some(entry.clone()),
+            });
+            self.replace(entry.id, index, Some(entry));
+        }
+        self.push_edit(None, changes);
+    }
+
     fn replace_line(&mut self, id: Uuid, desired: Option<SavedLine>) {
+        if let Some(old) = self.lines.remove(&id) {
+            for member in old.members {
+                self.line_members.remove(&member);
+            }
+        }
         if let Some(line) = desired {
             self.next_line = self.next_line.max(line.number);
+            self.line_members.extend(line.members.iter().map(|member| (*member, id)));
             self.lines.insert(id, line);
-        } else {
-            self.lines.remove(&id);
         }
     }
 
@@ -805,7 +861,7 @@ impl DraftBook {
                 });
             }
             if complete {
-                self.lines.remove(&line_id);
+                self.replace_line(line_id, None);
             }
         }
         // The remainder of a partly finalized stroke is still undoable.
@@ -984,6 +1040,47 @@ mod tests {
                 .collect(),
             members: entries.iter().map(|e| e.id).collect(),
         }
+    }
+
+    #[test]
+    fn local_draft_group_transform_journals_guides_members_and_singletons_together() {
+        let dir = Directory::new();
+        let mut book = dir.open();
+        let hedge = entry(Some(2));
+        let next_hedge = entry(Some(1));
+        let bench = entry(None);
+        let fence = entry(Some(3));
+        let row = line(1, &[hedge.clone(), next_hedge.clone()]);
+        let other = line(2, std::slice::from_ref(&fence));
+        book.save_line(row.clone(), vec![hedge.clone(), next_hedge.clone()]).unwrap();
+        book.save_line(other.clone(), vec![fence.clone()]).unwrap();
+        book.add(vec![bench.clone()]).unwrap();
+        let mut shifted = row.clone();
+        shifted.anchors[0][0] += 1.;
+        let mut shifted_other = other.clone();
+        shifted_other.anchors[0][0] += 1.;
+        let lines = vec![shifted.clone(), shifted_other.clone()];
+        let mut objects = vec![bench.clone(), hedge.clone(), next_hedge.clone(), fence.clone()];
+        for object in &mut objects {
+            object.position[0] += 1.;
+        }
+        let revision = book.revision();
+        assert!(book.transform_selection(lines.clone(), objects[..2].to_vec()).is_err());
+        assert_eq!(book.revision(), revision);
+        book.transform_selection(lines, objects).unwrap();
+        assert_eq!(book.revision(), revision + 1);
+        drop(book);
+        let mut book = dir.open();
+        assert_eq!(book.line_for_member(hedge.id), Some(&shifted));
+        assert_eq!(book.line_for_member(fence.id), Some(&shifted_other));
+        book.undo().unwrap();
+        assert_eq!(book.entry(bench.id), Some(&bench));
+        assert_eq!(book.entry(next_hedge.id), Some(&next_hedge));
+        assert_eq!(book.line_for_member(hedge.id), Some(&row));
+        assert_eq!(book.line_for_member(fence.id), Some(&other));
+        book.redo().unwrap();
+        assert_eq!(book.line_for_member(next_hedge.id), Some(&shifted));
+        assert_eq!(book.entry(bench.id).unwrap().position[0], bench.position[0] + 1.);
     }
 
     #[test]

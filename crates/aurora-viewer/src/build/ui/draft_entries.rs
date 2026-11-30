@@ -49,16 +49,18 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
         return;
     }
     let ids = tool.selected_draft_ids();
-    let Some(book) = tool.draft_book.as_ref() else { return };
-    if !tool.placement_group.roots().is_empty()
-        || ids
-            .iter()
-            .any(|id| book.line_for_member(*id).is_some() || tool.entry_queued_for_publish(*id))
-    {
+    if !tool.placement_group.roots().is_empty() || ids.iter().any(|id| tool.entry_queued_for_publish(*id)) {
         return;
+    }
+    let lines = tool.selected_local_lines().count();
+    if lines > 0 {
+        ui.label(tr!("arrange-selection-line-scope", lines = lines, objects = ids.len()));
     }
     tool.draft_gizmo_controls(ui, p, world, scene);
     let [id] = ids.as_slice() else { return };
+    if tool.draft_book.as_ref().is_some_and(|b| b.line_for_member(*id).is_some()) {
+        return;
+    }
     let Some(entry) = tool
         .draft_book
         .as_ref()

@@ -10,6 +10,7 @@ use uuid::Uuid;
 struct Request {
     all: Arc<[Uuid]>,
     selected: Arc<[Uuid]>,
+    selected_lines: usize,
 }
 
 impl Request {
@@ -22,7 +23,15 @@ impl Request {
             .map(|e| e.id)
             .collect();
         let selected = all.iter().copied().filter(|id| selection.contains(id)).collect();
-        Self { all, selected }
+        let selected_lines = book
+            .lines()
+            .filter(|line| book.line_editable(line) && line.members.iter().all(|id| selection.contains(id)))
+            .count();
+        Self {
+            all,
+            selected,
+            selected_lines,
+        }
     }
 
     fn needs_confirmation(&self, automatic: bool) -> bool {
@@ -100,7 +109,21 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
                 tool.publish_local_entries(world, &request.all);
             }
         }
-        if totals.local > 0 {
+        if tool.local_mode {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let sampling = tool.arrange_sample_busy();
+                if widgets::icon_toggle_sized(ui, p, "color-picker", tr!("arrange-pick"), sampling, 32.) {
+                    if sampling {
+                        tool.arrange_sample_cancel();
+                    } else {
+                        tool.arrange_sample_begin(world);
+                    }
+                }
+                if totals.local > 0 {
+                    ui.weak(tr!("arrange-local-count", count = totals.local));
+                }
+            });
+        } else if totals.local > 0 {
             ui.weak(tr!("arrange-local-count", count = totals.local));
         }
     });
@@ -119,6 +142,13 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     let modal = widgets::Modal::new(id.with("confirm")).show(ui.ctx(), |ui| {
         ui.set_max_width(360.);
         ui.strong(tr!("arrange-make-live"));
+        if request.selected_lines > 0 {
+            ui.label(tr!(
+                "arrange-selection-line-scope",
+                lines = request.selected_lines,
+                objects = request.selected.len()
+            ));
+        }
         ui.label(if partial {
             tr!("arrange-publish-which", selected = request.selected.len(), all = request.all.len())
         } else {

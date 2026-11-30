@@ -19,8 +19,12 @@ const BASALT: Uuid = Uuid::from_u128(BASE + 8);
 const LIMESTONE: Uuid = Uuid::from_u128(BASE + 9);
 
 pub fn enabled() -> bool {
-    std::env::var("AURORA_DEMO_PLACER")
-        .is_ok_and(|v| matches!(v.as_str(), "1" | "fresh" | "example" | "boundary" | "parcels" | "parcels-no-entry"))
+    std::env::var("AURORA_DEMO_PLACER").is_ok_and(|v| {
+        matches!(
+            v.as_str(),
+            "1" | "fresh" | "example" | "local" | "boundary" | "parcels" | "parcels-no-entry"
+        )
+    })
 }
 
 fn folder(inv: &mut Inventory, parent: Uuid, slot: u128, name: &str) -> Uuid {
@@ -56,6 +60,10 @@ pub fn seed(world: &mut World, tool: &mut BuildTool, sim: &mut DemoSim) -> Optio
         world.agent.position = boundary_focus() + Vec3::new(-5., -5., 1.);
     }
     seed_workshop(world, tool, sim, mode != "fresh", mode == "1" || boundary, boundary);
+    if mode == "local" && world.main_region == Some(HANDLE) && !world.inventory.root.is_nil() {
+        tool.use_memory_draft(world);
+        tool.enter_arrange_select(world);
+    }
     if matches!(mode.as_str(), "parcels" | "parcels-no-entry") && world.main_region == Some(HANDLE) {
         let parcels = WorkshopParcels::new(world.agent_id, mode == "parcels");
         world.parcel = parcels.report_at(world.agent.position, std::iter::empty());
