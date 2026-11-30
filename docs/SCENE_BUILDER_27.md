@@ -37,7 +37,7 @@ $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_
 & '.\Viewer-27-Release\aurora-viewer.exe'
 ```
 
-Look for `Scene Builder preview`, `Scene Builder cache capture`, `Scene Builder cache cleanup`, `Scene Builder publish` and `Scene Builder Make Live` in the viewer's session log. The cache trace reports queueing, identity, appearance and removal. The publication trace identifies inventory versus duplicate, parcel and capacity waits, first world update, identity, final pose and land impact. The successful publication milestones are elapsed times from send. Compare adjacent milestones to estimate the time between them.
+Look for `Scene Builder preview`, `Scene Builder cache capture`, `Scene Builder cache cleanup`, `Scene Builder publish` and `Scene Builder Make Live` in the viewer's session log. The cache trace reports queueing, identity, appearance and removal. The publication trace identifies inventory versus duplicate, parcel and capacity waits, first world update, identity, final pose and land impact. Preflight is the time spent before sending. First update, identity, pose and LI are elapsed times from the same send. Identity and cost can arrive in different orders.
 
 The viewer writes one `aurora-<pid>.log` per process under `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs`. The build transcript is under `build-logs`.
 
@@ -46,5 +46,16 @@ The viewer writes one `aurora-<pid>.log` per process under `%LOCALAPPDATA%\Auror
 | Queue and parcel/preflight | Time before a source could be sent, including earlier pack work or a wait for parcel information. |
 | First candidate and verified identity | Distinguishes the first object update from confirmation that it belongs to the requested original. |
 | Cache capture | Reports the first outstanding requirement observed at each retry, such as linked parts, high-detail geometry, materials or base textures. The local capture-work field accumulates elapsed time inside capture attempts. |
-| Cache cleanup | Time until the region acknowledged removal of the identified temporary object. Other eligible samples can progress during that wait. |
+| Cache cleanup | Time from the removal request until the viewer observed the identified temporary object disappear. Other eligible samples can progress during that wait. |
 | Publish and Make Live | Identifies inventory rez or a verified duplicate, source lookup, local support checks, submission, first update, pose and LI. The batch total runs to the last confirmed placement. |
+
+
+## Verification for this kit
+
+| Checked | Result |
+| --- | --- |
+| Production viewer source | Built on Linux x64 with the pinned Rust 1.100.0 compiler and the workspace CI profile. The executable reported `0.9.14-beta.20261128.2+10.g455492caf.scene-builder.27` with `--version`. |
+| Editing and simulator behavior | 977 tests passed for Build tools, Scene Builder, placement, and preview. Coverage included the two toolbar hit targets, line snaps, rotation, drag release, concurrent caching, parcel limits, cancellation and mixed Make Live batches. The memory-limited test runner compiled a separate copy with unrelated viewer test registrations excluded. The release contains the complete test sources. |
+| Versioning, localization and software painter | 48 additional tests passed. |
+| Windows launcher | PowerShell syntax, command and type checks passed against the Windows PowerShell 5.1 compatibility profile. The launcher accepted the kit checksum, reused a verified extraction, and rejected a bad checksum and the wrong release marker in fixture runs. |
+| Native Windows and live region | Pending on Windows x64. Use the timing launcher to measure first preview, pack completion, first live copy, final confirmation and temporary-copy cleanup on your own parcel. |

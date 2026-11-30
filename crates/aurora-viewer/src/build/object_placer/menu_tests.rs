@@ -193,13 +193,15 @@ fn press_arrange_key(tool: &mut BuildTool, world: &mut World, settings: &mut Bui
     };
     if repeat {
         // egui derives repeat from the previous frame's physical key state.
-        let _ = ctx.run_ui(input.clone(), |_| {});
+        ctx.run_ui(input.clone(), |_| {}).textures_delta.clear();
     }
     let mut consumed = false;
-    let _ = ctx.run_ui(input, |ui| {
+    let mut output = ctx.run_ui(input, |ui| {
         crate::build::ui::shortcuts(ui.ctx(), tool, world, settings);
         consumed = !ui.input(|i| i.key_pressed(key));
     });
+    // This keyboard-only fixture has no painter to consume the font atlas.
+    output.textures_delta.clear();
     consumed
 }
 
