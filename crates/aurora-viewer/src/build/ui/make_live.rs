@@ -116,7 +116,7 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     let busy = tool.draft_publishing();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled_ui(totals.local > 0, |ui| widgets::flat_button(ui, p, tr!("common-clear")))
+            .add_enabled_ui(totals.local > 0, |ui| widgets::flat_button(ui, p, tr!("arrange-clear-draft")))
             .inner
             .on_hover_text(tr!("arrange-clear-local-help"))
             .clicked()
@@ -137,18 +137,35 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
             tool.menu_make_live(ui.ctx(), world);
         }
         if tool.local_mode {
+            let count = (totals.local > 0).then(|| tr!("arrange-local-count", count = totals.local));
+            let spacing = ui.spacing().item_spacing.x;
+            let count_width = count.as_ref().map_or(0., |label| {
+                ui.painter()
+                    .layout_no_wrap(label.clone(), egui::TextStyle::Body.resolve(ui.style()), p.ink)
+                    .size()
+                    .x
+                    + spacing
+            });
+            // Two source buttons, selection options and the debug-history button
+            // are a single right-to-left group. Move them together on narrow panels.
+            if ui.available_size_before_wrap().x < 32. + 32. + 25. + 23. + 3. * spacing + count_width {
+                ui.end_row();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 super::arrange_source::sample_buttons(ui, p, tool, world, highlights);
                 super::arrange_source::selection_options(ui, p, tool, world);
                 super::browser_diagnostics::button(ui, p, tool, world);
-                if totals.local > 0 {
-                    ui.weak(tr!("arrange-local-count", count = totals.local));
+                if let Some(count) = count {
+                    ui.weak(count);
                 }
             });
         } else if totals.local > 0 {
             ui.weak(tr!("arrange-local-count", count = totals.local));
         }
     });
+    if let Some(progress) = tool.publication_progress(world) {
+        ui.weak(progress);
+    }
     if !busy {
         draft_entries::recovery(ui, p, tool, world);
     }

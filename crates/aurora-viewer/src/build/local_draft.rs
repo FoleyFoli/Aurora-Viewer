@@ -210,6 +210,10 @@ enum Event {
         contact: [f32; 3],
         floor: Option<f32>,
     },
+    Identify {
+        id: Uuid,
+        world: Uuid,
+    },
     Confirm {
         id: Uuid,
         world: Uuid,
@@ -245,6 +249,8 @@ pub(crate) struct DraftBook {
     index: HashMap<Uuid, usize>,
     // Only uncertain inventory births can have a distinct initial location.
     birth_contacts: HashMap<Uuid, ([f32; 3], Option<f32>)>,
+    // A verified creation may still be waiting for its final pose or land impact.
+    identified_roots: HashMap<Uuid, Uuid>,
     // Grouped Add records in existing journals are brush stamps. The optional
     // snapshot records the children of each confirmed simulator root.
     brush: HashMap<Uuid, Option<Vec<Uuid>>>,
@@ -475,6 +481,14 @@ impl DraftBook {
         }
         self.record(Event::SubmitAt { id, contact, floor })
     }
+    pub(crate) fn identify_publish(&mut self, id: Uuid, world: Uuid) -> io::Result<()> {
+        self.record(Event::Identify { id, world })
+    }
+
+    pub(crate) fn identified_root(&self, id: Uuid) -> Option<Uuid> {
+        self.identified_roots.get(&id).copied()
+    }
+
     pub(crate) fn birth_contact(&self, id: Uuid) -> Option<([f32; 3], Option<f32>)> {
         self.birth_contacts.get(&id).copied()
     }
@@ -640,8 +654,12 @@ impl DraftBook {
             Event::Remove(id) | Event::Submit(id) => status(*id) == Some(DraftStatus::Local),
             Event::Undo => self.can_undo(),
             Event::Redo => self.can_redo(),
+            Event::Identify { id, world } => {
+                !world.is_nil() && status(*id) == Some(DraftStatus::InFlight) && self.identified_root(*id).is_none()
+            }
             Event::Confirm { id, world, children } => {
                 !world.is_nil()
+                    && self.identified_root(*id).is_none_or(|verified| verified == *world)
                     && status(*id) == Some(DraftStatus::InFlight)
                     && children.as_ref().is_none_or(|v| self.is_brush(*id) && valid_children(*world, v))
             }
@@ -806,6 +824,9 @@ impl DraftBook {
                 self.set_status(id, DraftStatus::InFlight);
                 self.birth_contacts.insert(id, (contact, floor));
             }
+            Event::Identify { id, world } => {
+                self.identified_roots.insert(id, world);
+            }
             Event::ResetUnsubmitted(id) => self.set_status(id, DraftStatus::Local),
             Event::Confirm { id, world, children } => {
                 if let Some(recorded) = self.brush.get_mut(&id) {
@@ -815,6 +836,7 @@ impl DraftBook {
                 self.forget(id);
             }
             Event::DiscardUncertain(id) => {
+                self.identified_roots.remove(&id);
                 self.birth_contacts.remove(&id);
                 self.replace(id, self.index[&id], None);
                 self.forget(id);
@@ -954,6 +976,7 @@ impl DraftBook {
     }
 
     fn set_status(&mut self, id: Uuid, status: DraftStatus) {
+        self.identified_roots.remove(&id);
         self.birth_contacts.remove(&id);
         let index = self.index[&id];
         let mut entry = self.entries[index].clone();
@@ -1489,6 +1512,29 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn local_draft_identified_world_uuid_survives_clear_and_restart_until_resolved() {
+        let dir = Directory::new();
+        let mut book = dir.open();
+        let e = entry(None);
+        let id = e.id;
+        let root = Uuid::new_v4();
+        book.add(vec![e, entry(None)]).unwrap();
+        assert!(book.identify_publish(id, root).is_err());
+        book.begin_publish(id).unwrap();
+        book.identify_publish(id, root).unwrap();
+        assert!(book.identify_publish(id, Uuid::new_v4()).is_err());
+        book.clear_local().unwrap();
+        drop(book);
+        let mut book = dir.open();
+        assert_eq!(book.identified_root(id), Some(root));
+        assert!(book.begin_publish(id).is_err());
+        assert!(book.confirm_publish(id, Uuid::new_v4()).is_err());
+        book.confirm_publish(id, root).unwrap();
+        assert_eq!(book.identified_root(id), None);
+        assert_eq!(book.entry(id).unwrap().status, DraftStatus::Published(root));
     }
 
     #[test]

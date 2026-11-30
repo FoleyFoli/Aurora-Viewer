@@ -4305,6 +4305,55 @@ fn click_at(inspector: &mut Inspector, pos: egui::Pos2) {
     inspector.show(vec![]);
 }
 
+#[test]
+fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_available() {
+    use crate::build::object_placer_source::tests::{id, inventory};
+    let mut i = Inspector::new();
+    i.world.inventory = inventory();
+    i.tool.open_build(Tool::ObjectPlacer);
+    i.tool.local_mode = true;
+    i.tool.leave_arrange_select();
+    i.tool.object_placer.sources.select(&i.world.inventory, id(4));
+    resize_inspector(&mut i, vec2(400., 820.));
+    let text = |i: &mut Inspector, key: &'static str| {
+        let (window, rows) = i.show(vec![]);
+        rows.into_iter()
+            .find(|(caption, rect)| caption == aurora_i18n::text(key) && window.contains_rect(*rect))
+            .map(|(_, rect)| rect)
+    };
+    let click_header = |i: &mut Inspector, key: &'static str| {
+        let rect = text(i, key).unwrap_or_else(|| panic!("missing {key}"));
+        click_at(i, rect.center());
+    };
+    assert!(text(&mut i, "placer-random").is_none());
+    assert!(text(&mut i, "placer-scene").is_none());
+    assert!(text(&mut i, "arrange-placement").unwrap().bottom() < text(&mut i, "placer-offset-amount").unwrap().top());
+    click_header(&mut i, "build-compact-transform");
+    click_header(&mut i, "arrange-placement");
+    assert!(text(&mut i, "placer-upright").is_some());
+    assert!(text(&mut i, "placer-offset-amount").is_none());
+    click_header(&mut i, "arrange-object-options");
+    assert!(text(&mut i, "arrange-cache-terrain").is_some());
+    assert!(text(&mut i, "placer-random").is_some());
+    // Settings persist independently of egui's frame and widget memory.
+    let saved = serde_json::to_string(&i.settings).unwrap();
+    let restored: BuildSettings = serde_json::from_str(&saved).unwrap();
+    assert!(restored.arrange_object_options_open && restored.arrange_placement_open && !restored.arrange_transform_open);
+    let old: BuildSettings = serde_json::from_str("{}").unwrap();
+    assert!(!old.arrange_object_options_open && !old.arrange_placement_open && old.arrange_transform_open);
+    click_header(&mut i, "arrange-object-options");
+    click_header(&mut i, "arrange-placement");
+    i.tool.set_brush_enabled(&i.world, true);
+    for key in ["arrange-brush-radius", "arrange-brush-spacing", "arrange-brush-density"] {
+        assert!(text(&mut i, key).is_some(), "brush control {key}");
+    }
+    assert!(text(&mut i, "arrange-avoid-crowding").is_none());
+    i.tool.set_brush_enabled(&i.world, false);
+    i.tool.begin_arrange_line(&i.world);
+    assert!(text(&mut i, "arrange-placement").unwrap().bottom() < text(&mut i, "arrange-line-straight").unwrap().top());
+    assert!(text(&mut i, "arrange-line-straight").unwrap().bottom() < text(&mut i, "build-compact-transform").unwrap().top());
+}
+
 /// The Create window's shape picker (human request, 2026-11-24): its
 /// button arms and puts it down without taking the tool in use, a shape
 /// clicked puts it down, and the shapes captured follow the grass, chosen
@@ -4483,7 +4532,7 @@ fn placement_rail_replaces_edits_in_the_same_build_window() {
         let window = inspector.ctx.memory(|m| m.area_rect(egui::Id::unique(INSPECTOR_ID))).unwrap();
         assert_eq!(original, window);
         let visible = |label: &str| texts.iter().any(|(text, rect)| text == label && window.contains_rect(*rect));
-        assert_eq!(visible(aurora_i18n::tr!("placer-random")), expected == Tool::ObjectPlacer);
+        assert_eq!(visible(aurora_i18n::tr!("arrange-object-options")), expected == Tool::ObjectPlacer);
         assert_eq!(visible(aurora_i18n::tr!("build-compact-select-face")), expected == Tool::Edit);
     }
 }

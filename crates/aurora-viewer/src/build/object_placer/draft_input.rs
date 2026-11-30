@@ -195,6 +195,7 @@ impl BuildTool {
             PreviewInstance {
                 entry_id: member,
                 saved_local: member.is_some(),
+                review_marker: false,
                 item: e.item,
                 position: off + Vec3::from_array(e.position),
                 rotation: Quat::from_array(e.rotation),

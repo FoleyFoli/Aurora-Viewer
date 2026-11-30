@@ -33,6 +33,7 @@ pub fn drawing_update(object: &Object) -> ObjectUpdate {
         pcode: object.pcode,
         state: object.state,
         crc: 0,
+        cached_creation_at: None,
         material: object.prim_material,
         click_action: 0,
         scale: object.scale,

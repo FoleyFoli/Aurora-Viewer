@@ -8769,7 +8769,8 @@ mod tests {
         scene.xf_cache.next_frame(world.objects.slots.len());
         scene.cache_asset_placement_pose(&world);
         for &(idx, id, m) in &poses {
-            let drawn = Scene::object_transform_in(&world, idx, now, 0, Some(&scene.xf_cache)).unwrap();
+            // The renderer uses the current frame's group override for both root and child.
+            let drawn = scene.xf_cache.get(idx).expect("group preview transform");
             assert!(drawn.0.abs_diff_eq(m.w_axis.truncate(), 0.001));
             assert!(scene.placement.scale(idx, id).unwrap().abs_diff_eq(Vec3::splat(2.), 0.001));
         }

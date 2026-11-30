@@ -1,19 +1,19 @@
 # Scene Builder interaction map
 
-**Build 28 · feature/arrange.** A local object is a placement in this computer’s saved regional draft. A live object is in the region. Open **Build → Scene Builder** to start in **Select**. **Place**, **Line**, and **Brush** use the active inventory object shown between the arrows.
+**Build 29 · feature/arrange.** A local object is a placement in this computer’s saved regional draft. A live object is in the region. Open **Build → Scene Builder** to start in **Select**. **Place**, **Line**, and **Brush** use the active inventory object shown between the arrows.
 
 [Object browser](#picking-objects) · [Right-click](#viewport-right-click) · [Selection and transforms](#select-and-transform) · [Line](#line) · [Esc and camera](#camera-cancel-and-keyboard) · [Make Live](#local-drafts-make-live-and-clear) · [Open decisions](#open-decisions)
 
 <a id="next-design-review"></a>
 <a id="planned-interactions-for-a-later-build"></a>
 
-The [Build 22 map and original Build 23 proposals](https://github.com/FoleyFoli/Aurora-Viewer/blob/31f66a6c0c07ef8d5a74091734026393ba0f0fb4/docs/ARRANGE_INTERACTIONS.md) preserve the earlier design decisions. The [Build 28 notes](SCENE_BUILDER_28.md) describe object measurements, automatic retries, and Make Live. The [Build 27 notes](SCENE_BUILDER_27.md) cover the control changes and timing logs. The Windows kit includes a [hands-on walkthrough](../tools/arrange-windows/TRY.md).
+The [Build 22 map and original Build 23 proposals](https://github.com/FoleyFoli/Aurora-Viewer/blob/31f66a6c0c07ef8d5a74091734026393ba0f0fb4/docs/ARRANGE_INTERACTIONS.md) preserve the earlier design decisions. The [Build 29 notes](SCENE_BUILDER_29.md) cover cache progress, Make Live recovery, Clear draft, and folding panels. The [Build 28 notes](SCENE_BUILDER_28.md) describe object measurements, automatic retries, and Make Live. The [Build 27 notes](SCENE_BUILDER_27.md) cover the control changes and timing logs. The Windows kit includes a [hands-on walkthrough](../tools/arrange-windows/TRY.md).
 
 <a id="picking-assets"></a>
 
 ## Picking objects
 
-| When I… | Build 28 does this |
+| When I… | Build 29 does this |
 | --- | --- |
 | Open the browser | Starts the Inventory branch collapsed. The selected row, eligible folder members, and active object have separate indicators. The active name sits between full-width navigation arrows. |
 | Search or expand a folder | The search field shares the pinned header with folder and link actions. Search can find rows in collapsed branches and shows their paths. Typing, opening a branch, dragging a row, or opening a context menu leaves the current placement source alone. Choosing a result applies it. |
@@ -50,7 +50,7 @@ A manual Place rotation set numerically or with Ctrl-drag carries into the next 
 
 The **Selection options** button beside **Pick object from scene** contains **Include shared objects I can move**. It stays in the toolbar across Select, Place, Line, and Brush. The selection summary appears when something is selected. While Scene Builder is open, an eligible world object also offers **Use as placement source** in its context menu.
 
-| When I… | Build 28 does this |
+| When I… | Build 29 does this |
 | --- | --- |
 | Hover, then click an object | Outlines the object. A local line member also shows its guide and selects the whole editable row. Clicking an object keeps it stationary. |
 | Click empty ground or sky | With an eligible browser object, clears scene selection and arms Place. That click is consumed. The first copy needs a separate valid placement click. With no eligible source, clears selection and stays in Select. |
@@ -131,7 +131,7 @@ Object measurements are saved on this computer per account, grid and original in
 
 ## Local drafts, Make Live and Clear
 
-**Finalize after edits** starts off. **Clear** clears local placements in this region as an undoable edit. **Make Live** offers Selection or All when only part of the draft is selected. With automatic finalization off it asks for confirmation. Repeated objects can duplicate any of up to eight retained, verified world copies of the same inventory source. Sources can be reused in a later batch in the same regional session. For a first inventory copy, Scene Builder looks for received terrain or a world surface at the saved horizontal coordinates. It verifies the new root before applying the saved pose. An original-size draft can publish before its appearance finishes loading if it meets the land-impact rules. Publication gets priority over waiting background samples. When capacity, cost, and pose are verified on the same parcel, up to two placements can finish land-impact accounting while one more placement proceeds. This includes eligible mixed batches. An uncertain acknowledgment pauses the queue for review. Open the recovery control beside **Make Live**. A Build 25 submission can also show the initial terrain contact or the vertical range through a targeted object. Inspect the displayed locations before returning a missing copy to the draft. **Stop queue** leaves unsent entries local. The draft reopens for the same account, grid, and region. Appearances can reload, including by temporarily rezzing a sample on buildable land while local editing is active. [Publication and recovery](../crates/aurora-viewer/src/build/object_placer/publish.rs)
+**Finalize after edits** starts off. **Clear draft** removes unsent local placements in this region as an undoable edit. Submitted placements remain available for review. **Make Live** offers Selection or All when only part of the draft is selected. With automatic finalization off it asks for confirmation. Repeated objects can duplicate any of up to eight retained, verified world copies of the same inventory source. Sources can be reused in a later batch in the same regional session. For a first inventory copy, Scene Builder looks for received terrain or a world surface at the saved horizontal coordinates. It verifies the new root before applying the saved pose. An original-size draft can publish before its appearance finishes loading if it meets the land-impact rules. Publication gets priority over waiting background samples. When capacity, cost, and pose are verified on the same parcel, up to two placements can finish land-impact accounting while one more placement proceeds. This includes eligible mixed batches. An uncertain acknowledgment pauses the queue for review. Open the recovery control beside **Make Live**. A Build 25 submission can also show the initial terrain contact or the vertical range through a targeted object. Inspect the displayed locations before returning a missing copy to the draft. **Stop queue** leaves unsent entries local. The draft reopens for the same account, grid, and region. Appearances can reload, including by temporarily rezzing a sample on buildable land while local editing is active. [Publication and recovery](../crates/aurora-viewer/src/build/object_placer/publish.rs)
 
 ## Open decisions
 

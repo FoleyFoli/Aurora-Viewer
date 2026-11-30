@@ -121,7 +121,7 @@ fn legacy_build_radios_and_tool_buttons_follow_native_transitions() {
         assert_eq!(inspector.tool.tool, mode);
         if mode == Tool::ObjectPlacer {
             let (_, texts) = inspector.show(vec![]);
-            assert!(texts.iter().any(|(text, _)| text == aurora_i18n::tr!("placer-random")));
+            assert!(texts.iter().any(|(text, _)| text == aurora_i18n::tr!("arrange-object-options")));
             assert!(!texts.iter().any(|(text, _)| text == aurora_i18n::tr!("build-compact-select-face")));
             assert!(inspector.tool.tool_windows().is_empty());
         }

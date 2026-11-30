@@ -7,14 +7,7 @@ use crate::{
 };
 use aurora_i18n::tr;
 
-pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
-    if let Some((done, total)) = tool.batch_progress() {
-        ui.label(tr!("arrange-batch-progress", done = done, total = total));
-        if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
-            tool.stop_arrange_batch(world);
-        }
-        return;
-    }
+pub(super) fn placement(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
     ui.horizontal_wrapped(|ui| {
         let mode = &mut tool.object_placer.mode;
         let mut source = if *mode == SurfaceMode::Stable { SurfaceMode::Scene } else { *mode };
@@ -23,6 +16,13 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
         }
         widgets::radio_value(ui, p, mode, SurfaceMode::Terrain, tr!("placer-terrain"));
     });
+    if tool.object_placer.mode != SurfaceMode::Terrain {
+        widgets::checkbox(ui, p, &mut tool.arrange_brush.stable_ground, tr!("arrange-stable-ground"));
+    }
+    widgets::checkbox(ui, p, &mut tool.arrange_brush.avoid_crowding, tr!("arrange-avoid-crowding"));
+}
+
+pub(super) fn settings(ui: &mut egui::Ui, tool: &mut BuildTool) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("arrange-brush-radius"));
         ui.add(
@@ -40,14 +40,20 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 .suffix(" m"),
         );
     });
-    if tool.object_placer.mode != SurfaceMode::Terrain {
-        widgets::checkbox(ui, p, &mut tool.arrange_brush.stable_ground, tr!("arrange-stable-ground"));
-    }
-    widgets::checkbox(ui, p, &mut tool.arrange_brush.avoid_crowding, tr!("arrange-avoid-crowding"));
     ui.horizontal(|ui| {
         ui.label(tr!("arrange-brush-density"));
         ui.add(egui::DragValue::new(&mut tool.arrange_brush.density).range(1..=16));
     });
+}
+
+pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+    if let Some((done, total)) = tool.batch_progress() {
+        ui.label(tr!("arrange-batch-progress", done = done, total = total));
+        if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
+            tool.stop_arrange_batch(world);
+        }
+        return;
+    }
     ui.weak(if tool.object_placer.mode == SurfaceMode::Navmesh {
         tr!("arrange-batch-unavailable")
     } else if tool.local_mode {

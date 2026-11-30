@@ -451,6 +451,15 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
             Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
         );
         assert!(h.tool.placer_cleanup_pending(), "a late birth is still possible");
+        assert_ne!(h.tool.status, aurora_i18n::tr!("placer-retry-on-click"));
+        let name = &h.world.inventory.items[&selected].name;
+        assert!(
+            h.tool
+                .preparation
+                .trace()
+                .iter()
+                .any(|(_, line)| line.contains(name) && line.contains(aurora_i18n::tr!("arrange-cache-birth-unconfirmed")))
+        );
         if late_birth {
             h.tool.out.push(delayed);
             h.pump(None);
@@ -484,6 +493,122 @@ fn arrange_cache_changing_site_does_not_repeat_an_unconfirmed_birth() {
     assert_eq!(h.sends, 0, "changing sampling site duplicated a submitted rez");
     assert_eq!(
         h.tool.auto_preview_problem(selected),
+        Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
+    );
+}
+
+#[test]
+fn scene_builder_existing_copy_does_not_delay_a_cold_pack_sibling() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    saved_entries(&mut h, 1);
+    h.tool.publish_region_draft(&h.world);
+    for _ in 0..150 {
+        draft_frame(&mut h);
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    let published = h.tool.draft_known_root(h.first).unwrap();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.source);
+    let initial = h.sends;
+    let start = h.now;
+    for _ in 0..10 {
+        auto_preparation_frame(&mut h, &scene);
+        if h.sends > initial {
+            break;
+        }
+    }
+    assert!(h.now - start < Duration::from_secs(3));
+    assert_eq!(h.sends, initial + 1, "a loaded world copy monopolized the warm queue");
+    assert!(h.tool.passive_preview_item(h.first));
+    assert!(h.tool.auto_preparing_item(h.second));
+    let item = h.second;
+    let (_, local) = wait_for_auto_sample(&mut h, &scene, item);
+    scene.install_test_arrange_template(h.first);
+    scene.install_test_arrange_template(h.second);
+    for _ in 0..32 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.deletes, [local]);
+    assert!(h.world.objects.index_of_uuid(&published).is_some());
+    assert!(!h.tool.passive_preview_item(h.first));
+    let name = &h.world.inventory.items[&h.second].name;
+    assert!(
+        h.tool
+            .preparation
+            .trace()
+            .iter()
+            .any(|(_, line)| line.contains(name) && line.contains(aurora_i18n::tr!("arrange-cache-identifying")))
+    );
+}
+
+#[test]
+fn scene_builder_two_existing_roots_stream_together_without_new_rezzes() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    saved_entries(&mut h, 2);
+    h.tool.publish_region_draft(&h.world);
+    for _ in 0..200 {
+        draft_frame(&mut h);
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    let births = h.sends;
+    let roots = [
+        h.tool.draft_known_root(h.first).unwrap(),
+        h.tool.draft_known_root(h.second).unwrap(),
+    ];
+    h.tool.object_placer.sources.select(&h.world.inventory, h.source);
+    auto_preparation_frame(&mut h, &scene);
+    assert!(h.tool.passive_preview_item(h.first) && h.tool.passive_preview_item(h.second));
+    assert_eq!(h.tool.preparing_items().count(), 2);
+    scene.install_test_arrange_template(h.first);
+    scene.install_test_arrange_template(h.second);
+    for _ in 0..40 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert!(h.tool.preparing_items().next().is_none());
+    assert_eq!(births, h.sends);
+    assert!(roots.iter().all(|id| h.world.objects.index_of_uuid(id).is_some()));
+    assert!(h.deletes.is_empty());
+}
+
+#[test]
+fn scene_builder_unconfirmed_original_stays_stopped_after_browsing_and_reopening() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    let _lost = hold_cache_rez(&mut h, &scene, &BuildSettings::default());
+    for _ in 0..160 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert!(!h.tool.placer_cleanup_pending());
+    assert_eq!(
+        h.tool.auto_preview_problem(h.first),
+        Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
+    );
+
+    scene.install_test_arrange_template(h.second);
+    h.tool.object_placer.sources.select(&h.world.inventory, h.source);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    for _ in 0..8 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    auto_preparation_frame(&mut h, &scene);
+    h.tool.open = false;
+    auto_preparation_frame(&mut h, &scene);
+    h.tool.open = true;
+    for _ in 0..160 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 0, "browsing or reopening issued a second rez after an ambiguous one");
+    assert!(h.deletes.is_empty());
+    assert_eq!(
+        h.tool.auto_preview_problem(h.first),
         Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
     );
 }

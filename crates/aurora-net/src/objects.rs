@@ -8,6 +8,7 @@ use aurora_prim::params::{LL_PCODE_LEGACY_AVATAR, RawShape};
 use aurora_prim::{ExtraParams, TextureEntry, VolumeParams, parse_extra_params, parse_texture_entry};
 use glam::{Quat, Vec3, Vec4};
 use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -90,6 +91,9 @@ pub struct AttachedSound {
     pub radius: f32,
 }
 
+/// Simulator flag on a creation addressed to the creating viewer.
+pub const FLAGS_CREATE_SELECTED: u32 = 1 << 1;
+
 #[derive(Debug, Clone)]
 pub struct ObjectUpdate {
     pub local_id: u32,
@@ -107,6 +111,8 @@ pub struct ObjectUpdate {
     pub acceleration: Vec3,
     pub angular_velocity: Vec3,
     pub update_flags: u32,
+    /// Original arrival of a selected cache announcement matched to these details.
+    pub cached_creation_at: Option<Instant>,
     pub owner_id: Uuid,
     pub volume: VolumeParams,
     pub texture_entry: Option<Arc<TextureEntry>>,
@@ -304,6 +310,7 @@ pub fn parse_full(b: &msgs::object_update::ObjectData) -> Option<ObjectUpdate> {
         pcode: b.p_code,
         state: b.state,
         crc: b.crc,
+        cached_creation_at: None,
         material: b.material,
         click_action: b.click_action,
         scale: sanitize_vec(b.scale),
@@ -465,6 +472,7 @@ pub fn parse_compressed(data: &[u8], update_flags: u32) -> Option<ObjectUpdate> 
         pcode,
         state,
         crc,
+        cached_creation_at: None,
         material,
         click_action,
         scale: sanitize_vec(scale),
@@ -766,6 +774,7 @@ mod tests {
             pcode: aurora_prim::params::LL_PCODE_VOLUME,
             state: 0x23,
             crc: 1234,
+            cached_creation_at: None,
             material: 3,
             click_action: 1,
             scale: Vec3::new(0.5, 1.0, 2.0),
@@ -1071,6 +1080,7 @@ mod tests {
             pcode: 47,
             state: 0,
             crc: 0,
+            cached_creation_at: None,
             material: 0,
             click_action: 0,
             scale: Vec3::ONE,

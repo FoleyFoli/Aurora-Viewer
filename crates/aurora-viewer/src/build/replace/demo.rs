@@ -42,6 +42,7 @@ pub fn events(handle: u64, ground: f32) -> Vec<NetEvent> {
             pcode: aurora_prim::params::LL_PCODE_VOLUME,
             state: 0,
             crc: 0,
+            cached_creation_at: None,
             material: 3,
             click_action: 0,
             scale: if n == 0 {

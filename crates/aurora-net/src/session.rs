@@ -143,6 +143,7 @@ impl ParcelVoice {
 
 struct Sim {
     circuit: Circuit,
+    cached_creations: object_cache::CachedCreations,
     handle: RegionHandle,
     region_id: Uuid,
     /// Voice permission arriving before the initial agent-parcel properties.
@@ -193,6 +194,7 @@ impl Sim {
     fn new(addr: SocketAddr, handle: RegionHandle) -> Sim {
         Sim {
             circuit: Circuit::new(addr),
+            cached_creations: Default::default(),
             handle,
             region_id: Uuid::nil(),
             pending_voice: None,
@@ -4581,7 +4583,12 @@ impl Session<'_> {
             let mut objects = Vec::with_capacity(m.object_data.len());
             for b in &m.object_data {
                 match objects::parse_full(b) {
-                    Some(u) => objects.push(u),
+                    Some(mut u) => {
+                        if let Some(sim) = self.sims.get_mut(&from) {
+                            u.cached_creation_at = sim.cached_creations.take(u.local_id, u.crc, Instant::now());
+                        }
+                        objects.push(u);
+                    }
                     None => self.note_rejected_full(from, b),
                 }
             }
@@ -4607,11 +4614,16 @@ impl Session<'_> {
                 });
             }
             let mut cache = self.object_cache.get_mut(from);
+            let mut sim = self.sims.get_mut(&from);
+            let received = Instant::now();
             let objects: Vec<_> = m
                 .object_data
                 .iter()
                 .filter_map(|b| {
-                    let u = objects::parse_compressed(&b.data, b.update_flags)?;
+                    let mut u = objects::parse_compressed(&b.data, b.update_flags)?;
+                    if let Some(sim) = sim.as_mut() {
+                        u.cached_creation_at = sim.cached_creations.take(u.local_id, u.crc, received);
+                    }
                     if let Some(c) = cache.as_mut() {
                         c.put(u.local_id, u.crc, b.update_flags, &b.data);
                     }
@@ -4658,19 +4670,29 @@ impl Session<'_> {
             let mut misses = Vec::new();
             // the simulator does not resend the overrides of a cache hit
             let mut overrides = Vec::new();
+            let mut sim = self.sims.get_mut(&from);
+            let received = Instant::now();
             for o in &m.object_data {
                 let cache = self.object_cache.get(from);
                 let cached = cache
                     .and_then(|c| c.get(o.id, o.crc))
                     .and_then(|e| objects::parse_compressed(&e.data, o.update_flags));
                 match cached {
-                    Some(u) => {
+                    Some(mut u) => {
+                        if let Some(sim) = sim.as_mut() {
+                            u.cached_creation_at = sim.cached_creations.take(o.id, o.crc, received);
+                        }
                         if let Some(ov) = cache.and_then(|c| c.gltf_override(o.id)).and_then(objects::parse_gltf_override) {
                             overrides.push(ov);
                         }
                         hits.push(u)
                     }
-                    None => misses.push(o.id),
+                    None => {
+                        if let Some(sim) = sim.as_mut() {
+                            sim.cached_creations.miss(o.id, o.crc, o.update_flags, received);
+                        }
+                        misses.push(o.id);
+                    }
                 }
             }
             self.sh.stats.object_cache_hits.fetch_add(hits.len() as u64, Ordering::Relaxed);
@@ -4741,6 +4763,11 @@ impl Session<'_> {
             emit(self.sh, NetEvent::ObjectProperties(vec![build_cmds::parse_family(&m)]));
         } else if id == KillObject::ID {
             let m: KillObject = pkt.decode()?;
+            if let Some(sim) = self.sims.get_mut(&from) {
+                for o in &m.object_data {
+                    sim.cached_creations.forget(o.id);
+                }
+            }
             crate::probe::objects(crate::probe::ObjectKind::Killed, m.object_data.len());
             emit(
                 self.sh,

@@ -634,6 +634,7 @@ fn prim(
         pcode: LL_PCODE_VOLUME,
         state: 0,
         crc: 0,
+        cached_creation_at: None,
         material: 3,
         click_action: 0,
         scale,

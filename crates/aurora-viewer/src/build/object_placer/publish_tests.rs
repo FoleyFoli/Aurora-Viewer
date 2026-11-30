@@ -1333,3 +1333,102 @@ fn arrange_saved_transform_reopens_without_rerolling_members_and_undo_restores_p
         assert_eq!(book.entry(old.id), Some(old));
     }
 }
+
+#[test]
+fn scene_builder_late_land_impact_confirms_the_same_journaled_world_object() {
+    let mut h = Harness::new();
+    let id = saved_entries(&mut h, 1)[0];
+    h.tool.publish_local_entries(&h.world, &[id]);
+    let mut costs = Vec::new();
+    let mut identity = None;
+    for tick in 0..270 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+        if tick < 210 {
+            for cmd in std::mem::take(&mut h.tool.out) {
+                if matches!(&cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost") {
+                    costs.push(cmd);
+                } else {
+                    h.tool.out.push(cmd);
+                }
+            }
+        } else if tick == 210 {
+            assert!(!costs.is_empty() && h.tool.draft_publishing());
+            identity = h.tool.draft_book.as_ref().unwrap().identified_root(id);
+            assert!(identity.is_some(), "the UUID must survive the old common 15-second deadline");
+            h.tool.out.append(&mut costs);
+        }
+        h.pump(None);
+    }
+    assert_eq!(h.sends + h.duplicates, 1);
+    assert_eq!(
+        h.tool.draft_book.as_ref().unwrap().entry(id).unwrap().status,
+        crate::build::local_draft::DraftStatus::Published(identity.unwrap())
+    );
+}
+
+#[test]
+fn scene_builder_cold_resized_source_is_measured_after_ready_sibling_then_published() {
+    use crate::build::local_draft::DraftStatus;
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    let ids = saved_entries(&mut h, 2);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let mut cold = book.entry(ids[0]).unwrap().clone();
+    cold.scale = [1.125, 0.9, 1.];
+    book.update(cold.clone()).unwrap();
+    // A render template can outlive its measurement. The user is browsing a
+    // different source: the measurement must use precisely the saved original.
+    scene.install_test_arrange_template(h.first);
+    scene.install_test_arrange_template(h.second);
+    h.tool.object_placer.sources.select(&h.world.inventory, h.second);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    h.tool.publish_local_entries(&h.world, &ids);
+    let mut saw_ready_first = false;
+    for _ in 0..340 {
+        h.now += Duration::from_millis(100);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+        h.tool
+            .advance_draft_publish(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+        h.pump(None);
+        let book = h.tool.draft_book.as_ref().unwrap();
+        saw_ready_first |= matches!(book.entry(ids[1]).unwrap().status, DraftStatus::Published(_))
+            && book.entry(ids[0]).unwrap().status == DraftStatus::Local;
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    assert!(saw_ready_first);
+    let DraftStatus::Published(root) = h.tool.draft_book.as_ref().unwrap().entry(ids[0]).unwrap().status else {
+        panic!("missing resized placement: {} / {}", h.tool.status, h.tool.draft_session.notice);
+    };
+    let sample = &h.tool.object_placer.samples[&cold.item];
+    let obj = h.world.objects.get(h.world.objects.index_of_uuid(&root).unwrap()).unwrap();
+    assert!(same_dimensions(obj.scale, sample.authored_size * Vec3::from_array(cold.scale)));
+    assert_eq!(
+        (h.sends + h.duplicates, h.deletes.len()),
+        (3, 1),
+        "one measurement, two final objects"
+    );
+}
+
+#[test]
+fn scene_builder_clear_leaves_only_a_review_marker_for_unconfirmed_entries() {
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 2);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    book.begin_publish(ids[1]).unwrap();
+    let root = Uuid::new_v4();
+    book.identify_publish(ids[1], root).unwrap();
+    assert!(h.tool.clear_local_placements(&h.world));
+    let mut drawn = Vec::new();
+    h.tool.arrange_preview_instances(&h.world, &mut drawn);
+    assert_eq!(drawn.len(), 1);
+    assert!(drawn[0].review_marker && !drawn[0].saved_local);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.identified_root(ids[1]), Some(root));
+    assert_eq!(book.summary().local, 0);
+    assert!(!h.tool.can_make_live(&h.world));
+    assert_eq!((h.sends, h.duplicates, h.deletes.len()), (0, 0, 0));
+}

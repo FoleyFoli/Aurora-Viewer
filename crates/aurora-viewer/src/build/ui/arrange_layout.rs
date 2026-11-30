@@ -146,6 +146,53 @@ pub(super) fn mode_picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, 
     });
 }
 
+pub(super) fn placement(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
+    let Some(line) = tool.arrange_line.as_ref() else { return };
+    let existing = line.existing;
+    let mut mode = if existing {
+        tool.placement_group_input.surface
+    } else {
+        line.surface.or(Some(tool.object_placer.mode))
+    };
+    let prior = mode;
+    ui.horizontal_wrapped(|ui| {
+        if existing {
+            widgets::radio_value(ui, p, &mut mode, None, tr!("placer-group-free"));
+        }
+        let scene_mode = if mode == Some(SurfaceMode::Stable) {
+            SurfaceMode::Stable
+        } else {
+            SurfaceMode::Scene
+        };
+        widgets::radio_value(ui, p, &mut mode, Some(scene_mode), tr!("placer-scene"));
+        widgets::radio_value(ui, p, &mut mode, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
+    });
+    if mode.is_some_and(SurfaceMode::scene) {
+        let mut stable = mode == Some(SurfaceMode::Stable);
+        if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
+            mode = Some(if stable { SurfaceMode::Stable } else { SurfaceMode::Scene });
+        }
+    }
+    if mode != prior {
+        if existing {
+            tool.placement_group_input.surface = mode;
+        } else if let Some(mode) = mode {
+            if tool.active_line_id().is_some() {
+                tool.arrange_line.as_mut().unwrap().surface = Some(mode);
+            } else {
+                tool.object_placer.mode = mode;
+            }
+        }
+        tool.line_setting_changed();
+    }
+    if existing || tool.draft_inventory_input() {
+        let d = tool.arrange_line.as_mut().unwrap();
+        if widgets::checkbox(ui, p, &mut d.follow_path, tr!("arrange-follow-path")).changed() {
+            tool.line_setting_changed();
+        }
+    }
+}
+
 pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, scene: &Scene) {
     let selection = tool.arrange_selecting();
     if !tool.local_mode && tool.draft_book.is_some() && tool.arrange_line.is_some() {
@@ -226,7 +273,6 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     }
     let line = tool.arrange_line.as_ref().unwrap();
     let (mut smooth, existing, spacing) = (line.smooth, line.existing, line.spacing);
-    let draft_input = tool.draft_inventory_input();
     let d = tool.arrange_line.as_mut().unwrap();
     if d.mode == LineMode::Legacy {
         if widgets::checkbox(ui, p, &mut smooth, tr!("arrange-smooth")).changed() {
@@ -238,12 +284,6 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
             widgets::checkbox(ui, p, &mut d.snap_right_angle, tr!("arrange-line-angle-assist"))
                 .on_hover_text(tr!("arrange-line-angle-assist-help"));
         });
-    }
-    if existing || draft_input {
-        let d = tool.arrange_line.as_mut().unwrap();
-        if widgets::checkbox(ui, p, &mut d.follow_path, tr!("arrange-follow-path")).changed() {
-            tool.line_setting_changed();
-        }
     }
     if !existing {
         let legacy = tool.arrange_line.as_ref().unwrap().mode == LineMode::Legacy;
@@ -272,42 +312,6 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
                 tool.set_line_spacing(val as f32);
             }
         });
-    }
-    let mut mode = if existing {
-        tool.placement_group_input.surface
-    } else {
-        tool.arrange_line.as_ref().and_then(|d| d.surface).or(Some(tool.object_placer.mode))
-    };
-    let prior = mode;
-    ui.horizontal_wrapped(|ui| {
-        if existing {
-            widgets::radio_value(ui, p, &mut mode, None, tr!("placer-group-free"));
-        }
-        let scene_mode = if mode == Some(SurfaceMode::Stable) {
-            SurfaceMode::Stable
-        } else {
-            SurfaceMode::Scene
-        };
-        widgets::radio_value(ui, p, &mut mode, Some(scene_mode), tr!("placer-scene"));
-        widgets::radio_value(ui, p, &mut mode, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
-    });
-    if mode.is_some_and(SurfaceMode::scene) {
-        let mut stable = mode == Some(SurfaceMode::Stable);
-        if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
-            mode = Some(if stable { SurfaceMode::Stable } else { SurfaceMode::Scene });
-        }
-    }
-    if mode != prior {
-        if existing {
-            tool.placement_group_input.surface = mode;
-        } else if let Some(mode) = mode {
-            if tool.active_line_id().is_some() {
-                tool.arrange_line.as_mut().unwrap().surface = Some(mode);
-            } else {
-                tool.object_placer.mode = mode;
-            }
-        }
-        tool.line_setting_changed();
     }
     tool.line_refresh(world, scene);
     if !ui.input(|input| input.pointer.primary_down()) {

@@ -240,8 +240,8 @@ impl CacheBadges<'_> {
                     aurora_i18n::tr!("arrange-cache-ready")
                 },
             )
-        } else if self.preparation.preparing_items().any(|id| id == item) {
-            ("clock-filled", p.amber, aurora_i18n::tr!("arrange-cache-working"))
+        } else if let Some(stage) = self.preparation.item_stage(item) {
+            ("clock-filled", p.amber, stage)
         } else if let Some(why) = self.preparation.item_problem(item) {
             let icon = if self.preparation.retry_pending(item) {
                 "clock-filled"

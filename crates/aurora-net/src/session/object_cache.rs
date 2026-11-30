@@ -35,6 +35,44 @@ const SEND_ALL_CACHEABLE: u32 = 0x1;
 /// "The cache file is empty, no need to send cache probes."
 const CACHE_EMPTY: u32 = 0x2;
 
+/// A cache miss can carry the only CREATE_SELECTED flag. Keep its original
+/// time until the simulator supplies the details for the same object revision.
+/// This is per circuit, ephemeral and never part of the disk object cache.
+#[derive(Default)]
+pub(super) struct CachedCreations(HashMap<u32, (u32, Instant)>);
+
+impl CachedCreations {
+    const MAX_AGE: Duration = Duration::from_secs(30);
+    const MAX_PENDING: usize = 256;
+
+    pub(super) fn miss(&mut self, id: u32, crc: u32, flags: u32, now: Instant) {
+        if let Some(&(previous, at)) = self.0.get(&id) {
+            if previous == crc && now.saturating_duration_since(at) <= Self::MAX_AGE {
+                return;
+            }
+            self.forget(id);
+        }
+        if crc == 0 || flags & crate::objects::FLAGS_CREATE_SELECTED == 0 {
+            return;
+        }
+        if self.0.len() >= Self::MAX_PENDING {
+            self.0.retain(|_, (_, at)| now.saturating_duration_since(*at) <= Self::MAX_AGE);
+        }
+        if self.0.len() < Self::MAX_PENDING {
+            self.0.insert(id, (crc, now));
+        }
+    }
+
+    pub(super) fn take(&mut self, id: u32, crc: u32, now: Instant) -> Option<Instant> {
+        let (expected, received) = self.0.remove(&id)?;
+        (expected == crc && now.saturating_duration_since(received) <= Self::MAX_AGE).then_some(received)
+    }
+
+    pub(super) fn forget(&mut self, id: u32) {
+        self.0.remove(&id);
+    }
+}
+
 /// A cache file that was read, on its way back to the session.
 pub(super) struct Loaded {
     sim: SocketAddr,
@@ -254,6 +292,80 @@ impl Session<'_> {
 mod tests {
     use super::super::*;
     use super::*;
+
+    #[test]
+    fn cached_creation_uses_first_time_and_rejects_reuse_expiry_and_kills() {
+        let mut pending = CachedCreations::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let flag = crate::objects::FLAGS_CREATE_SELECTED;
+        pending.miss(9, 50, flag, now);
+        pending.miss(9, 50, 0, later);
+        pending.miss(9, 50, flag, later);
+        assert_eq!(pending.take(9, 50, later), Some(now));
+        assert_eq!(pending.take(9, 50, later), None);
+        pending.miss(9, 50, flag, now);
+        assert_eq!(pending.take(9, 51, later), None);
+        pending.miss(9, 50, flag, now);
+        pending.miss(9, 51, 0, later);
+        assert_eq!(pending.take(9, 50, later), None);
+        pending.miss(9, 50, flag, now);
+        pending.forget(9);
+        assert_eq!(pending.take(9, 50, later), None);
+        pending.miss(9, 50, flag, now);
+        assert_eq!(pending.take(9, 50, later + CachedCreations::MAX_AGE), None);
+    }
+
+    #[tokio::test]
+    async fn cached_creation_miss_then_details_preserves_only_the_original_selection_evidence() {
+        use super::super::script_dialog_tests::{test_session, test_shared};
+        fn packet(message: &impl Msg) -> IncomingPacket {
+            let mut bytes = Vec::new();
+            aurora_msg::build_packet(message, 1, true, false, &[], &mut bytes);
+            parse_packet(&bytes).unwrap()
+        }
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let simulator = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = simulator.local_addr().unwrap();
+        let (events, received) = crossbeam_channel::unbounded();
+        let shared = test_shared(events);
+        let mut session = test_session(&shared, socket, HashMap::from([(addr, Sim::new(addr, 42))]), addr);
+        let mut cached = ObjectUpdateCached::default();
+        cached.object_data.push(msgs::object_update_cached::ObjectData {
+            id: 9,
+            crc: 53,
+            update_flags: crate::objects::FLAGS_CREATE_SELECTED,
+        });
+        let mut full = ObjectUpdate::default();
+        full.object_data.push(msgs::object_update::ObjectData {
+            id: 9,
+            crc: 53,
+            full_id: Uuid::new_v4(),
+            p_code: aurora_prim::params::LL_PCODE_VOLUME,
+            object_data: vec![0; 60],
+            ..Default::default()
+        });
+        let decoded = crate::objects::parse_full(&full.object_data[0]).unwrap();
+        let mut compressed = ObjectUpdateCompressed::default();
+        compressed.object_data.push(msgs::object_update_compressed::ObjectData {
+            update_flags: 0,
+            data: crate::objects::encode_compressed(&decoded),
+        });
+        for details in [packet(&full), packet(&compressed)] {
+            session.dispatch(addr, &packet(&cached)).unwrap();
+            let after_announcement = Instant::now();
+            session.dispatch(addr, &details).unwrap();
+            let update = received
+                .try_iter()
+                .find_map(|(_, ev)| match ev {
+                    NetEvent::ObjectUpdates { mut objects, .. } => objects.pop(),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(update.cached_creation_at.is_some_and(|at| at <= after_announcement));
+            assert_eq!(update.update_flags, 0);
+        }
+    }
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("aurora-objc-{}", Uuid::new_v4()))

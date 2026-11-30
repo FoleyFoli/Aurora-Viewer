@@ -20,13 +20,15 @@ const MAX_SAMPLES: usize = 256;
 const MAX_TEMPLATE_FACES: usize = 2048;
 const MAX_VISIBLE_FACES: usize = 32_768;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(125);
-const LINKSET_QUIET: Duration = Duration::from_millis(750);
+pub(crate) const LINKSET_QUIET: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PreviewInstance {
     pub entry_id: Option<Uuid>,
     pub item: Uuid,
     pub saved_local: bool,
+    /// A previous submission needs review. Show its location without rendering another asset.
+    pub review_marker: bool,
     pub position: Vec3,
     pub rotation: Quat,
     /// Multipliers on the original root axes, not dimensions in metres.
@@ -272,7 +274,7 @@ fn marker_mesh() -> (Vec<Vertex>, Vec<u16>) {
 // A returned source shows only its measured footprint while the real
 // appearance streams. The fallback remains the small root marker.
 fn marker_pose(entry: &PreviewInstance, bounds: Option<(Vec3, Vec3)>) -> Mat4 {
-    let Some((min, max)) = bounds else {
+    let Some((min, max)) = bounds.filter(|_| !entry.review_marker) else {
         return Mat4::from_translation(entry.position);
     };
     let half = (max - min) * 0.5;
@@ -417,7 +419,7 @@ impl Scene {
                 .arrange_preview
                 .templates
                 .get(&e.item)
-                .filter(|_| self.arrange_preview.wanted.contains(&e.item));
+                .filter(|_| !e.review_marker && self.arrange_preview.wanted.contains(&e.item));
             let Some(template) = t else {
                 // Use the same footprint as the drawn ring, including the root
                 // offset of an asymmetric linkset. Its center remains selectable.
@@ -542,7 +544,7 @@ impl Scene {
                     .arrange_preview
                     .templates
                     .get(&e.item)
-                    .filter(|_| self.arrange_preview.wanted.contains(&e.item));
+                    .filter(|_| !e.review_marker && self.arrange_preview.wanted.contains(&e.item));
                 let Some(t) = template else {
                     let center = e.position + Vec3::Z * 0.025;
                     return verts_in_rect(
@@ -900,7 +902,7 @@ impl Scene {
                 {
                     return false;
                 }
-                let t = p.templates.get(&entry.item);
+                let t = p.templates.get(&entry.item).filter(|_| !entry.review_marker);
                 let radius = t.map_or_else(
                     || {
                         marker_radius(
@@ -919,7 +921,9 @@ impl Scene {
                     return false;
                 }
                 planned_faces += count;
-                p.wanted.insert(entry.item);
+                if !entry.review_marker {
+                    p.wanted.insert(entry.item);
+                }
                 true
             });
             p.wanted.extend(tool.arrange_visual_seed());
@@ -969,8 +973,9 @@ impl Scene {
         let mut attempted = 0;
         // Service the confirmed live sample before a large restored draft's
         // cold entries so they cannot starve its paced capture attempts.
-        // The extra slots cover a passive reference, a publication seed and the pointer.
-        let mut priority = [None; crate::build::object_placer::MAX_CACHE_SAMPLES + 3];
+        // Passive world references stream alongside the temporary roots. Keep room
+        // for both sets, the publication seed and the pointer.
+        let mut priority = [None; 2 * crate::build::object_placer::MAX_CACHE_SAMPLES + 2];
         for id in tool.preparing_items().chain(tool.arrange_visual_seed()).chain(p.active) {
             if p.wanted.contains(&id) && !priority.contains(&Some(id)) {
                 if let Some(slot) = priority.iter_mut().find(|slot| slot.is_none()) {
@@ -1076,7 +1081,9 @@ impl Scene {
         for (index, entry) in p.scratch.iter().enumerate() {
             // The journal can be restored before the inventory arrives. Its
             // neutral marker contains no visual information about the asset.
-            let template = p.wanted.contains(&entry.item).then(|| p.templates.get_mut(&entry.item)).flatten();
+            let template = (!entry.review_marker && p.wanted.contains(&entry.item))
+                .then(|| p.templates.get_mut(&entry.item))
+                .flatten();
             let bounds = p.cold_bounds.get(&entry.item).copied().flatten();
             let radius = template.as_ref().map_or_else(|| marker_radius(bounds), |s| s.radius) * entry.scale.max_element();
             if used + template.as_ref().map_or(1, |s| s.faces.len()) > MAX_VISIBLE_FACES {
@@ -1134,7 +1141,7 @@ impl Scene {
                     });
                 }
             } else {
-                if p.wanted.contains(&entry.item) {
+                if !entry.review_marker && p.wanted.contains(&entry.item) {
                     p.visible_missing.insert(entry.item);
                 }
                 if p.marker.is_none() {
@@ -1144,7 +1151,11 @@ impl Scene {
                 if let Some(mesh) = p.marker {
                     let mut material = DrawRecord {
                         model: marker_pose(entry, bounds).to_cols_array_2d(),
-                        base_color: [0.88, 0.67, 0.27, 1.],
+                        base_color: if entry.review_marker {
+                            [1., 0.24, 0.06, 1.]
+                        } else {
+                            [0.88, 0.67, 0.27, 1.]
+                        },
                         ..Default::default()
                     };
                     material.set_ignore_object_pick(true);
@@ -1242,6 +1253,7 @@ mod tests {
         p.scratch.push(PreviewInstance {
             entry_id: Some(id),
             saved_local: true,
+            review_marker: false,
             item,
             position,
             rotation: Quat::IDENTITY,
@@ -1457,6 +1469,7 @@ mod tests {
             entry_id: None,
             item: Uuid::new_v4(),
             saved_local: true,
+            review_marker: false,
             position: Vec3::new(40., 50., 10.),
             rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
             scale: Vec3::new(2., 3., 1.),

@@ -329,7 +329,9 @@ impl Object {
                 phase: 0.0,
             },
             update_flags: u.update_flags,
-            created_selected: (u.update_flags & crate::build::FLAGS_CREATE_SELECTED != 0).then_some(received),
+            created_selected: u
+                .cached_creation_at
+                .or((u.update_flags & crate::build::FLAGS_CREATE_SELECTED != 0).then_some(received)),
             owner_id: u.owner_id,
             tree_species: u.tree_species,
             render: RenderState {
@@ -428,8 +430,11 @@ impl Object {
         if self.full_id != u.full_id {
             self.created_selected = None;
         }
-        if u.update_flags & crate::build::FLAGS_CREATE_SELECTED != 0 {
-            self.created_selected.get_or_insert(received);
+        if let Some(at) = u
+            .cached_creation_at
+            .or((u.update_flags & crate::build::FLAGS_CREATE_SELECTED != 0).then_some(received))
+        {
+            self.created_selected = Some(self.created_selected.map_or(at, |first| first.min(at)));
         }
         self.full_id = u.full_id;
         self.parent_id = u.parent_id;
@@ -2215,6 +2220,7 @@ mod tests {
             pcode,
             state: 0,
             crc: 0,
+            cached_creation_at: None,
             material: 3,
             click_action: 0,
             scale: Vec3::ONE,
@@ -2257,6 +2263,22 @@ mod tests {
         created.full_id = Uuid::new_v4();
         object.apply_full(created);
         assert_eq!(object.created_selected, None);
+    }
+
+    #[test]
+    fn placer_cache_miss_preserves_the_announcement_time_for_receipt_matching() {
+        let now = Instant::now();
+        let announced = now - std::time::Duration::from_secs(3);
+        let mut store = ObjectStore::default();
+        let mut details = update(21, aurora_prim::params::LL_PCODE_VOLUME, "");
+        details.cached_creation_at = Some(announced);
+        let idx = store.upsert_at(42, details.clone(), Some(now), now);
+        assert_eq!(store.get(idx).unwrap().created_selected, Some(announced));
+        assert_eq!(store.get(idx).unwrap().update_flags & crate::build::FLAGS_CREATE_SELECTED, 0);
+        details.cached_creation_at = None;
+        details.full_id = Uuid::new_v4();
+        store.upsert_at(42, details, Some(now), now);
+        assert_eq!(store.get(idx).unwrap().created_selected, None);
     }
 
     #[test]

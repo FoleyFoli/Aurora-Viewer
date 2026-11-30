@@ -162,7 +162,7 @@ pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
         let key = egui::Id::unique(("arrange-uncertain", world.agent_id, world.main_region, entry.id));
         let mut editor = ui.data(|d| d.get_temp::<Editor>(key)).unwrap_or_else(|| Editor::new(&entry));
         ui.label(super::model::label(&world.inventory, entry.item));
-        if let Some(result) = review(ui, p, book, &mut editor) {
+        if let Some(result) = review(ui, p, book, &mut editor, world) {
             match result {
                 Ok(()) => tool.draft_session.notice.clear(),
                 Err(error) => tool.draft_session.notice = tr!("arrange-draft-edit-error", error = error.to_string()),
@@ -182,7 +182,7 @@ fn coordinates(ui: &mut egui::Ui, pos: [f32; 3]) {
     ));
 }
 
-fn review(ui: &mut egui::Ui, p: &Palette, book: &mut DraftBook, editor: &mut Editor) -> Option<std::io::Result<()>> {
+fn review(ui: &mut egui::Ui, p: &Palette, book: &mut DraftBook, editor: &mut Editor, world: &World) -> Option<std::io::Result<()>> {
     coordinates(ui, editor.original.position);
     let birth = book.birth_contact(editor.original.id);
     if let Some(([x, y, z], floor)) = birth {
@@ -203,6 +203,11 @@ fn review(ui: &mut egui::Ui, p: &Palette, book: &mut DraftBook, editor: &mut Edi
             ));
         }
     }
+    let identified = book.identified_root(editor.original.id);
+    let present = identified.is_some_and(|id| world.objects.index_of_uuid(&id).is_some());
+    if let Some(id) = identified {
+        ui.label(tr!("arrange-live-verified-root", id = id.to_string()));
+    }
     ui.weak(tr!("arrange-draft-review-help"));
     widgets::checkbox(
         ui,
@@ -222,7 +227,7 @@ fn review(ui: &mut egui::Ui, p: &Palette, book: &mut DraftBook, editor: &mut Edi
             return Some(book.discard_uncertain(editor.original.id));
         }
         if ui
-            .add_enabled(editor.inspected, egui::Button::new(tr!("arrange-draft-object-missing")))
+            .add_enabled(editor.inspected && !present, egui::Button::new(tr!("arrange-draft-object-missing")))
             .clicked()
         {
             return Some(book.reset_unsubmitted(editor.original.id));

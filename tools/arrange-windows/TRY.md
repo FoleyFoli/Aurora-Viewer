@@ -1,8 +1,15 @@
-# Try Scene Builder 28
+# Try Scene Builder 29
 
-Run **Build Release.cmd**, launch `Viewer-28-Release\aurora-viewer.exe`, and check **About** for `scene-builder.28`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+Run **Build Release.cmd**, launch `Viewer-29-Release\aurora-viewer.exe`, and check **About** for `scene-builder.29`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
 
-## Check Build 28 on your parcel
+## Check Build 29 on your parcel
+
+1. Launch **Trace Scene Builder.cmd** after building Release. Select a cold pack with a prim linkset and a mesh. Compare time to first usable item and time until the pack is ready on the same parcel as your earlier build. Inspect the individual object names and stages in debug history.
+2. Place several local entries. Include an unscaled copy and a rescaled copy of a modifiable single prim. Use **Make Live** during pack preparation. Compare time to first world object, time to the last visible placement and time to confirmation. Check the number of real copies, their positions and their dimensions.
+3. If a placement is unconfirmed, use **Clear draft** and compare the summary with the objects you can select in the ordinary Build tool. Check for a surviving temporary object before asking the viewer to rez the same item again.
+4. In Place, Line and Brush, fold **Object options**, **Placement**, and **Transform**. Check the mode controls, switch modes and restart the viewer. Confirm your choices persist and the selected object and Make Live controls are still reachable.
+
+## Previous release regression checks
 
 1. Open a pack with a linked prim product box and a mesh rock. Let at least one object prepare. If a recoverable appearance failure occurs, leave the row alone. Watch other items advance and hover the failing row for its attempt number or final reason. An unidentified rez or a direct refusal to rez overhead has its own stop reason.
 2. Place one of the measured originals in a local draft. Quit the viewer, log in to the same account and grid, and return to the parcel. Check the original's saved LI, the placeholder size and the transition to full appearance. A link to the same original in another pack should show the same measurement. A new inventory copy has its own record.
@@ -55,7 +62,7 @@ The viewer log records total Make Live time and the confirmed object count. To c
 
 ```powershell
 $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug,aurora_viewer::scene::arrange_preview=debug'
-& '.\Viewer-28-Release\aurora-viewer.exe'
+& '.\Viewer-29-Release\aurora-viewer.exe'
 ```
 
 ## Earlier Arrange behavior

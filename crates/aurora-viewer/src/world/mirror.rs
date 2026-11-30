@@ -37,6 +37,7 @@ pub(super) fn copy_of(object: &objects::Object, full_id: Uuid, local_id: u32, pa
         pcode: object.pcode,
         state: object.state,
         crc: 0,
+        cached_creation_at: None,
         material: object.prim_material,
         click_action: 0,
         scale: object.scale,

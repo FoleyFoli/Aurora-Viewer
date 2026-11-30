@@ -92,7 +92,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// LL_PCODE_* / FLAGS_CREATE_SELECTED of object updates (llprimitive.h).
-pub const FLAGS_CREATE_SELECTED: u32 = 1 << 1;
+pub use aurora_net::objects::FLAGS_CREATE_SELECTED;
 /// REGION_FLAGS_BLOCK_TERRAFORM (llregionflags.h).
 pub const REGION_FLAGS_BLOCK_TERRAFORM: u32 = 1 << 6;
 /// MaxSelectDistance and MaxDragDistance defaults (settings.xml).
@@ -181,6 +181,10 @@ pub struct BuildSettings {
     pub(crate) arrange_line_shape: arrange_line::LineMode,
     /// Allow visible appearance samples on received terrain beneath the avatar.
     pub arrange_cache_on_surface: bool,
+    /// Disclosure preferences are shared by the Scene Builder modes.
+    pub(crate) arrange_object_options_open: bool,
+    pub(crate) arrange_placement_open: bool,
+    pub(crate) arrange_transform_open: bool,
     /// Personal compact inspector arrangement, independent of edited objects.
     pub layout: layout::Layout,
     pub transform_expanded: bool,
@@ -942,6 +946,9 @@ impl Default for BuildSettings {
             placement_examples: Default::default(),
             arrange_line_shape: arrange_line::LineMode::Straight,
             arrange_cache_on_surface: false,
+            arrange_object_options_open: false,
+            arrange_placement_open: false,
+            arrange_transform_open: true,
             layout: layout::Layout::default(),
             transform_expanded: true,
             detached: Default::default(),

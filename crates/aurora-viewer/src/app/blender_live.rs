@@ -709,6 +709,7 @@ impl App {
                 }
                 .rotate_left(4),
                 crc: 0,
+                cached_creation_at: None,
                 material: 0,
                 click_action: if rigged {
                     crate::interaction::code::IGNORE

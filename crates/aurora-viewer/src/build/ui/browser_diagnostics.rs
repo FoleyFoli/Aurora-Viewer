@@ -5,48 +5,42 @@ use std::collections::VecDeque;
 
 #[derive(Clone, Default)]
 struct History {
-    last: [String; 4],
+    last: [String; 2],
+    cache_sequence: u64,
     events: VecDeque<String>,
     open: bool,
 }
 
 pub(super) fn button(ui: &mut egui::Ui, p: &Palette, tool: &BuildTool, world: &World) {
-    if env!("AURORA_BUILD_PROFILE") == "release" {
-        return;
-    }
     let id = egui::Id::unique(("arrange-browser-diagnostics", world.agent_id, world.inventory.root));
-    let item = tool.object_placer.sources.current_item(world);
-    let appearance = item
-        .and_then(|id| {
-            tool.auto_preview_problem(id).map(str::to_owned).or_else(|| {
-                tool.auto_preparing_item(id)
-                    .then(|| tr!("arrange-appearance-streaming").to_string())
-            })
-        })
-        .unwrap_or_default();
     let mut opened = widgets::action_icon(ui, p, "bug-filled", tr!("arrange-debug-history"), true, egui::vec2(23., 22.)).clicked();
     ui.data_mut(|data| {
         let h = data.get_temp_mut_or_default::<History>(id);
-        for (i, msg) in [
-            tool.draft_session.notice.as_str(),
-            tool.preparation.notice.as_str(),
-            tool.status.as_str(),
-            appearance.as_str(),
-        ]
-        .into_iter()
-        .enumerate()
+        let trace = tool.preparation.trace();
+        if let Some((last, _)) = trace.back()
+            && h.cache_sequence != *last
         {
+            if h.cache_sequence > *last {
+                h.cache_sequence = 0;
+            }
+            h.events.extend(
+                trace
+                    .iter()
+                    .filter(|(serial, _)| *serial > h.cache_sequence)
+                    .map(|(_, line)| line.clone()),
+            );
+            h.cache_sequence = *last;
+        }
+        for (i, msg) in [tool.draft_session.notice.as_str(), tool.status.as_str()].into_iter().enumerate() {
             if h.last[i] == msg {
                 continue;
             }
             h.last[i] = msg.to_owned();
             if !msg.is_empty() {
-                if h.events.len() == 100 {
-                    h.events.pop_front();
-                }
                 h.events.push_back(format!("{}  {}", chrono::Local::now().format("%H:%M:%S"), msg));
             }
         }
+        h.events.drain(..h.events.len().saturating_sub(100));
         h.open |= opened;
         opened = h.open;
     });

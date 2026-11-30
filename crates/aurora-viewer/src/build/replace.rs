@@ -358,6 +358,7 @@ pub(crate) fn demo_update(o: &Object) -> aurora_net::objects::ObjectUpdate {
         pcode: o.pcode,
         state: o.state,
         crc: 0,
+        cached_creation_at: None,
         material: o.prim_material,
         click_action: o.click_action,
         scale: o.scale,

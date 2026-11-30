@@ -18,13 +18,27 @@ fn overhead_site(position: Vec3, draw_distance: f32, reach: Option<f32>) -> Opti
     (position.is_finite() && height >= MIN_HEIGHT).then_some(position + Vec3::Z * height)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    #[cfg(test)]
+    Manual,
+    Warm,
+    Measure,
+}
+
 struct Offer {
     agent: Uuid,
     region: RegionHandle,
     selected: Option<Uuid>,
-    automatic: bool,
+    purpose: Purpose,
     revision: u64,
     items: VecDeque<Uuid>,
+}
+
+impl Offer {
+    fn automatic(&self) -> bool {
+        matches!(self.purpose, Purpose::Warm | Purpose::Measure)
+    }
 }
 
 struct Run {
@@ -72,7 +86,7 @@ struct Automatic {
     next_poll: Option<Instant>,
     attempted: HashMap<Uuid, FailedSample>,
     blocked_site: Option<(Vec3, Instant, String)>,
-    passive: Option<Passive>,
+    passive: HashMap<Uuid, Passive>,
     paused: bool,
     on_terrain: bool,
     pack_key: Option<(Option<Uuid>, u64, u64, u64)>,
@@ -82,9 +96,9 @@ struct Automatic {
 
 #[derive(Clone, Copy)]
 struct Passive {
-    item: Uuid,
     root: Uuid,
     progress: usize,
+    started: Instant,
     until: Instant,
 }
 
@@ -97,9 +111,53 @@ pub(in crate::build) struct Preparation {
     retiring: Vec<Receipt>,
     cleanup: Option<Receipt>,
     automatic: Automatic,
+    account: Option<(Uuid, Uuid)>,
+    measurement_error: Option<(Uuid, String)>,
+    trace: VecDeque<(u64, String)>,
+    trace_sequence: u64,
 }
 
 impl Preparation {
+    fn record(&mut self, world: &World, item: Uuid, stage: &str, elapsed: Duration) {
+        let name = world.inventory.items.get(&item).map_or("", |row| row.name.as_str());
+        log::info!("Scene Builder preview {item} ({name}): {stage}, {} ms", elapsed.as_millis());
+        self.trace_sequence += 1;
+        if self.trace.len() >= 100 {
+            self.trace.pop_front();
+        }
+        self.trace.push_back((
+            self.trace_sequence,
+            format!(
+                "{}  {} · {} ({:.1} s)",
+                chrono::Local::now().format("%H:%M:%S"),
+                name,
+                stage,
+                elapsed.as_secs_f32()
+            ),
+        ));
+    }
+
+    pub(in crate::build) fn trace(&self) -> &VecDeque<(u64, String)> {
+        &self.trace
+    }
+
+    pub(in crate::build) fn item_stage(&self, item: Uuid) -> Option<&'static str> {
+        if let Some(run) = self.runs().find(|r| r.offer.items.front() == Some(&item)) {
+            return Some(match &run.stage.receipt {
+                None if run.capacity_wait.is_some() => aurora_i18n::tr!("arrange-cache-capacity"),
+                None => aurora_i18n::tr!("arrange-cache-parcel"),
+                Some(r) if r.root.is_none() => aurora_i18n::tr!("arrange-cache-identifying"),
+                Some(_) if run.offer.purpose == Purpose::Measure => aurora_i18n::tr!("arrange-cache-measuring"),
+                Some(_) => aurora_i18n::tr!("arrange-cache-appearance"),
+            });
+        }
+        self.passive_active(item).then(|| aurora_i18n::tr!("arrange-appearance-streaming"))
+    }
+
+    fn passive_active(&self, item: Uuid) -> bool {
+        self.automatic.passive.get(&item).is_some_and(|p| Instant::now() < p.until)
+    }
+
     fn runs(&self) -> impl Iterator<Item = &Run> {
         self.run.iter().chain(&self.streaming)
     }
@@ -149,9 +207,13 @@ impl Preparation {
     }
 
     pub(in crate::build) fn preparing_items(&self) -> impl Iterator<Item = Uuid> + '_ {
-        self.runs()
-            .filter_map(|r| r.offer.items.front().copied())
-            .chain(self.automatic.passive.filter(|p| Instant::now() < p.until).map(|p| p.item))
+        self.runs().filter_map(|r| r.offer.items.front().copied()).chain(
+            self.automatic
+                .passive
+                .iter()
+                .filter(|(_, p)| Instant::now() < p.until)
+                .map(|(&id, _)| id),
+        )
     }
 
     pub(in crate::build) fn item_problem(&self, item: Uuid) -> Option<&str> {
@@ -224,17 +286,20 @@ impl BuildTool {
             agent: world.agent_id,
             region,
             selected: Some(selected),
-            automatic: false,
+            purpose: Purpose::Manual,
             revision: sources.manual_revision,
             items,
         });
     }
     pub(in crate::build) fn can_prepare(&self, world: &World) -> bool {
+        !self.draft_publishing() && self.preview_lane_available(world)
+    }
+
+    fn preview_lane_available(&self, world: &World) -> bool {
         self.open
             && self.tool == Tool::ObjectPlacer
             && self.draft_context_matches(world)
             && !self.unresolved_draft_submission()
-            && !self.draft_publishing()
             && self.preparation.run.is_none()
             && self.preparation.cleanup.is_none()
             && self.object_placer.receipt.is_none()
@@ -258,7 +323,12 @@ impl BuildTool {
             && self.tool == Tool::ObjectPlacer
             && self.object_placer.sources.manual_revision == offer.revision
             && self.object_placer.sources.selected == offer.selected
-            && (!offer.automatic || (self.local_mode && !self.arrange_sample_busy() && !self.placement_group.enabled))
+            && match offer.purpose {
+                Purpose::Warm => self.local_mode && !self.arrange_sample_busy() && !self.placement_group.enabled,
+                Purpose::Measure => !self.arrange_sample_busy() && !self.placement_group.active(),
+                #[cfg(test)]
+                Purpose::Manual => true,
+            }
             && self.object_placer.sources.picker.is_none()
             && !world.rlva.has("showinv")
             && !world.rlva_drops_picks()
@@ -272,6 +342,65 @@ impl BuildTool {
             return;
         }
         self.start_preview_run(world, &BuildSettings::default(), scene, offer, Instant::now());
+    }
+
+    pub(super) fn request_publish_measurement(
+        &mut self,
+        world: &World,
+        settings: &BuildSettings,
+        scene: &Scene,
+        item: Uuid,
+        now: Instant,
+    ) -> Result<(), String> {
+        if self.preparation.measurement_error.as_ref().is_some_and(|(id, _)| *id == item) {
+            return Err(self.preparation.measurement_error.take().unwrap().1);
+        }
+        let Some(region) = world.main_region else {
+            return Err(aurora_i18n::tr!("arrange-prepare-stopped").into());
+        };
+        let Some(source) = crate::app::inventory_drag::placer_cargo(world, item).filter(|s| s.id == item) else {
+            return Err(aurora_i18n::tr!("arrange-prepare-stopped").into());
+        };
+        if let Some(failure) = self
+            .preparation
+            .automatic
+            .attempted
+            .get(&item)
+            .filter(|f| f.asset == source.asset_id && f.unresolved_birth)
+        {
+            return Err(failure.message.clone());
+        }
+        if !self.queued_publish_uses_item(item)
+            || !self.open
+            || !self.draft_context_matches(world)
+            || self.tool != Tool::ObjectPlacer
+            || self.object_placer.sources.picker.is_some()
+            || self.placement_group.active()
+            || self.arrange_sample_busy()
+            || self.unresolved_draft_submission()
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+            || !world.rlva_can_rez(None)
+            || world.rlva.camera_texture().is_some()
+        {
+            return Err(aurora_i18n::tr!("arrange-prepare-stopped").into());
+        }
+        if !self.preview_lane_available(world) {
+            return Ok(());
+        }
+        let offer = Offer {
+            agent: world.agent_id,
+            region,
+            selected: self.object_placer.sources.selected,
+            purpose: Purpose::Measure,
+            revision: self.object_placer.sources.manual_revision,
+            items: VecDeque::from([item]),
+        };
+        self.start_preview_run(world, settings, scene, offer, now);
+        if self.preparation.run.is_none() {
+            return Err(self.preparation.notice.clone());
+        }
+        Ok(())
     }
 
     fn start_preview_run(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, offer: Offer, now: Instant) {
@@ -304,8 +433,12 @@ impl BuildTool {
         #[cfg(test)]
         let total = offer.items.len();
         self.preparation.notice.clear();
+        if let Some(&item) = offer.items.front() {
+            self.preparation
+                .record(world, item, aurora_i18n::tr!("arrange-cache-parcel"), Duration::ZERO);
+        }
         self.preparation.run = Some(Run {
-            queued: if offer.automatic
+            queued: if offer.automatic()
                 && offer
                     .items
                     .front()
@@ -349,7 +482,7 @@ impl BuildTool {
             };
             receipt.cache_cleanup_until = Some(now + grace);
         }
-        if run.offer.automatic && receipt.root.is_some() {
+        if run.offer.automatic() && receipt.root.is_some() {
             self.preparation.retiring.push(receipt);
             return;
         }
@@ -385,6 +518,14 @@ impl BuildTool {
             return false;
         }
         let Some(index) = Self::preview_index(world, receipt) else {
+            if let Some(at) = receipt.removal_sent {
+                self.preparation.record(
+                    world,
+                    receipt.item,
+                    aurora_i18n::tr!("arrange-cache-removed"),
+                    now.saturating_duration_since(at),
+                );
+            }
             self.object_placer.parcel.invalidate();
             if let Some(at) = receipt.removal_sent {
                 log::info!(
@@ -430,6 +571,7 @@ impl BuildTool {
     }
     pub(crate) fn cancel_draft_preparation(&mut self, world: &World) {
         if self.preparation.offer.is_some()
+            || !self.preparation.automatic.passive.is_empty()
             || self.preparing_previews()
             || self
                 .preparation
@@ -442,6 +584,7 @@ impl BuildTool {
             self.preparation.automatic.paused = true;
         }
         self.preparation.offer = None;
+        self.preparation.automatic.passive.clear();
         self.resume_prepare_cleanup(world, Instant::now());
         let mut runs = std::mem::take(&mut self.preparation.streaming);
         runs.extend(self.preparation.run.take());
@@ -469,7 +612,14 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn reset_auto_preparation(&mut self) {
-        self.preparation.automatic = Automatic::default();
+        // A panel, region or source switch cannot prove that a submitted rez
+        // failed. Keep that original blocked until this viewer session ends.
+        let mut uncertain = std::mem::take(&mut self.preparation.automatic.attempted);
+        uncertain.retain(|_, failure| failure.unresolved_birth);
+        self.preparation.automatic = Automatic {
+            attempted: uncertain,
+            ..Default::default()
+        };
     }
 
     pub(in crate::build) fn auto_preview_problem(&self, item: Uuid) -> Option<&str> {
@@ -485,20 +635,16 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn auto_preparing(&self) -> bool {
-        self.preparation.runs().any(|run| run.offer.automatic) || !self.preparation.retiring.is_empty()
+        self.preparation.runs().any(|run| run.offer.automatic()) || !self.preparation.retiring.is_empty()
     }
 
+    #[cfg(test)]
     pub(in crate::build) fn auto_preparing_item(&self, item: Uuid) -> bool {
         self.preparation.runs().any(|run| run.offer.items.front() == Some(&item))
     }
 
     pub(in crate::build) fn passive_preview_item(&self, item: Uuid) -> bool {
-        self.preparation.run.is_none()
-            && self
-                .preparation
-                .automatic
-                .passive
-                .is_some_and(|p| p.item == item && Instant::now() < p.until)
+        self.preparation.passive_active(item)
     }
 
     fn start_missing_preview(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, now: Instant) {
@@ -536,13 +682,15 @@ impl BuildTool {
             automatic.scope = Some(scope);
             automatic.next_poll = None;
             automatic.paused = false;
-            automatic.passive = None;
+            automatic.passive.clear();
             automatic.blocked_site = None;
             if let Some(item) = scope
                 .0
                 .and_then(|row| super::super::object_placer_source::object(&world.inventory, row))
             {
-                automatic.attempted.remove(&item);
+                if !automatic.attempted.get(&item).is_some_and(|failure| failure.unresolved_birth) {
+                    automatic.attempted.remove(&item);
+                }
             }
         }
         if automatic.paused || automatic.next_poll.is_some_and(|next| now < next) {
@@ -582,12 +730,74 @@ impl BuildTool {
                 automatic.pack_queue.extend(sources.warm_candidates());
             }
         }
-        let busy = &self.preparation.streaming;
-        let retiring = &self.preparation.retiring;
+        // Refresh each already-attributed world copy independently. Streaming one
+        // linkset must not hold the next pack original out of the simulator.
+        let mut completed = Vec::new();
+        automatic.passive.retain(|item, p| {
+            if scene.has_arrange_template(*item) {
+                completed.push((*item, now.saturating_duration_since(p.started)));
+                return false;
+            }
+            if !scene.arrange_can_sample(*item) || world.objects.index_of_uuid(&p.root).is_none() {
+                return false;
+            }
+            let progress = scene.arrange_capture_progress(*item);
+            if progress > p.progress {
+                p.progress = progress;
+                p.until = now + Duration::from_secs(3);
+            }
+            true
+        });
+        for (id, elapsed) in completed {
+            self.preparation.record(world, id, aurora_i18n::tr!("arrange-cache-ready"), elapsed);
+        }
+        let mut skipped = Vec::new();
+        // Probe only a bounded set of candidates per poll, even for large packs.
+        for _ in 0..=MAX_CACHE_SAMPLES {
+            let Some(id) = self.next_missing_original(world, scene, now, &skipped) else {
+                break;
+            };
+            skipped.push(id);
+            if self.offer_existing_preview(world, scene, id, now) {
+                continue;
+            }
+            if !self.can_prepare(world) {
+                continue;
+            }
+            let automatic = &mut self.preparation.automatic;
+            if let Some((position, recheck, _)) = automatic.blocked_site.as_ref() {
+                if position.distance_squared(world.agent.position) < 1. && now < *recheck {
+                    continue;
+                }
+                automatic.blocked_site = None;
+            }
+            automatic.passive.remove(&id);
+            self.start_preview_run(
+                world,
+                settings,
+                scene,
+                Offer {
+                    agent: world.agent_id,
+                    region,
+                    selected: scope.0,
+                    purpose: Purpose::Warm,
+                    revision: scope.1,
+                    items: VecDeque::from([id]),
+                },
+                now,
+            );
+            break;
+        }
+    }
+
+    fn next_missing_original(&mut self, world: &World, scene: &Scene, now: Instant, skipped: &[Uuid]) -> Option<Uuid> {
+        let sources = &self.object_placer.sources;
+        let automatic = &mut self.preparation.automatic;
         let attempted = &automatic.attempted;
+        let active = self.preparation.run.iter().chain(&self.preparation.streaming);
         let available = |id: &Uuid| {
-            !busy.iter().any(|r| r.offer.items.front() == Some(id))
-                && !retiring.iter().any(|r| r.item == *id)
+            !active.clone().any(|r| r.offer.items.front() == Some(id))
+                && !self.preparation.retiring.iter().any(|r| r.item == *id)
                 && scene.arrange_can_sample(*id)
                 && crate::app::inventory_drag::placer_cargo(world, *id).is_some_and(|row| row.id == *id)
         };
@@ -597,110 +807,91 @@ impl BuildTool {
                     .get(id)
                     .is_none_or(|failure| world.inventory.items[id].asset_id != failure.asset)
         };
-        let selected_item = sources.current_item(world);
-        let mut item = selected_item
+        let next = |id: &Uuid| !skipped.contains(id) && automatic.passive.get(id).is_none_or(|p| now >= p.until);
+        let selected = sources.current_item(world);
+        if let Some(id) = selected
             .into_iter()
             .chain(scene.arrange_missing_preview_items(world))
-            .find(&first_pass);
+            .find(|id| next(id) && first_pass(id))
+        {
+            return Some(id);
+        }
         let pack_room = || scene.arrange_pack_has_room(sources);
-        if item.is_none() && !automatic.pack_queue.is_empty() && pack_room() {
-            while let Some(id) = automatic.pack_queue.front().copied() {
-                if first_pass(&id) {
-                    item = Some(id);
-                    break;
+        if !automatic.pack_queue.is_empty() && pack_room() {
+            // Keep passively streaming originals in the one-shot pack queue until
+            // resident, or until their stalled capture can use a temporary sample.
+            for _ in 0..automatic.pack_queue.len() {
+                let id = *automatic.pack_queue.front()?;
+                if !first_pass(&id) {
+                    automatic.pack_queue.pop_front();
+                } else if next(&id) {
+                    return Some(id);
+                } else {
+                    automatic.pack_queue.rotate_left(1);
                 }
-                automatic.pack_queue.pop_front();
             }
         }
-        // A failed sibling may already have left the one-shot pack queue.
-        // Visit due retries after untouched entries, even with a different
-        // sibling selected. Choosing another pack cannot resurrect a stale job.
-        if item.is_none() {
-            item = attempted
-                .iter()
-                .filter_map(|(id, failure)| Some((failure.retry_at?, *id)))
-                .filter(|(at, id)| {
-                    *at <= now
-                        && available(id)
-                        && (selected_item == Some(*id)
-                            || scene.arrange_missing_preview_items(world).any(|missing| missing == *id)
-                            || sources.pack_contains_original(id) && pack_room())
-                })
-                .min()
-                .map(|(_, id)| id);
-        }
-        let Some(id) = item else {
-            self.preparation.automatic.passive = None;
-            return;
-        };
-        // Capture an already attributed world copy even while flying or on a
-        // no-build parcel. Looking for a sampling site is only necessary for rez.
+        attempted
+            .iter()
+            .filter_map(|(id, f)| Some((f.retry_at?, *id)))
+            .filter(|(at, id)| {
+                *at <= now
+                    && next(id)
+                    && available(id)
+                    && (selected == Some(*id)
+                        || scene.arrange_missing_preview_items(world).any(|missing| missing == *id)
+                        || sources.pack_contains_original(id) && pack_room())
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    fn offer_existing_preview(&mut self, world: &World, scene: &Scene, item: Uuid, now: Instant) -> bool {
         if self
-            .arrange_visual_source(world, id)
+            .arrange_visual_source(world, item)
             .is_none_or(|(root, _)| world.objects.index_of_uuid(&root).is_none())
         {
-            self.restore_loaded_published_reference(world, id);
+            self.restore_loaded_published_reference(world, item);
         }
-        if let Some((root, _)) = self.arrange_visual_source(world, id)
-            && world.objects.index_of_uuid(&root).is_some()
-        {
-            if let Some(reason) = scene.arrange_sample_problem(world, root)
-                && let Some(row) = world.inventory.items.get(&id)
-            {
-                let automatic = &mut self.preparation.automatic;
-                automatic.attempted.insert(
-                    id,
-                    FailedSample {
-                        asset: row.asset_id,
-                        attempts: 1,
-                        unresolved_birth: false,
-                        retry_at: None,
-                        message: reason.into(),
-                    },
-                );
-                automatic.passive = None;
-                return;
-            }
-            let progress = scene.arrange_capture_progress(id);
-            let passive = &mut self.preparation.automatic.passive;
-            if passive.is_none_or(|p| p.item != id || p.root != root || p.progress < progress) {
-                *passive = Some(Passive {
-                    item: id,
+        let Some((root, _)) = self
+            .arrange_visual_source(world, item)
+            .filter(|(root, _)| world.objects.index_of_uuid(root).is_some())
+        else {
+            return false;
+        };
+        if let Some(reason) = scene.arrange_sample_problem(world, root) {
+            self.preparation.automatic.attempted.insert(
+                item,
+                FailedSample {
+                    asset: world.inventory.items[&item].asset_id,
+                    attempts: 1,
+                    unresolved_birth: false,
+                    retry_at: None,
+                    message: reason.into(),
+                },
+            );
+            self.preparation.automatic.passive.remove(&item);
+            self.preparation.record(world, item, reason, Duration::ZERO);
+            return true;
+        }
+        let passive = &mut self.preparation.automatic.passive;
+        if let Some(p) = passive.get(&item).filter(|p| p.root == root) {
+            return now < p.until;
+        }
+        if passive.len() < MAX_CACHE_SAMPLES || passive.contains_key(&item) {
+            passive.insert(
+                item,
+                Passive {
                     root,
-                    progress,
+                    progress: scene.arrange_capture_progress(item),
+                    started: now,
                     until: now + Duration::from_secs(3),
-                });
-            }
-            if passive.is_some_and(|p| now < p.until) {
-                return;
-            }
-        } else {
-            self.preparation.automatic.passive = None;
+                },
+            );
+            self.preparation
+                .record(world, item, aurora_i18n::tr!("arrange-appearance-streaming"), Duration::ZERO);
         }
-        if !self.can_prepare(world) {
-            return;
-        }
-        let automatic = &mut self.preparation.automatic;
-        if let Some((position, recheck, _)) = automatic.blocked_site.as_ref() {
-            if position.distance_squared(world.agent.position) < 1. && now < *recheck {
-                return;
-            }
-            automatic.blocked_site = None;
-        }
-        self.start_preview_run(
-            world,
-            settings,
-            scene,
-            Offer {
-                agent: world.agent_id,
-                region,
-                selected: scope.0,
-                automatic: true,
-                revision: scope.1,
-                items: VecDeque::from([id]),
-            },
-            now,
-        );
+        true
     }
 
     fn stop_preview_run(&mut self, run: &mut Run, world: &World, now: Instant, mut end: SampleEnd, mut reason: String) {
@@ -708,7 +899,15 @@ impl BuildTool {
             end = SampleEnd::Unconfirmed;
             reason = aurora_i18n::tr!("arrange-cache-birth-unconfirmed").into();
         }
-        if run.offer.automatic
+        if run.offer.purpose == Purpose::Measure
+            && let Some(&item) = run.offer.items.front()
+            && self.queued_publish_uses_item(item)
+        {
+            self.preparation.measurement_error = Some((item, reason.clone()));
+        }
+        if run.offer.automatic()
+            && run.offer.agent == world.agent_id
+            && (run.offer.purpose != Purpose::Measure || matches!(end, SampleEnd::Unconfirmed))
             && !matches!(end, SampleEnd::Interrupted)
             && let Some(&id) = run.offer.items.front()
             && let Some(row) = world.inventory.items.get(&id)
@@ -748,20 +947,40 @@ impl BuildTool {
                 },
             );
         }
+        if let Some(&item) = run.offer.items.front() {
+            if let Some(receipt) = run.stage.receipt.as_ref().filter(|r| r.root.is_none()) {
+                let full = receipt
+                    .queried
+                    .iter()
+                    .filter(|id| self.props.get(id).is_some_and(|p| p.full))
+                    .count();
+                log::info!(
+                    "Scene Builder preview {item}: {} unresolved candidate(s), {full} with full properties, disputed {}",
+                    receipt.queried.len(),
+                    receipt.disputed
+                );
+            }
+            self.preparation
+                .record(world, item, &reason, now.saturating_duration_since(run.admitted));
+        }
         self.retire_prepare_sample(run, world, now);
         self.preparation.automatic.next_poll = None;
         self.preparation.notice = reason;
     }
 
     pub(in crate::build) fn advance_preparation(&mut self, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) {
+        let account = (world.agent_id, world.inventory.root);
+        if !account.0.is_nil() && !account.1.is_nil() && self.preparation.account != Some(account) {
+            self.preparation.account = Some(account);
+            self.preparation.automatic = Automatic::default();
+            self.preparation.measurement_error = None;
+            self.preparation.trace.clear();
+        }
         self.resume_prepare_cleanup(world, now);
         if self.preparation.offer.as_ref().is_some_and(|o| !self.current_offer(world, o)) {
             self.preparation.offer = None;
         }
-        if self.preparation.run.is_none()
-            && self.preparation.streaming.len() + self.preparation.retiring.len() < MAX_CACHE_SAMPLES
-            && let Some(scene) = scene
-        {
+        if let Some(scene) = scene {
             self.start_missing_preview(world, s, scene, now);
         }
         // Only one unidentified birth is allowed. A verified root can wait
@@ -775,7 +994,7 @@ impl BuildTool {
         if let Some(run) = self.preparation.run.take()
             && let Some(run) = self.advance_cache_run(run, world, s, scene, now)
         {
-            if run.offer.automatic
+            if run.offer.automatic()
                 && run
                     .stage
                     .receipt
@@ -795,11 +1014,18 @@ impl BuildTool {
     }
 
     fn advance_cache_run(&mut self, mut run: Run, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) -> Option<Run> {
-        if self.draft_publishing() && run.offer.automatic && run.stage.receipt.is_none() && run.removed.is_none() {
+        if self.draft_publishing()
+            && run.offer.automatic()
+            && run.offer.purpose != Purpose::Measure
+            && run.stage.receipt.is_none()
+            && run.removed.is_none()
+        {
             // An unsent warmup has no simulator work to reconcile.
+            self.preparation.automatic.pack_key = None;
             return None;
         }
         let valid = !run.interrupted
+            && (run.offer.purpose != Purpose::Measure || run.offer.items.front().is_some_and(|id| self.queued_publish_uses_item(*id)))
             && s.arrange_cache_on_surface == run.on_terrain
             && self.current_offer(world, &run.offer)
             && scene.is_some()
@@ -819,7 +1045,7 @@ impl BuildTool {
                 .is_some_and(|receipt| receipt.root.is_none() && receipt.disputed)
             {
                 (SampleEnd::Unconfirmed, aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
-            } else if run.offer.automatic && !run.interrupted && now >= run.deadline && self.current_offer(world, &run.offer) {
+            } else if run.offer.automatic() && !run.interrupted && now >= run.deadline && self.current_offer(world, &run.offer) {
                 match &run.stage.receipt {
                     None => (SampleEnd::Retryable, aurora_i18n::tr!("arrange-cache-preflight-timeout")),
                     Some(r) if r.root.is_some() && !r.disputed && !r.cancelled => {
@@ -856,7 +1082,7 @@ impl BuildTool {
         run.next = now + Duration::from_millis(40);
         // A different legitimate placement or the eyedropper may have supplied
         // the appearance since confirmation. Skip it without a world command.
-        if run.stage.receipt.is_none() {
+        if run.offer.purpose != Purpose::Measure && run.stage.receipt.is_none() {
             while run.offer.items.front().is_some_and(|id| scene.has_arrange_template(*id)) {
                 if let Some(id) = run.offer.items.pop_front() {
                     self.preparation.automatic.attempted.remove(&id);
@@ -883,8 +1109,13 @@ impl BuildTool {
         if run.stage.sources.selected != Some(id) {
             run.stage.select_account(world.agent_id);
             run.stage.sources.select(&world.inventory, id);
-            run.stage.max_li = self.object_placer.max_li;
-            run.stage.allow_unmeasured = self.object_placer.allow_unmeasured;
+            let policy = if run.offer.purpose == Purpose::Measure {
+                self.queued_measurement_policy(id)
+            } else {
+                None
+            };
+            (run.stage.max_li, run.stage.allow_unmeasured) =
+                policy.unwrap_or((self.object_placer.max_li, self.object_placer.allow_unmeasured));
             if let Some(s) = self.object_placer.samples.get(&id) {
                 run.stage.samples.insert(id, s.clone());
             }
@@ -892,6 +1123,7 @@ impl BuildTool {
         std::mem::swap(&mut self.object_placer.parcel, &mut run.stage.parcel);
         std::mem::swap(&mut self.object_placer, &mut run.stage);
         let started = self.object_placer.receipt.is_some();
+        let foreground_status = std::mem::take(&mut self.status);
         let mut stop = false;
         let mut end = SampleEnd::Terminal;
         let mut reason = None;
@@ -945,7 +1177,7 @@ impl BuildTool {
             }
             if self.object_placer.parcel.build_right(world, now) == crate::world::land::BuildRight::Denied {
                 let message = aurora_i18n::tr!("arrange-auto-denied").to_owned();
-                if run.offer.automatic {
+                if run.offer.automatic() {
                     end = SampleEnd::Interrupted;
                     self.preparation.automatic.blocked_site = Some((world.agent.position, now + Duration::from_secs(30), message.clone()));
                 }
@@ -966,6 +1198,7 @@ impl BuildTool {
                 {
                     std::mem::swap(&mut self.object_placer, &mut run.stage);
                     std::mem::swap(&mut self.object_placer.parcel, &mut run.stage.parcel);
+                    self.status = foreground_status;
                     if run.capacity_wait.is_none() {
                         log::debug!("Scene Builder preview {id}: waiting for earlier samples to confirm LI or release parcel capacity");
                         run.capacity_wait = Some(now);
@@ -1003,10 +1236,17 @@ impl BuildTool {
                     reason = Some(self.status.clone());
                 }
                 if !stop {
+                    self.preparation.record(
+                        world,
+                        id,
+                        aurora_i18n::tr!("arrange-cache-identifying"),
+                        now.saturating_duration_since(run.admitted),
+                    );
                     run.deadline = now + Duration::from_secs(45);
                 }
             }
         }
+        self.status = foreground_status;
         std::mem::swap(&mut self.object_placer, &mut run.stage);
         std::mem::swap(&mut self.object_placer.parcel, &mut run.stage.parcel);
         if run
@@ -1015,9 +1255,22 @@ impl BuildTool {
             .as_ref()
             .is_some_and(|r| r.root.is_some() && !r.cancelled && !r.disputed)
         {
-            run.identity_ready.get_or_insert(now);
+            if run.identity_ready.is_none() {
+                run.identity_ready = Some(now);
+                self.preparation.record(
+                    world,
+                    id,
+                    if run.offer.purpose == Purpose::Measure {
+                        aurora_i18n::tr!("arrange-cache-measuring")
+                    } else {
+                        aurora_i18n::tr!("arrange-cache-appearance")
+                    },
+                    now.saturating_duration_since(run.admitted),
+                );
+            }
         }
-        if let Some(receipt) = run.stage.receipt.as_ref()
+        if run.offer.purpose != Purpose::Measure
+            && let Some(receipt) = run.stage.receipt.as_ref()
             && !receipt.cancelled
             && !receipt.disputed
             && let Some(problem) = receipt.root.and_then(|root| scene.arrange_sample_problem(world, root))
@@ -1030,14 +1283,30 @@ impl BuildTool {
             self.stop_preview_run(&mut run, world, now, end, reason);
             return None;
         }
-        if run.offer.automatic
+        if run.offer.automatic()
             && self.draft_publishing()
             && let Some(r) = run.stage.receipt.as_ref().filter(|r| r.root.is_some())
-            && !scene.has_arrange_template(id)
+            && (run.offer.purpose == Purpose::Measure || !scene.has_arrange_template(id))
         {
             let needed = *run.publishing_item.get_or_insert_with(|| self.queued_publish_uses_item(id));
-            if !needed || r.confirmed_cost.is_some() {
+            // Allow late link members to arrive before a resize decision. The
+            // source dimensions come from verified properties; no image is required.
+            let membership_wait = run.offer.purpose == Purpose::Measure
+                && run
+                    .identity_ready
+                    .is_some_and(|since| now.saturating_duration_since(since) < crate::scene::arrange_preview::LINKSET_QUIET);
+            if !membership_wait && (run.offer.purpose == Purpose::Measure || !needed || r.confirmed_cost.is_some()) {
                 let elapsed = now.saturating_duration_since(r.started);
+                if run.offer.purpose == Purpose::Measure && run.stage.draft_scale_class(world, id) == PlacementScale::Waiting {
+                    self.stop_preview_run(
+                        &mut run,
+                        world,
+                        now,
+                        SampleEnd::Terminal,
+                        aurora_i18n::tr!("arrange-live-measure-unavailable").into(),
+                    );
+                    return None;
+                }
                 // Publish only needs the original-size quote; leave uncaptured
                 // appearances in the pack queue to finish after publication.
                 run.stage.remember_draft_scale(world, id);
@@ -1048,12 +1317,15 @@ impl BuildTool {
                     "Scene Builder cache {id}: yielded verified sample to Make Live after {} ms",
                     elapsed.as_millis()
                 );
+                self.preparation
+                    .record(world, id, aurora_i18n::tr!("arrange-cache-yielded"), elapsed);
                 self.preparation.automatic.pack_key = None;
                 self.retire_prepare_sample(&mut run, world, now);
                 return None;
             }
         }
-        if let Some(receipt) = run.stage.receipt.as_ref()
+        if run.offer.purpose != Purpose::Measure
+            && let Some(receipt) = run.stage.receipt.as_ref()
             && receipt.root.is_some()
             && scene.has_arrange_template(id)
         {
@@ -1073,7 +1345,7 @@ impl BuildTool {
                 now
             });
             if receipt.confirmed_cost.is_none()
-                && (!run.offer.automatic || now.saturating_duration_since(ready) < Duration::from_millis(80))
+                && (!run.offer.automatic() || now.saturating_duration_since(ready) < Duration::from_millis(80))
             {
                 return Some(run);
             }
@@ -1093,8 +1365,14 @@ impl BuildTool {
                 self.object_placer.samples.insert(id, s);
             }
             self.preparation.automatic.attempted.remove(&id);
+            self.preparation.record(
+                world,
+                id,
+                aurora_i18n::tr!("arrange-cache-ready"),
+                now.saturating_duration_since(run.admitted),
+            );
             self.retire_prepare_sample(&mut run, world, now);
-            if run.offer.automatic {
+            if run.offer.automatic() {
                 return None;
             }
             run.offer.items.pop_front();
