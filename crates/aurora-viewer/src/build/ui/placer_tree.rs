@@ -9,6 +9,9 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+#[path = "browser_commands.rs"]
+mod browser_commands;
+
 #[derive(Clone, Copy)]
 struct Row {
     id: Uuid,
@@ -29,9 +32,44 @@ pub(super) struct State {
     source_row: Option<Uuid>,
     inventory_root: Option<Uuid>,
     reveal: bool,
+    pub(super) query: String,
+    pub(super) collapsed: bool,
+    pub(super) show_hidden: bool,
+    removal: Option<(browser_commands::Removal, bool)>,
+}
+
+fn unavailable_link(inv: &Inventory, row: Uuid) -> bool {
+    inv.items.get(&row).is_some_and(|i| {
+        i.asset_type == 24
+            && matches!(i.inv_type, 6 | 17)
+            && !crate::world::inventory::actions::library(inv, row)
+            && !inv.in_folder_type(row, 14)
+            && crate::world::inventory::actions::original(inv, row).is_none()
+    })
+}
+
+fn browser_entries(inv: &Inventory, folder: Uuid, inline: bool) -> Vec<Uuid> {
+    let mut rows = model::entries(inv, folder);
+    if inline && let Some(f) = inv.folders.get(&folder) {
+        let before = rows.len();
+        rows.extend(
+            f.items
+                .iter()
+                .copied()
+                .filter(|r| crate::world::inventory::actions::parent(inv, *r) == Some(folder) && unavailable_link(inv, *r)),
+        );
+        if rows.len() != before {
+            rows.sort_by_cached_key(|r| (!inv.folders.contains_key(r), model::label(inv, *r).to_lowercase(), *r));
+        }
+    }
+    rows
 }
 
 impl State {
+    pub(super) fn invalidate(&mut self) {
+        self.generation = None;
+    }
+
     fn toggle(&mut self, id: Uuid) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
@@ -64,11 +102,11 @@ impl State {
         });
         s.picker_item = draft;
         if self.draft != draft {
-            self.reveal = draft.is_some();
+            self.reveal = draft.is_some() && !inline;
             self.draft = draft;
             let mut at = draft.and_then(|id| crate::world::inventory::actions::parent(inv, id));
             let mut visited = HashSet::new();
-            while let Some(id) = at.filter(|id| visited.insert(*id)) {
+            while let Some(id) = at.filter(|id| !inline && visited.insert(*id)) {
                 if self.expanded.insert(id) {
                     self.generation = None;
                 }
@@ -83,6 +121,31 @@ impl State {
             return;
         }
         self.rows.clear();
+        if inline && !self.query.trim().is_empty() {
+            let root = inv.root;
+            crate::world::inventory::actions::request_tree(inv, root);
+            let term = self.query.trim().to_lowercase();
+            self.rows.extend(
+                inv.items
+                    .keys()
+                    .chain(inv.folders.keys())
+                    .copied()
+                    .filter(|row| model::label(inv, *row).to_lowercase().contains(&term))
+                    .filter(|row| crate::world::inventory::actions::under(inv, *row, root))
+                    .filter(|row| self.show_hidden || !s.browser.hidden(inv, *row))
+                    .filter(|row| model::object(inv, *row).is_some() || model::selectable_folder(inv, *row) || unavailable_link(inv, *row))
+                    .map(|id| Row {
+                        id,
+                        depth: 0,
+                        folder: inv.folders.contains_key(&id),
+                        children: false,
+                    }),
+            );
+            self.rows
+                .sort_by_cached_key(|row| (model::label(inv, row.id).to_lowercase(), row.id));
+            self.generation = Some(inv.generation);
+            return;
+        }
         self.next_read = None;
         let mut visited = HashSet::new();
         let mut next = Vec::new();
@@ -93,7 +156,7 @@ impl State {
             next.push((id, 0));
         }
         while let Some((id, depth)) = next.pop() {
-            if !visited.insert(id) {
+            if !visited.insert(id) || (inline && !self.show_hidden && s.browser.directly_hidden(id)) {
                 continue;
             }
             let folder = inv.folders.contains_key(&id);
@@ -118,7 +181,7 @@ impl State {
                     self.next_read = Some(now + Duration::from_secs(1));
                 }
                 next.extend(
-                    model::entries(inv, id)
+                    browser_entries(inv, id, inline)
                         .into_iter()
                         .rev()
                         .filter(|id| Some(*id) != root)
@@ -167,6 +230,7 @@ fn tree_row(
     selected: bool,
     eligible: bool,
     active: bool,
+    hidden: bool,
     opened: bool,
     icon: (&str, egui::Color32),
 ) -> RowResponse {
@@ -179,7 +243,11 @@ fn tree_row(
         egui::pos2(if row.children { caret_rect.right() } else { rect.left() }, rect.top()),
         rect.max,
     );
-    let row_resp = ui.interact(body_rect, ui.make_persistent_id(("pack-row", row.id)), egui::Sense::click());
+    let row_resp = ui.interact(
+        body_rect,
+        ui.make_persistent_id(("pack-row", row.id)),
+        egui::Sense::click_and_drag(),
+    );
     row_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, ui.is_enabled(), selected, label));
     let bg = if selected {
         Some(p.violet.gamma_multiply(0.32))
@@ -219,15 +287,13 @@ fn tree_row(
             .max_rect(right)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    name.add(
-        egui::Label::new(
-            egui::RichText::new(label.replace(['\r', '\n'], " "))
-                .font(tree::font())
-                .color(if active { p.amber } else { p.ink }),
-        )
-        .truncate()
-        .sense(egui::Sense::hover()),
-    );
+    let text = egui::RichText::new(label.replace(['\r', '\n'], " ")).font(tree::font());
+    let text = if hidden {
+        text.strikethrough().color(p.muted)
+    } else {
+        text.color(if active { p.amber } else { p.ink })
+    };
+    name.add(egui::Label::new(text).truncate().sense(egui::Sense::hover()));
     let open_folder = row.folder && row.children && row_resp.double_clicked();
     #[cfg(test)]
     ui.ctx()
@@ -268,7 +334,7 @@ pub(super) fn show(
     tree::frame(ui, p, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
-            .id_salt("pack-tree-scroll")
+            .id_salt(("pack-tree-scroll", inline, inline && !state.query.is_empty()))
             .auto_shrink([false, false])
             .max_height(ui.available_height().max(1.0))
             .min_scrolled_height(ui.available_height().max(1.0))
@@ -282,7 +348,8 @@ pub(super) fn show(
                     ui.scroll_to_rect(r, None);
                     state.reveal = false;
                 }
-                for &row in &state.rows[range] {
+                for index in range {
+                    let row = state.rows[index];
                     let opened = state.expanded.contains(&row.id);
                     let icon = super::placer::pack_entry_icon(inv, Some(row.id), opened, p);
                     let label = if inline && row.id == inv.root {
@@ -291,6 +358,14 @@ pub(super) fn show(
                         aurora_i18n::tr!("placer-packs")
                     } else {
                         model::label(inv, row.id)
+                    };
+                    let decorated;
+                    let label = if inline && !state.query.trim().is_empty() {
+                        let parent = crate::world::inventory::actions::parent(inv, row.id).unwrap_or(inv.root);
+                        decorated = format!("{}  ·  {}", label, crate::ui::inventory::inventory_path(inv, parent));
+                        &decorated
+                    } else {
+                        label
                     };
                     let selected = Some(row.id) == if inline { source_row } else { draft };
                     let eligible = inline && folder_source && s.eligible_inline_row(inv, row.id);
@@ -302,6 +377,7 @@ pub(super) fn show(
                         selected,
                         eligible,
                         inline && active == Some(row.id),
+                        inline && s.browser.hidden(inv, row.id),
                         opened,
                         icon,
                     );
@@ -313,7 +389,10 @@ pub(super) fn show(
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if inline && result.body.clicked() && !s.pending() {
+                    if inline {
+                        state.row_commands(&result.body, inv, s, row.id, requests);
+                    }
+                    if inline && result.body.clicked() && !s.pending() && !s.browser.hidden(inv, row.id) {
                         activate = Some(row.id);
                     }
                     if Some(row.id) == draft {
@@ -327,12 +406,14 @@ pub(super) fn show(
                         disclosure = Some(row.id);
                         bg.request_focus();
                     }
-                    if result.body.secondary_clicked() && (!inline || crate::build::pack_edit::row_destination(inv, row.id).is_some()) {
+                    if result.body.secondary_clicked() && !inline {
                         menu = result.body.interact_pointer_pos().map(|anchor| (row.id, anchor));
                     }
                     if ui.rect_contains_pointer(result.rect) {
                         hovered_row = true;
-                        if !inline || crate::build::pack_edit::row_destination(inv, row.id).is_some() {
+                        if inline && egui::DragAndDrop::payload::<browser_commands::DragRow>(ui.ctx()).is_some() {
+                            dropped = browser_commands::drop_row(ui, p, result.rect, inv, row.id, writable);
+                        } else if !inline || model::pack_folder(inv, row.id) {
                             dropped =
                                 super::placer::dropped_pack_entries(ui, p, result.rect, inv, destination(inv, Some(row.id)), writable);
                         }
@@ -378,7 +459,8 @@ pub(super) fn show(
             s.picker_item = None;
             bg.request_focus();
         }
-        if bg.secondary_clicked()
+        if !inline
+            && bg.secondary_clicked()
             && let (Some(root), Some(anchor)) = (state.root, bg.interact_pointer_pos())
         {
             s.picker_item = Some(root);
@@ -396,6 +478,12 @@ pub(super) fn show(
         s.queue(edit);
     }
     if bg.has_focus() && !s.creating && !s.pending() {
+        if inline && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            if let Some(row) = s.picker_item {
+                state.ask_remove(inv, s, row);
+            }
+            return;
+        }
         if let Some(item) = s.picker_item.or(state.root)
             && crate::build::pack_edit::row_destination(inv, item).is_some()
             && let Some(command) = crate::ui::inventory::pack_commands::shortcut(ui)
@@ -427,10 +515,10 @@ pub(super) fn show(
                     s.picker_item = Some(parent);
                 }
             } else if key(egui::Key::Enter) {
-                if inline {
+                if inline && !s.browser.hidden(inv, row.id) {
                     s.select_inline(inv, row.id);
                     s.picker_item = Some(row.id);
-                } else {
+                } else if !inline {
                     s.confirm_pack_row(inv, row.id);
                 }
             }

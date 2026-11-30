@@ -358,7 +358,16 @@ fn object_menu(ui: &mut Builder, f: &Facts, key: ObjKey, id: Uuid, offset: Vec3,
     ui.item_if("shopping-cart-filled", aurora_i18n::tr!("common-buy"), o.buy, CtxAction::Buy(id));
     save_as_submenu(ui, id);
     ui.separator();
-    ui.item_if("trash-filled", aurora_i18n::tr!("common-delete"), o.delete, CtxAction::Delete(id));
+    if let Some((scope, enabled)) = &f.arrange_delete {
+        ui.item_if(
+            "trash-filled",
+            &aurora_i18n::tr!("arrange-menu-delete", count = scope.live.len()),
+            *enabled,
+            CtxAction::ArrangeDeleteSelection(scope.clone()),
+        );
+    } else {
+        ui.item_if("trash-filled", aurora_i18n::tr!("common-delete"), o.delete, CtxAction::Delete(id));
+    }
     ui.separator();
     // Avatar.ResetSkeleton, shown for an animated object (its skeleton)
     if let Some(skeleton) = o.animesh {
@@ -1977,6 +1986,37 @@ mod tests {
             out.push(e);
         }
         out
+    }
+
+    #[test]
+    fn arrange_live_menu_retains_every_native_command_and_scopes_only_delete() {
+        let mut facts = Facts::default();
+        facts.object.delete = true;
+        let entries = |facts: &Facts| rows(world_menu(&object_target(), facts, Vec3::ZERO));
+        let normal = entries(&facts);
+        let mut scope = crate::build::object_placer::ArrangeMenuSelection::default();
+        scope.live = vec![ID, Uuid::from_u128(10)];
+        for allowed in [true, false] {
+            facts.arrange_delete = Some((scope.clone(), allowed));
+            let grouped = entries(&facts);
+            assert_eq!(grouped.len(), normal.len());
+            for (a, b) in normal.iter().zip(&grouped) {
+                if matches!(a.kind, Kind::Action(CtxAction::Delete(_))) {
+                    assert!(matches!(&b.kind,Kind::Action(CtxAction::ArrangeDeleteSelection(s)) if s==&scope));
+                    assert_eq!(b.enabled, allowed);
+                    assert_eq!(b.label, aurora_i18n::tr!("arrange-menu-delete", count = 2));
+                } else {
+                    assert_eq!(a.label, b.label);
+                    assert_eq!(a.enabled, b.enabled);
+                }
+            }
+            assert!(
+                grouped
+                    .iter()
+                    .any(|e| matches!(e.kind, Kind::Action(CtxAction::ArrangeDeleteSelection(_))))
+            );
+            assert!(grouped.iter().any(|e| matches!(e.kind,Kind::Action(CtxAction::Edit(id)) if id==ID)));
+        }
     }
 
     fn row(entries: Vec<Entry>, key: &'static str) -> Entry {

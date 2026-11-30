@@ -1,7 +1,7 @@
 //! The Select, Place, Line and Brush controls occupy the same row in the Build floater.
 use super::{BuildTool, Palette, Unit, World, precision, widgets};
 use crate::build::{
-    arrange_line::{Draft, LineMode, MAX_ROOTS},
+    arrange_line::{LineMode, MAX_ROOTS},
     placer_surface::SurfaceMode,
 };
 use crate::scene::Scene;
@@ -36,7 +36,22 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
             !ongoing && can_switch && (inventory || tool.draft_book.as_ref().is_some_and(|b| b.brush_entries().next().is_some())),
         ),
     ];
-    if widgets::segmented(ui, p, &mut chosen, &options) {
+    let changed = if tool.local_mode {
+        ui.horizontal(|ui| {
+            let changed = widgets::segmented(ui, p, &mut chosen, &options);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
+                    tool.arrange_sample_cancel();
+                    tool.enter_arrange_select(world);
+                }
+            });
+            changed
+        })
+        .inner
+    } else {
+        widgets::segmented(ui, p, &mut chosen, &options)
+    };
+    if changed {
         if chosen == 0 {
             tool.enter_arrange_select(world);
             return;
@@ -60,25 +75,6 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
     }
 }
 
-fn line_hint(d: &Draft) -> &'static str {
-    if d.mode == LineMode::Legacy {
-        return tr!("arrange-saved-line-help");
-    }
-    if !d.drawing {
-        return tr!("arrange-line-edit-hint");
-    }
-    match (d.mode, d.points.len()) {
-        (_, 0) => tr!("arrange-line-start-hint"),
-        (LineMode::Straight, _) => tr!("arrange-line-end-hint"),
-        (LineMode::Complex, 1) => tr!("arrange-line-first-handle-hint"),
-        (LineMode::Complex, 2) => tr!("arrange-line-second-handle-hint"),
-        (LineMode::Complex, _) => tr!("arrange-line-end-hint"),
-        (LineMode::Continuous, n) if n >= 3 && n % 2 == 1 => tr!("arrange-line-next-handle-hint"),
-        (_, n) if n % 2 == 1 => tr!("arrange-line-bend-hint"),
-        _ => tr!("arrange-line-deadzone-hint"),
-    }
-}
-
 fn mode_picker(ui: &mut egui::Ui, tool: &mut BuildTool, world: &World, inventory: bool) {
     let current = tool.arrange_line.as_ref().unwrap().mode;
     ui.add_enabled_ui(inventory, |ui| {
@@ -91,7 +87,10 @@ fn mode_picker(ui: &mut egui::Ui, tool: &mut BuildTool, world: &World, inventory
             ] {
                 if ui
                     .selectable_label(current == mode, name)
-                    .on_hover_text(tr!("arrange-line-mode-help"))
+                    .on_hover_ui(|ui| {
+                        ui.label(tr!("arrange-line-mode-help"));
+                        ui.label(tr!("arrange-line-camera-hint"));
+                    })
                     .clicked()
                     && current != mode
                 {
@@ -207,8 +206,8 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     } else {
         ui.horizontal_wrapped(|ui| {
             widgets::checkbox(ui, p, &mut d.snap_lines, tr!("arrange-line-snap-paths")).on_hover_text(tr!("arrange-line-snap-paths-help"));
-            widgets::checkbox(ui, p, &mut d.snap_right_angle, tr!("arrange-line-snap-angle"))
-                .on_hover_text(tr!("arrange-line-snap-angle-help"));
+            widgets::checkbox(ui, p, &mut d.snap_right_angle, tr!("arrange-line-angle-assist"))
+                .on_hover_text(tr!("arrange-line-angle-assist-help"));
         });
     }
     if existing || draft_input {
@@ -312,44 +311,43 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         line.valid,
         line.limit_hit,
     );
-    if line.mode == LineMode::Legacy {
-        ui.label(tr!("arrange-line-summary", points = points, objects = objects));
+    let summary = if line.mode == LineMode::Legacy {
+        tr!("arrange-line-summary", points = points, objects = objects)
     } else {
-        ui.label(tr!(
+        tr!(
             "arrange-line-measures",
             length = aurora_i18n::number(line.length.into(), 2),
             objects = objects
-        ));
-    }
-    ui.weak(if selection {
-        tr!("arrange-selected-line-help")
-    } else if !existing && tool.draft_book.is_some() {
-        line_hint(line)
+        )
+    };
+    let limit_help = if tool.draft_inventory_input() {
+        tr!("arrange-draft-line-limit")
     } else {
-        tr!("arrange-line-help")
-    });
-    if !selection && !existing && line.mode != LineMode::Legacy {
-        ui.weak(tr!("arrange-line-camera-hint"));
+        tr!("arrange-line-limit")
+    };
+    if tool.local_mode && limit {
+        ui.add(egui::Label::new(egui::RichText::new(summary).color(p.amber)).truncate())
+            .on_hover_text(limit_help);
+    } else {
+        ui.add(egui::Label::new(summary).truncate());
+    }
+    if !tool.local_mode {
+        ui.weak(tr!("arrange-line-help"));
     }
     let continuous = line.mode == LineMode::Continuous && line.drawing;
     let continuous_saved = tool.active_line_id().is_some();
     let edit = tool.local_mode && continuous_saved && !line.drawing;
     let show_apply = !edit && (existing || !tool.local_mode || line.mode == LineMode::Legacy || (!line.drawing && !continuous_saved));
     let valid = valid && (line.mode == LineMode::Legacy || !line.drawing || line.can_save_geometry());
-    if limit {
-        ui.colored_label(
-            p.amber,
-            if tool.draft_inventory_input() {
-                tr!("arrange-draft-line-limit")
-            } else {
-                tr!("arrange-line-limit")
-            },
-        );
-    } else if existing && let Some(issue) = tool.placement_group.issue {
-        ui.colored_label(p.amber, issue.message());
-    }
-    if !tool.status.is_empty() {
-        ui.weak(&tool.status);
+    if !tool.local_mode {
+        if limit {
+            ui.colored_label(p.amber, limit_help);
+        } else if existing && let Some(issue) = tool.placement_group.issue {
+            ui.colored_label(p.amber, issue.message());
+        }
+        if !tool.status.is_empty() {
+            ui.weak(&tool.status);
+        }
     }
     ui.horizontal_wrapped(|ui| {
         if remove && ui.button(tr!("arrange-remove-point")).clicked() {

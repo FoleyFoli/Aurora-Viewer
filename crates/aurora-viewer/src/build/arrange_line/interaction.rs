@@ -1,7 +1,7 @@
 //! Construction handles are local until a complete segment has been confirmed.
 //! Saved control points stay distinct from the path samples and placement slots.
 use super::super::{
-    arrange_line_geometry::{right_angle, snap_path},
+    arrange_line_geometry::{forward_tangent, right_angle, snap_path},
     geom::Cam,
 };
 use super::*;
@@ -9,6 +9,9 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LineSnapKind {
     Straight,
+    BasicCurve,
+    FinishChain,
+    Tangent,
     Endpoint,
     Node,
     Path,
@@ -60,13 +63,21 @@ impl Draft {
         }
     }
 
-    fn guide_dead_zone(&self, cam: &Cam, cursor: Pixel) -> Option<Vec3> {
+    fn guide_dead_zone(&self, cam: &Cam, cursor: Pixel) -> Option<(Vec3, LineSnapKind)> {
         let n = self.points.len();
-        if !self.drawing || n < 2 || !(self.mode == LineMode::Curve && n == 2 || self.mode == LineMode::Continuous && n % 2 == 0) {
+        if !self.drawing || n == 0 {
             return None;
         }
-        let guide = self.points[n - 1];
-        (pixel_distance(cam, guide, cursor)? <= 8. * cam.ppp).then_some(guide)
+        let kind = match self.mode {
+            _ if n == 1 => LineSnapKind::Endpoint,
+            LineMode::Curve | LineMode::Complex if n == 2 => LineSnapKind::Straight,
+            LineMode::Complex if n == 3 => LineSnapKind::BasicCurve,
+            LineMode::Continuous if n % 2 == 0 => LineSnapKind::Straight,
+            LineMode::Continuous if self.saved.as_ref().is_some_and(|line| line.anchors.len() == n) => LineSnapKind::FinishChain,
+            _ => return None,
+        };
+        let last = self.points[n - 1];
+        (pixel_distance(cam, last, cursor)? <= 8. * cam.ppp).then_some((last, kind))
     }
 
     fn nearby_handle(&self, cam: &Cam, cursor: Pixel) -> Option<usize> {
@@ -161,6 +172,14 @@ impl Draft {
         }
         let repeated = self.points.last().is_some_and(|last| last.distance_squared(at) < 0.0004);
         if repeated {
+            if self.mode == LineMode::Complex && (n == 2 || n == 3) {
+                // The preview with two or three distinct controls was already a
+                // straight or basic curve. Keep that exact guide and its editing handles.
+                self.mode = if n == 2 { LineMode::Straight } else { LineMode::Curve };
+                self.drawing = false;
+                self.selected = Some(n - 1);
+                return true;
+            }
             if n >= 2 && (self.mode == LineMode::Curve || self.mode == LineMode::Continuous) && n % 2 == 0 {
                 self.points[n - 1] = self.points[n - 2].lerp(self.points[n - 1], 0.5);
             } else {
@@ -191,6 +210,7 @@ impl BuildTool {
             && d.points.is_empty()
         {
             d.mode = mode;
+            self.preferred_line_shape = mode;
         }
     }
 
@@ -225,23 +245,18 @@ impl BuildTool {
         }
     }
 
-    #[cfg(test)]
+    /// The first Escape discards the current guide or saved-row focus. Completed
+    /// spans and released edits already reside in the journal. Never publish here.
     pub(crate) fn escape_line(&mut self, world: &World) -> bool {
-        let Some(d) = &mut self.arrange_line else { return false };
-        if d.mode == LineMode::Continuous && d.drawing && d.saved.is_some() {
-            self.finish_continuous_line(world);
-            return true;
+        if !self.local_mode
+            || self.arrange_selecting()
+            || self.arrange_line.as_ref().is_none_or(|d| d.points.is_empty() && d.saved.is_none())
+        {
+            return false;
         }
-        if d.mode != LineMode::Legacy && d.drawing && d.points.pop().is_some() {
-            d.selected = None;
-            d.pressed = None;
-            d.tentative = None;
-            d.snapped = None;
-            d.dirty = true;
-            self.clear_draft_aims();
-            return true;
-        }
-        self.cancel_arrange_line()
+        self.begin_new_line(world);
+        self.leave_arrange_select();
+        true
     }
 
     fn line_target(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel, index: usize) -> Option<Vec3> {
@@ -260,14 +275,20 @@ impl BuildTool {
         if world.rlva_drops_picks() {
             return None;
         }
-        if let Some(guide) = d.guide_dead_zone(&self.cam, cursor) {
-            d.snapped = Some(LineSnapKind::Straight);
+        if let Some((guide, kind)) = d.guide_dead_zone(&self.cam, cursor) {
+            d.snapped = Some(kind);
             return Some(guide);
         }
         let candidate = if let Some(target) = d.path_target(&self.cam, cursor) {
             Some(target)
         } else if d.snap_right_angle {
             hit.and_then(|p| {
+                if d.drawing && d.mode == LineMode::Continuous && index >= 3 && index % 2 == 1 && index == d.points.len() {
+                    return Some((
+                        forward_tangent(d.points[index - 3], d.points[index - 2], d.points[index - 1], p, 5.)?,
+                        LineSnapKind::Tangent,
+                    ));
+                }
                 let (before, pivot) = d.angle_axes(index)?;
                 Some((right_angle(before, pivot, p, 5.)?, LineSnapKind::RightAngle))
             })
@@ -378,6 +399,10 @@ impl BuildTool {
         let Some(d) = &mut self.arrange_line else { return };
         let Some((start, handle, at)) = d.pressed.take() else { return };
         let drag = super::super::rect_dragged(start, cursor, self.cam.ppp);
+        if !drag && handle.is_none() && d.snapped == Some(LineSnapKind::FinishChain) {
+            self.finish_continuous_line(world);
+            return;
+        }
         let complete = if handle.is_some() {
             drag
         } else {

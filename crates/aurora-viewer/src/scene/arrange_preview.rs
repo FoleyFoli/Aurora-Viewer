@@ -203,26 +203,33 @@ impl Scene {
         self.arrange_preview.visible_missing.insert(item);
     }
 
-    fn arrange_local_instances(&self, world: &World) -> impl Iterator<Item = &PreviewInstance> + '_ {
+    fn arrange_instances(&self, world: &World, include_pending: bool) -> impl Iterator<Item = &PreviewInstance> + '_ {
         let p = &self.arrange_preview;
         let valid = p.context == Some((world.agent_id, world.inventory.root))
             && p.demand_region == demand_region(world)
             && !world.rlva.has("showinv")
             && !world.rlva_drops_picks()
             && world.rlva.camera_texture().is_none();
-        p.scratch.iter().filter(move |e| valid && e.saved_local)
+        p.scratch
+            .iter()
+            .filter(move |e| valid && (e.saved_local || include_pending && e.entry_id.is_some()))
     }
 
     pub(crate) fn arrange_local_positions(&self, world: &World) -> impl Iterator<Item = Vec3> + '_ {
-        self.arrange_local_instances(world).map(|e| e.position)
+        self.arrange_instances(world, false).map(|e| e.position)
     }
 
     pub(crate) fn pick_arrange_local(&self, world: &World, ray: (Vec3, Vec3), far: f32) -> Option<(Uuid, f32)> {
+        self.pick_arrange_entry(world, ray, far, false)
+    }
+
+    /// Pending local markers still obscure the world for context menus and sampling.
+    pub(crate) fn pick_arrange_entry(&self, world: &World, ray: (Vec3, Vec3), far: f32, include_pending: bool) -> Option<(Uuid, f32)> {
         use super::picking::{planar_st, ray_box};
         use crate::media::pick::{FaceTris, ray_faces_filtered, te_transform};
         let mut best = None;
         let mut distance = far;
-        for e in self.arrange_local_instances(world) {
+        for e in self.arrange_instances(world, include_pending) {
             let Some(id) = e.entry_id else { continue };
             let t = self
                 .arrange_preview
@@ -340,7 +347,7 @@ impl Scene {
         reach: Option<f32>,
     ) -> Vec<Uuid> {
         use crate::build::geom::{RectCover, verts_in_rect};
-        self.arrange_local_instances(world)
+        self.arrange_instances(world, false)
             .filter_map(|e| {
                 let id = e.entry_id?;
                 if reach.is_some_and(|max| e.position.distance(world.agent.position) > max) {

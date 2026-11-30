@@ -13,6 +13,9 @@ use glam::{Mat3, Quat, Vec3};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+mod carry;
+pub(super) use carry::PoseChange;
+
 struct Member {
     entry: DraftEntry,
     original_size: Vec3,
@@ -20,6 +23,8 @@ struct Member {
 
 pub(super) struct DraftGizmo {
     mode: EditMode,
+    momentary_stretch: bool,
+    selection_move: carry::CarryState,
     manip: Manip,
     originals: Vec<Member>,
     original_lines: Vec<SavedLine>,
@@ -32,6 +37,8 @@ impl Default for DraftGizmo {
     fn default() -> Self {
         Self {
             mode: EditMode::Move,
+            momentary_stretch: false,
+            selection_move: Default::default(),
             manip: Manip::default(),
             originals: Vec::new(),
             original_lines: Vec::new(),
@@ -54,6 +61,8 @@ impl DraftGizmo {
 
 impl BuildTool {
     pub(crate) fn cancel_draft_gizmo(&mut self) {
+        self.draft_gizmo.selection_move = Default::default();
+        self.draft_gizmo.momentary_stretch = false;
         self.draft_gizmo.manip.cancel();
         self.draft_gizmo.originals.clear();
         self.draft_gizmo.original_lines.clear();
@@ -93,7 +102,7 @@ impl BuildTool {
             if !world.rlva_can_place_at(pos) || s.select_limit().is_some_and(|d| pos.distance(world.agent.position) > d) {
                 return None;
             }
-            if self.draft_gizmo.mode == EditMode::Stretch && !self.object_placer.draft_scalable(world, e.item) {
+            if self.draft_gizmo_mode() == EditMode::Stretch && !self.object_placer.draft_scalable(world, e.item) {
                 return None;
             }
             let (min, max) = scene
@@ -126,8 +135,16 @@ impl BuildTool {
         })
     }
 
+    pub(in crate::build) fn local_handle_dragging(&self) -> bool {
+        self.draft_gizmo.manip.drag.is_some()
+    }
+
     pub(crate) fn draft_gizmo_mode(&self) -> EditMode {
-        self.draft_gizmo.mode
+        if self.draft_gizmo.momentary_stretch {
+            EditMode::Stretch
+        } else {
+            self.draft_gizmo.mode
+        }
     }
 
     pub(in crate::build) fn set_draft_gizmo_mode(&mut self, mode: EditMode) {
@@ -149,17 +166,24 @@ impl BuildTool {
             self.set_draft_gizmo_mode(EditMode::Move);
         }
         let modes = [EditMode::Move, EditMode::Rotate, EditMode::Stretch];
-        let mut index = modes.iter().position(|m| *m == self.draft_gizmo.mode).unwrap_or(0);
-        if widgets::segmented(
-            ui,
-            p,
-            &mut index,
-            &[
-                (tr!("build-compact-mode-move"), true),
-                (tr!("build-compact-mode-rotate"), true),
-                (tr!("build-compact-mode-stretch"), scalable),
-            ],
-        ) {
+        let mut index = modes.iter().position(|m| *m == self.draft_gizmo_mode()).unwrap_or(0);
+        let group = ui.scope(|ui| {
+            widgets::segmented_with_disabled(
+                ui,
+                p,
+                &mut index,
+                &[
+                    (tr!("build-compact-mode-move"), true),
+                    (tr!("build-compact-mode-rotate"), true),
+                    (tr!("build-compact-mode-stretch"), true),
+                ],
+                &[None, None, (!scalable).then_some(tr!("placer-group-scale-help"))],
+            )
+        });
+        if scalable {
+            group.response.on_hover_text(tr!("arrange-stretch-shortcut"));
+        }
+        if group.inner {
             self.set_draft_gizmo_mode(modes[index]);
         }
     }
@@ -167,10 +191,29 @@ impl BuildTool {
     pub(crate) fn draft_gizmo_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: (f32, f32)) -> bool {
         let Some(f) = self.local_frame(world, scene, s) else { return false };
         let g = &self.draft_gizmo;
-        let Some(part) = g.manip.pick(&self.cam, &f, g.mode, cursor) else {
+        let Some(part) = g.manip.pick(&self.cam, &f, self.draft_gizmo_mode(), cursor) else {
+            return false;
+        };
+        self.capture_draft_originals(world);
+        let Some(first) = self.draft_gizmo.originals.first() else {
             return false;
         };
         let off = world.region_offset(world.main_region.unwrap()).unwrap();
+        let pos = Vec3::from_array(first.entry.position) + off;
+        let rotation = Quat::from_array(first.entry.rotation);
+        let mode = self.draft_gizmo_mode();
+        if self
+            .draft_gizmo
+            .manip
+            .grab_local(s, &self.cam, f, part, mode, cursor, pos, rotation, world.prim_limits())
+        {
+            return true;
+        }
+        self.cancel_draft_gizmo();
+        false
+    }
+
+    fn capture_draft_originals(&mut self, world: &World) {
         let book = self.draft_book.as_ref().unwrap();
         let members: Vec<_> = self
             .selected_draft_ids()
@@ -183,27 +226,11 @@ impl BuildTool {
                 })
             })
             .collect();
-        let Some(first) = members.first() else { return false };
-        let first_pos = Vec3::from_array(first.entry.position) + off;
-        let first_rotation = Quat::from_array(first.entry.rotation);
         let original_lines = self
             .selected_local_lines()
             .filter_map(|id| book.line(id).cloned())
             .collect::<Vec<_>>();
         let g = &mut self.draft_gizmo;
-        if !g.manip.grab_local(
-            s,
-            &self.cam,
-            f,
-            part,
-            g.mode,
-            cursor,
-            first_pos,
-            first_rotation,
-            world.prim_limits(),
-        ) {
-            return false;
-        }
         let limits = world.prim_limits();
         g.scale_range = members.iter().fold((0.0_f32, f32::MAX), |(lo, hi), m| {
             let ratio = Vec3::from_array(m.entry.scale);
@@ -219,7 +246,6 @@ impl BuildTool {
         }
         g.originals = members;
         g.original_lines = original_lines;
-        true
     }
 
     pub(crate) fn draft_gizmo_hover(
@@ -242,7 +268,7 @@ impl BuildTool {
         if self.draft_gizmo.manip.drag.is_none() {
             let part = scene
                 .and_then(|sc| self.local_frame(world, sc, s))
-                .and_then(|f| self.draft_gizmo.manip.pick(&self.cam, &f, self.draft_gizmo.mode, cursor));
+                .and_then(|f| self.draft_gizmo.manip.pick(&self.cam, &f, self.draft_gizmo_mode(), cursor));
             self.draft_gizmo.manip.hover = part;
             self.draft_gizmo.manip.animate(part);
             return part.is_some();
@@ -333,7 +359,8 @@ impl BuildTool {
         surfaces.sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
         for row in &g.original_lines {
             let Some(scene) = scene else { return };
-            let Some(new) = row.transformed(world, scene, g.manip.drag.as_ref().unwrap(), off, &g.preview, &mut surfaces) else {
+            let Some(change) = g.pose_change() else { return };
+            let Some(new) = row.transformed(world, scene, &change, off, &g.preview, &mut surfaces) else {
                 self.status = tr!("arrange-group-surface-unavailable").to_owned();
                 return;
             };
@@ -375,6 +402,11 @@ impl BuildTool {
         };
         let hovered = self.hovered_local_line();
         let mut lines: Vec<_> = self.selected_local_lines().map(|id| (id, p.pal.violet_light)).collect();
+        for id in self.preview_box_lines() {
+            if !lines.iter().any(|(selected, _)| *selected == id) {
+                lines.push((id, p.pal.violet_light));
+            }
+        }
         if let Some(id) = hovered
             && !lines.iter().any(|(selected, _)| *selected == id)
         {
@@ -385,6 +417,7 @@ impl BuildTool {
             g.guides.clear();
             g.guide_revision = Some(book.revision());
         }
+        let change = PoseChange::from_parts(&g.manip, &g.selection_move);
         for (id, color) in lines {
             let Some(row) = book.line(id).filter(|row| book.line_editable(row)) else {
                 continue;
@@ -393,12 +426,10 @@ impl BuildTool {
                 let anchors = row.anchors.iter().copied().map(Vec3::from_array).collect::<Vec<_>>();
                 super::arrange_line_geometry::polyline_for(row.mode, &anchors, row.smooth)
             });
-            let drag = g
-                .manip
-                .drag
+            let change = change
                 .as_ref()
                 .filter(|_| !g.preview.is_empty() && g.original_lines.iter().any(|line| line.id == id));
-            let point = |local| drag.map_or(off + local, |drag| drag.local_point(off + local));
+            let point = |local| change.map_or(off + local, |change| change.point(off + local));
             for segment in curve.windows(2) {
                 p.line_cased(point(segment[0]), point(segment[1]), color, 1.5);
             }
@@ -407,8 +438,9 @@ impl BuildTool {
 
     pub(super) fn draw_draft_gizmo(&mut self, p: &mut Painter3d, world: &World, scene: &Scene, s: &BuildSettings) {
         self.draw_selected_guides(p, world);
+        self.draw_selection_box_feedback(p, world);
         if let Some(frame) = self.local_frame(world, scene, s) {
-            self.draft_gizmo.manip.draw_handles(p, s, &frame, self.draft_gizmo.mode);
+            self.draft_gizmo.manip.draw_handles(p, s, &frame, self.draft_gizmo_mode());
         }
     }
 }

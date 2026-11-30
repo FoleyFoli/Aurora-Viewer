@@ -39,6 +39,7 @@ mod material_preview;
 pub mod mesh_physics;
 pub(crate) mod placement_example;
 use material_preview::MaterialTabKey;
+mod arrange_browser;
 mod arrange_brush;
 pub(crate) mod arrange_line;
 pub(crate) mod arrange_line_geometry;
@@ -175,6 +176,8 @@ pub struct BuildSettings {
     /// One-time example pack setup, keyed by the account’s inventory root.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) placement_examples: std::collections::BTreeMap<Uuid, placement_example::Setup>,
+    /// Last shape explicitly chosen for new Arrange lines.
+    pub(crate) arrange_line_shape: arrange_line::LineMode,
     /// Personal compact inspector arrangement, independent of edited objects.
     pub layout: layout::Layout,
     pub transform_expanded: bool,
@@ -934,6 +937,7 @@ impl Default for BuildSettings {
         BuildSettings {
             legacy_window: false,
             placement_examples: Default::default(),
+            arrange_line_shape: arrange_line::LineMode::Straight,
             layout: layout::Layout::default(),
             transform_expanded: true,
             detached: Default::default(),
@@ -1188,6 +1192,7 @@ pub struct BuildTool {
     pub(crate) placement_aim: placement_aim::PlacementAim,
     arrange_select: object_placer::selection::Selection,
     pub(crate) arrange_line: Option<arrange_line::Draft>,
+    preferred_line_shape: arrange_line::LineMode,
     arrange_brush: arrange_brush::Brush,
     pub(crate) local_mode: bool,
     pub(crate) show_local_markers: bool,
@@ -1313,6 +1318,7 @@ impl Default for BuildTool {
             placement_aim: Default::default(),
             arrange_select: Default::default(),
             arrange_line: None,
+            preferred_line_shape: arrange_line::LineMode::Straight,
             arrange_brush: Default::default(),
             local_mode: false,
             show_local_markers: false,
@@ -1923,8 +1929,8 @@ impl BuildTool {
         if !menu_selectable(world, idx, near) || self.replacement_active() || (self.open && Self::menu_only(world, idx)) {
             return false;
         }
-        // Placement never owns a multi-selection. Delete in its world menu
-        // acts on the one object designated by this right click.
+        // Keep the native menu's temporary selection on the clicked object.
+        // Arrange's group Delete carries its own captured list of roots.
         let placing = self.open && self.tool == Tool::ObjectPlacer;
         if (placing || self.selection_linked != s.edit_linked) && !self.selection.is_empty() {
             self.deselect_all(world);
@@ -3653,7 +3659,8 @@ impl BuildTool {
         {
             // LLToolSelectRect::draw (lltoolselectrect.cpp): the rectangle
             // turns red while the Ctrl that deselects is held
-            let (fill, border) = if rect_deselect(mods) {
+            let remove = self.selection_box_removal().unwrap_or_else(|| rect_deselect(mods));
+            let (fill, border) = if remove {
                 (draw::fade(pal.danger, 0.1), pal.danger)
             } else {
                 (draw::rgba(1.0, 1.0, 1.0, 0.06), draw::rgba(1.0, 1.0, 1.0, 0.8))

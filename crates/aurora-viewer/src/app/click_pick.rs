@@ -766,7 +766,7 @@ impl App {
                 if button == MouseButton::Left && pressed && self.placement_menu_primary(true) {
                     // This press was queued before the menu opened. egui
                     // already saw it, so the new popup cannot dismiss itself.
-                    if !over_ui && self.context_menu.is_some() {
+                    if !over_ui && self.placement_world_popup_open() {
                         self.dismiss_placement_world_menu();
                     }
                     return;
@@ -778,7 +778,12 @@ impl App {
             }
             Held::Motion(dx, dy, mods) => self.camera_mouse_delta_with_chord(dx, dy, mods),
             Held::Click(click) => self.run_click(click),
-            Held::LeftRelease(release) => self.apply_left_release(release),
+            Held::LeftRelease(release) => {
+                // Its deferred press may have dismissed an Arrange or native popup.
+                if !self.placement_menu_primary(false) {
+                    self.apply_left_release(release);
+                }
+            }
             Held::BuildRelease(release) => self.finish_build_release(release),
             Held::Note(note) => self.demo_note(note),
             Held::UiTurn { .. } => {}

@@ -57,6 +57,13 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
         ui.label(tr!("arrange-selection-line-scope", lines = lines, objects = ids.len()));
     }
     tool.draft_gizmo_controls(ui, p, world, scene);
+    if widgets::flat_button(ui, p, tr!("arrange-local-move-selection")).clicked() {
+        tool.arm_arrange_local_move();
+    }
+    if tool.single_selected_local_line().is_some() {
+        return;
+    }
+    relative_fields(ui, p, tool, world, &ids);
     let [id] = ids.as_slice() else { return };
     if tool.draft_book.as_ref().is_some_and(|b| b.line_for_member(*id).is_some()) {
         return;
@@ -86,6 +93,59 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
         }
         ui.data_mut(|d| d.insert_temp(key, editor));
     });
+}
+
+fn relative_fields(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, ids: &[uuid::Uuid]) {
+    let Some(book) = tool.draft_book.as_ref() else { return };
+    let key = egui::Id::unique(("arrange-selection-delta", world.agent_id, world.main_region, ids));
+    let Some(first) = ids.first().and_then(|id| book.entry(*id)) else {
+        return;
+    };
+    let mut mixed = [false; 3];
+    let first_rotation = Quat::from_array(first.rotation);
+    for entry in ids.iter().skip(1).filter_map(|id| book.entry(*id)) {
+        mixed[0] |= (entry.position[2] - first.position[2]).abs() >= 0.005;
+        mixed[1] |= first_rotation.dot(Quat::from_array(entry.rotation)).abs() < 0.999999;
+        mixed[2] |= entry.scale.iter().zip(first.scale).any(|(a, b)| (*a - b).abs() >= 0.0001);
+    }
+    let scalable = tool.local_selection_scalable(world);
+    let mut values = ui.data(|d| d.get_temp::<[f32; 3]>(key)).unwrap_or([0., 0., 100.]);
+    let fields = [
+        (tr!("arrange-local-height-change"), Unit::Metres, -4096.0..=4096.0, true),
+        (tr!("arrange-local-yaw-change"), Unit::Degrees, -360.0..=360.0, true),
+        (tr!("arrange-local-scale-change"), Unit::Percent, 1.0..=1000.0, scalable),
+    ];
+    for (i, (label, unit, range, enabled)) in fields.into_iter().enumerate() {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label);
+                if let Some(v) = precision::field(ui, values[i].into(), unit, range, caption.id) {
+                    values[i] = v as f32;
+                }
+                if mixed[i] {
+                    ui.weak(tr!("arrange-local-mixed"));
+                }
+            })
+        });
+    }
+    if !scalable {
+        values[2] = 100.;
+    }
+    if widgets::action_button_if(
+        ui,
+        p,
+        "check",
+        tr!("arrange-draft-save-edit"),
+        widgets::ActionKind::Flat,
+        egui::vec2(0., 24.),
+        values != [0., 0., 100.],
+    )
+    .clicked()
+        && tool.request_local_formation(Some(values))
+    {
+        values = [0., 0., 100.];
+    }
+    ui.data_mut(|d| d.insert_temp(key, values));
 }
 
 pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {

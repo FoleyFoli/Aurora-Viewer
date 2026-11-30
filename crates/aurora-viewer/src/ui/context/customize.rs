@@ -354,7 +354,7 @@ fn action_key(action: &CtxAction) -> String {
         CtxAction::ReloadAvatar(..) => "ReloadAvatar",
         CtxAction::Take(..) => "Take",
         CtxAction::TakeCopy(..) => "TakeCopy",
-        CtxAction::Delete(..) => "Delete",
+        CtxAction::Delete(..) | CtxAction::ArrangeDeleteSelection(..) => "Delete",
         CtxAction::DeleteConfirmed(..) => "DeleteConfirmed",
         CtxAction::Pay(..) => "Pay",
         CtxAction::PayResident(..) => "PayResident",

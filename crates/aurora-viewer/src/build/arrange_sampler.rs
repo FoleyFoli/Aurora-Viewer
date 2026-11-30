@@ -97,7 +97,19 @@ impl BuildTool {
     }
 
     pub(crate) fn arrange_sample_cancel(&mut self) -> bool {
+        self.clear_sample_hover();
         !matches!(std::mem::take(&mut self.object_placer.sources.sample), Sampler::Idle)
+    }
+
+    pub(in crate::build) fn arrange_sample_local(&mut self, world: &World, item: Uuid) {
+        if let Sampler::Armed(context) = self.object_placer.sources.sample {
+            if context != Context::current(world) || world.rlva.has("showinv") {
+                self.arrange_sample_cancel();
+                return;
+            }
+            self.clear_sample_hover();
+            self.use_sample(world, item);
+        }
     }
 
     pub(crate) fn arrange_sample_begin(&mut self, world: &World) {

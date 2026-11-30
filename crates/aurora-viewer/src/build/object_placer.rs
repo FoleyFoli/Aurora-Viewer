@@ -32,6 +32,7 @@ mod direct;
 mod draft_input;
 pub(super) mod selection;
 pub(in crate::build) use draft_input::LayoutInputs;
+pub(crate) use selection::{ArrangeMenuPick, ArrangeMenuSelection};
 mod history;
 pub(super) mod prepare;
 mod preview_history;
@@ -783,6 +784,7 @@ impl ObjectPlacer {
 
     pub(crate) fn load_account_offsets(&mut self, agent: Uuid, account_dir: std::path::PathBuf, grid: &str) {
         self.select_account(agent);
+        self.sources.browser = super::arrange_browser::BrowserPrefs::load(&account_dir, grid);
         self.offsets = AssetOffsets::for_account(account_dir, grid);
     }
 
@@ -2732,8 +2734,10 @@ mod tests {
     use std::sync::Arc;
 
     include!("object_placer/publish_tests.rs");
+    include!("object_placer/line_tests.rs");
     include!("object_placer/prepare_tests.rs");
     include!("object_placer/selection_tests.rs");
+    include!("object_placer/menu_tests.rs");
 
     struct Harness {
         world: World,

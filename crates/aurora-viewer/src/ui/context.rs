@@ -219,6 +219,8 @@ pub struct Facts {
     pub build_blocked: bool,
     /// Frame of reference of the clicked contact while Arrange is available.
     pub arrange_region: Option<aurora_net::RegionHandle>,
+    /// The ordinary world menu keeps its entries. Only Delete takes the explicit Arrange group.
+    pub(crate) arrange_delete: Option<(crate::build::object_placer::ArrangeMenuSelection, bool)>,
     /// RLVa refuses a rezzed object on its default point ("Wear", "Add":
     /// any attachment lock) and on these points of "Attach to"
     /// (object_selected_and_point_valid, indra/newview/llviewermenu.cpp).
@@ -534,6 +536,7 @@ pub enum CtxAction {
     /// it is locked, not copyable or not ours.
     Delete(Uuid),
     DeleteConfirmed(Uuid),
+    ArrangeDeleteSelection(crate::build::object_placer::ArrangeMenuSelection),
     /// Pay / buy / open the object (the click-action dialogs).
     Pay(Uuid),
     /// Pay a resident (Avatar.Pay, LLAvatarActions::pay).

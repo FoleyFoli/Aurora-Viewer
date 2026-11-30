@@ -4,9 +4,9 @@
 
 # Aurora Viewer
 
-**Arrange 22 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Arrange interactions](docs/ARRANGE_INTERACTIONS.md)
+**Arrange 23 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Arrange interactions](docs/ARRANGE_INTERACTIONS.md)
 
-Arrange opens in Select. Choose objects from the inline folder tree, edit a whole local line by clicking one of its members, and use Finish edit to complete a saved-line change. It is based on Aurora commit `455492caf`. For the optimized Arrange build, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
+Arrange opens in Select. Right-click local draft objects for selection actions, carry a selection together, and draw connected curves with tangent snapping. It is based on Aurora commit `455492caf`. For the optimized Arrange build, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
 
 **A modern Second Life viewer, written in Rust.**<br>
 A Vulkan renderer, a clean interface, and the Second Life you already know.

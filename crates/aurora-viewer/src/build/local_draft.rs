@@ -160,6 +160,7 @@ enum Event {
         entries: Vec<DraftEntry>,
     },
     DeleteLine(Uuid),
+    RemoveSelection(Vec<Uuid>),
     ClearLocal,
     Update(DraftEntry),
     UpdateMany(Vec<DraftEntry>),
@@ -411,6 +412,24 @@ impl DraftBook {
     pub(crate) fn remove(&mut self, id: Uuid) -> io::Result<()> {
         self.record(Event::Remove(id))
     }
+
+    pub(crate) fn can_remove_selection(&self, ids: &[Uuid]) -> bool {
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let touched: HashSet<_> = ids.iter().filter_map(|id| self.line_members.get(id)).collect();
+        !selected.is_empty()
+            && selected.len() == ids.len()
+            && ids
+                .iter()
+                .all(|id| self.entry(*id).is_some_and(|entry| entry.status == DraftStatus::Local))
+            && touched.into_iter().all(|id| {
+                self.line(*id)
+                    .is_some_and(|line| line.members.iter().all(|id| selected.contains(id)))
+            })
+    }
+
+    pub(crate) fn remove_selection(&mut self, ids: Vec<Uuid>) -> io::Result<()> {
+        self.record(Event::RemoveSelection(ids))
+    }
     pub(crate) fn undo(&mut self) -> io::Result<()> {
         self.record(Event::Undo)
     }
@@ -517,6 +536,7 @@ impl DraftBook {
                     })
             }
             Event::ClearLocal => self.summary.local > 0,
+            Event::RemoveSelection(ids) => self.can_remove_selection(ids),
             Event::DeleteLine(id) => self.line(*id).is_some_and(|line| self.line_editable(line)),
             Event::UpdateMany(entries) => {
                 let mut unique = HashSet::new();
@@ -613,11 +633,15 @@ impl DraftBook {
             Event::SaveLine { line, entries } => {
                 self.change_line(line.id, Some(line), entries);
             }
-            Event::ClearLocal => {
+            Event::ClearLocal | Event::RemoveSelection(_) => {
+                let selected: Option<HashSet<Uuid>> = match event {
+                    Event::RemoveSelection(ids) => Some(ids.into_iter().collect()),
+                    _ => None,
+                };
                 let mut changes = Vec::with_capacity(self.summary.local);
                 let mut i = 0;
                 self.entries.retain(|e| {
-                    let keep = e.status != DraftStatus::Local;
+                    let keep = e.status != DraftStatus::Local || selected.as_ref().is_some_and(|ids| !ids.contains(&e.id));
                     if !keep {
                         changes.push(Change {
                             id: e.id,
@@ -657,7 +681,7 @@ impl DraftBook {
                 self.push_edit(None, changes);
                 let edit = self.undo.back_mut().unwrap();
                 edit.lines = lines;
-                edit.local_clear = true;
+                edit.local_clear = selected.is_none();
             }
             Event::DeleteLine(id) => self.change_line(id, None, vec![]),
             Event::RestoreBrush { id, world, children, .. } => {
@@ -1040,6 +1064,30 @@ mod tests {
                 .collect(),
             members: entries.iter().map(|e| e.id).collect(),
         }
+    }
+
+    #[test]
+    fn local_draft_delete_selection_reopens_and_restores_the_complete_row_and_bench_in_order() {
+        let dir = Directory::new();
+        let mut book = dir.open();
+        let bench = entry(None);
+        let keep = entry(None);
+        let hedges = vec![entry(Some(1)), entry(Some(1))];
+        let row = line(1, &hedges);
+        book.add(vec![bench.clone(), keep.clone()]).unwrap();
+        book.save_line(row.clone(), hedges.clone()).unwrap();
+        assert!(book.remove_selection(vec![bench.id, hedges[0].id]).is_err());
+        let before = book.entries().to_vec();
+        book.remove_selection(vec![hedges[1].id, bench.id, hedges[0].id]).unwrap();
+        drop(book);
+        let mut book = dir.open();
+        assert_eq!(book.entries(), std::slice::from_ref(&keep));
+        assert!(book.line(row.id).is_none());
+        book.undo().unwrap();
+        assert_eq!(book.entries(), before);
+        assert_eq!(book.line_for_member(hedges[0].id), Some(&row));
+        book.redo().unwrap();
+        assert_eq!(book.entries(), std::slice::from_ref(&keep));
     }
 
     #[test]

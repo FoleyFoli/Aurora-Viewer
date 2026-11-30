@@ -50,6 +50,9 @@ pub fn page(cx: &mut Cx, tab: usize) {
         .map_or(&sections[..0], |range| &sections[range.clone()]);
     for (section, actions) in shown {
         cx.group(section, |cx| {
+            if actions.iter().any(|(action, _)| *action == Action::PlacementOffset) {
+                cx.note(aurora_i18n::tr!("arrange-stretch-shortcut"));
+            }
             if actions.iter().any(|(action, _)| *action == Action::HudDrag) {
                 cx.note(aurora_i18n::tr!("hud-local-scale-help"));
             }

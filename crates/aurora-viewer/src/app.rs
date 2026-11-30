@@ -813,7 +813,7 @@ pub struct App {
     /// "Delete" waiting for a yes: (object, why it asks).
     /// The objects to delete once confirmed: one from a world menu, the
     /// selected rows of the Area Search menu.
-    delete_confirm: Option<(Vec<uuid::Uuid>, String)>,
+    delete_confirm: Option<(Vec<uuid::Uuid>, String, Option<crate::build::object_placer::ArrangeMenuSelection>)>,
     /// "Freeze" / "Eject" waiting for an answer (app/land_moderation.rs).
     moderation_ask: Option<land_moderation::Ask>,
     /// A resident's Admin › Kick / Freeze / Unfreeze, waiting for its message.
@@ -8618,6 +8618,14 @@ impl App {
             Request::CopyContents { object, items } => self.copy_selected_contents(object, items),
             Request::ArrangeDelete(ids) => self.ask_delete_objects(ids),
             Request::ZoomFraction(f) => self.camera.set_zoom_fraction(f),
+            Request::ArrangeFindOriginal(row) => {
+                if self.placer_manager_open()
+                    && let Some(id) = crate::world::inventory::actions::original(&self.world.inventory, row)
+                {
+                    ui::widgets::open_floater(&self.egui_ctx, "inventory", &mut self.panels.inventory);
+                    self.inventory_ui.show_original(&self.world.inventory, id);
+                }
+            }
             Request::PlacerMenu { item, anchor } => {
                 if self.placer_manager_open() {
                     self.inventory_ui.open_placer_menu(item, anchor);
@@ -8641,12 +8649,31 @@ impl App {
                     self.build.object_placer.sources.finish_edit();
                     self.build.status = aurora_i18n::tr!("placer-packs-readonly").into();
                 } else {
+                    let link_facts = matches!(edit, PackEdit::MoveLink { .. } | PackEdit::RemoveLink { .. })
+                        .then(|| ui::inventory::Facts::from_world(&self.world, self.appearance_ui.pending.is_some()));
                     let busy = self.bridge_runtime.makes_brand_folder(&self.world);
                     let sources = &mut self.build.object_placer.sources;
                     let inv = &mut self.world.inventory;
                     let plan = match edit {
                         PackEdit::Create { folder, name } => packs::new_pack(inv, folder, &name, busy).map(Some),
                         PackEdit::Add { folder, items } => packs::add_links(inv, folder, &items, sources, busy),
+                        PackEdit::MoveLink { item, folder } => crate::build::pack_edit::move_link(
+                            inv,
+                            item,
+                            folder,
+                            false,
+                            &self.settings.inventory.protected,
+                            link_facts.as_ref().unwrap(),
+                        )
+                        .map(Some),
+                        PackEdit::RemoveLink { item, parent } => crate::build::pack_edit::remove_link(
+                            inv,
+                            item,
+                            parent,
+                            &self.settings.inventory.protected,
+                            link_facts.as_ref().unwrap(),
+                        )
+                        .map(Some),
                         PackEdit::Duplicate { folder, items } => {
                             crate::build::pack_edit::duplicate_pack_rows(inv, folder, &items).map(Some)
                         }
@@ -21650,6 +21677,7 @@ impl App {
                 self.ao_window(&ctx, &p);
                 t = self.ui_parts.lap(Part::UiInventory, t);
                 let had_menu = self.context_menu.is_some();
+                self.arrange_context_popup(&ctx, &p);
                 if self.menu_on_placement_preview() {
                     self.context_menu = None;
                 }
@@ -21709,11 +21737,12 @@ impl App {
                 }
                 self.group_chat_moderation_ui(&ctx, &p);
                 self.unblock_link_question(&ctx, &p);
-                if let Some((ids, text)) = self.delete_confirm.clone()
+                if let Some((ids, text, scope)) = self.delete_confirm.clone()
                     && let Some(yes) = ui::context::delete_confirm(&ctx, &p, &text)
                 {
                     self.delete_confirm = None;
                     match ids.as_slice() {
+                        _ if yes && scope.is_some() => self.confirm_scoped_delete(&ids, scope.as_ref()),
                         [id] if yes => ui::context::request(&ctx, ui::context::CtxAction::DeleteConfirmed(*id)),
                         _ if yes => self.delete_objects(&ids),
                         _ => {}

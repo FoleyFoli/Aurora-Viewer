@@ -441,8 +441,7 @@ impl BuildTool {
         }
         if self.arrange_sample_busy() {
             if self.arrange_sample_armed() {
-                let target = self.arrange_pick(world, s, scene, cursor).and_then(|hit| hit.target);
-                self.arrange_sample_click(world, target);
+                self.arrange_sample_pointer(world, s, scene, cursor, true);
             }
             return;
         }
@@ -552,6 +551,16 @@ impl BuildTool {
         if self.arrange_batch_active() {
             return;
         }
+        if self.arrange_sample_busy() {
+            self.clear_draft_aims();
+            self.object_placer.direct.marker = None;
+            if let Some(scene) = scene.filter(|_| !blocked) {
+                self.arrange_sample_pointer(world, s, scene, cursor, false);
+            } else {
+                self.clear_sample_hover();
+            }
+            return;
+        }
         if self.arrange_selection_hover(world, s, scene, cursor, mods, blocked) {
             self.object_placer.direct.marker = None;
             return;
@@ -573,11 +582,6 @@ impl BuildTool {
             } else if let Some(scene) = scene {
                 self.line_hover(world, s, scene, cursor);
             }
-            return;
-        }
-        if self.arrange_sample_busy() {
-            self.clear_draft_aims();
-            self.object_placer.direct.marker = None;
             return;
         }
         if self.draft_inventory_input() && (self.local_mode || !self.placement_group.enabled) {
@@ -734,7 +738,7 @@ impl BuildTool {
 
     pub(crate) fn suspend_arrange_pointer(&mut self) {
         self.interrupt_world_gizmo();
-        self.cancel_draft_gizmo();
+        self.suspend_draft_transform();
         self.drop_selection_press();
         self.object_placer.release_capture();
         self.placement_group_blocked_release();

@@ -147,6 +147,8 @@ pub enum PackEdit {
     Create { folder: Option<Uuid>, name: String },
     Add { folder: Option<Uuid>, items: Vec<Uuid> },
     Duplicate { folder: Uuid, items: Vec<Uuid> },
+    MoveLink { item: Uuid, folder: Uuid },
+    RemoveLink { item: Uuid, parent: Uuid },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -208,6 +210,7 @@ pub(crate) fn import_candidate(inv: &Inventory, id: Uuid) -> bool {
 
 #[derive(Default)]
 pub(crate) struct PlacerSources {
+    pub(crate) browser: super::arrange_browser::BrowserPrefs,
     pub(crate) sample: super::arrange_sampler::Sampler,
     pub(crate) manual_revision: u64,
     pub(crate) explicit_revision: u64,
@@ -280,6 +283,16 @@ fn neighbour(rows: impl Iterator<Item = Uuid>, current: Uuid, forward: bool) -> 
 }
 
 impl PlacerSources {
+    pub(in crate::build) fn set_hidden(&mut self, inv: &Inventory, row: Uuid, hide: bool) {
+        self.browser.change(Some((row, hide)), None);
+        self.cache = None;
+        self.filter_key = None;
+        if self.display_row(inv).is_some_and(|r| self.browser.hidden(inv, r)) {
+            self.explicit_offer = false;
+            self.offered = None;
+        }
+    }
+
     pub(crate) fn clear_source(&mut self) {
         self.manual_source = true;
         self.manual_revision = self.manual_revision.wrapping_add(1);
@@ -459,7 +472,8 @@ impl PlacerSources {
         let Some(parent) = inv.items.get(&row).map(|item| item.parent) else {
             return false;
         };
-        (parent == scope || (self.random && self.include_subpacks && folder_within(inv, parent, scope)))
+        !self.browser.hidden(inv, row)
+            && (parent == scope || (self.random && self.include_subpacks && folder_within(inv, parent, scope)))
             && object(inv, row).is_some_and(|id| self.eligible_originals.contains(&id))
     }
 
@@ -608,7 +622,9 @@ impl PlacerSources {
                 .extend(entries(inv, parent).into_iter().filter(|id| inv.folders.contains_key(id)));
         }
         if self.standalone {
-            self.candidates.extend(object(inv, id));
+            if !self.browser.hidden(inv, id) {
+                self.candidates.extend(object(inv, id));
+            }
             return;
         }
         let Some(scope) = self.pack_scope(inv) else {
@@ -619,7 +635,7 @@ impl PlacerSources {
         let mut seen_folders = HashSet::new();
         let mut seen_items = HashSet::new();
         while let Some(folder) = todo.pop() {
-            if !seen_folders.insert(folder) {
+            if self.browser.hidden(inv, folder) || !seen_folders.insert(folder) {
                 continue;
             }
             if inv.queue.len() < 16 && !inv.requests_held() {
@@ -633,7 +649,8 @@ impl PlacerSources {
             self.loading |= self.missing_targets.len() > queued;
             let children = entries(inv, folder);
             for row in &children {
-                if let Some(original) = object(inv, *row)
+                if !self.browser.directly_hidden(*row)
+                    && let Some(original) = object(inv, *row)
                     && seen_items.insert(original)
                 {
                     self.candidates.push(original);
@@ -744,7 +761,7 @@ impl PlacerSources {
         let Some(selected) = self.selected else { return false };
         let selected_item = object(inv, selected);
         if self.standalone {
-            return selected_item == Some(item);
+            return selected_item == Some(item) && !self.browser.hidden(inv, selected);
         }
         let Some(scope) = self.pack_scope(inv) else { return false };
         if selected != scope && (selected_item.is_none() || !inv.folders[&scope].items.contains(&selected)) {
@@ -758,6 +775,7 @@ impl PlacerSources {
             return false;
         };
         (parent == scope || (self.random && self.include_subpacks && folder_within(inv, parent, scope)))
+            && !self.browser.hidden(inv, row)
             && inv.folders.get(&parent).is_some_and(|f| f.items.contains(&row))
             && object(inv, row) == Some(item)
     }

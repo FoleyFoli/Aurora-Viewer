@@ -25,9 +25,6 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
         tr!("arrange-ready")
     };
     let permitted = !world.rlva.has("showinv");
-    let roots = tool.placement_group.roots();
-    let count = roots.len() + tool.selected_draft_ids().len();
-    let single = (count == 1 && roots.len() == 1).then(|| roots[0]);
     let line_number = tool
         .active_line_id()
         .filter(|_| tool.arrange_line.as_ref().is_some_and(|line| !line.drawing))
@@ -65,6 +62,18 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
     if !tool.local_mode {
         single_line(ui, &tr!("arrange-source-line", name = source_name.unwrap_or("—")), false, 20.);
     }
+    selection_info(ui, p, tool, world);
+}
+
+pub(super) fn selection_info(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+    tool.arrange_selection_summary(world);
+    let placing = tool.arrange_placing();
+    let editing = tool.placement_group.enabled;
+    let sampling = tool.arrange_sample_busy();
+    let permitted = !world.rlva.has("showinv");
+    let roots = tool.placement_group.roots();
+    let count = roots.len() + tool.selected_draft_ids().len();
+    let single = (count == 1 && roots.len() == 1).then(|| roots[0]);
     if !tool.arrange_selecting() && !editing && count == 0 {
         return;
     }

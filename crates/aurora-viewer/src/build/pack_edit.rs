@@ -28,6 +28,45 @@ pub(crate) fn row_destination(inv: &Inventory, id: Uuid) -> Option<Uuid> {
     }
 }
 
+pub(crate) fn pack_link(inv: &Inventory, row: Uuid) -> bool {
+    inv.items
+        .get(&row)
+        .is_some_and(|i| i.asset_type == 24 && pack_folder(inv, i.parent))
+}
+
+pub(crate) fn remove_link(
+    inv: &Inventory,
+    item: Uuid,
+    parent: Uuid,
+    protected: &HashSet<Uuid>,
+    facts: &crate::ui::inventory::Facts,
+) -> Result<(Mutation, Uuid), EditError> {
+    if actions::parent(inv, item) != Some(parent) {
+        return Err(EditError::Refused(aurora_i18n::tr!("placer-packs-readonly").into()));
+    }
+    let trash = actions::system(inv, 14).ok_or_else(|| EditError::Refused(aurora_i18n::tr!("common-trash-folder-not-found").into()))?;
+    move_link(inv, item, trash, true, protected, facts)
+}
+
+pub(crate) fn move_link(
+    inv: &Inventory,
+    item: Uuid,
+    to: Uuid,
+    trash: bool,
+    protected: &HashSet<Uuid>,
+    facts: &crate::ui::inventory::Facts,
+) -> Result<(Mutation, Uuid), EditError> {
+    if !pack_link(inv, item)
+        || actions::parent(inv, item) == Some(to)
+        || (!trash && !pack_folder(inv, to))
+        || !facts.rlva.removable(inv, item)
+    {
+        return Err(EditError::Refused(aurora_i18n::tr!("placer-packs-readonly").into()));
+    }
+    let mutation = actions::move_selection(inv, &[item], to, protected, &facts.worn)?;
+    Ok((mutation, if trash { actions::parent(inv, item).unwrap_or(to) } else { item }))
+}
+
 /// Pack links may have their own display name. The ordinary inventory's F2 is
 /// disabled on links; this tool explicitly patches the link UUID, not its target.
 pub(crate) fn rename(inv: &Inventory, id: Uuid, draft: &str) -> Result<Option<Mutation>, String> {
@@ -179,6 +218,37 @@ pub(crate) fn duplicate_pack_rows(inv: &mut Inventory, to: Uuid, ids: &[Uuid]) -
 mod tests {
     use super::super::object_placer_source::tests::{id, inventory};
     use super::*;
+
+    #[test]
+    fn arrange_browser_link_operations_never_move_originals_or_real_pack_folders() {
+        let mut inv = inventory();
+        let facts = crate::ui::inventory::Facts::default();
+        let protected = HashSet::new();
+        // Supply a normal personal Trash folder without moving any of the fixture's source rows.
+        let mut trash = inv.folders[&id(6)].clone();
+        trash.info.id = id(98);
+        trash.info.name = "Trash".into();
+        trash.info.type_default = 14;
+        trash.items.clear();
+        trash.children.clear();
+        inv.folders.insert(id(98), trash);
+        inv.folders.get_mut(&id(1)).unwrap().children.push(id(98));
+        let (moved, _) = move_link(&inv, id(20), id(5), false, &protected, &facts).unwrap();
+        assert!(
+            matches!(moved.operations.as_slice(), [Operation::Patch {id:row,body,..}] if *row==id(20)&&body["parent_id"].as_uuid()==id(5))
+        );
+        let (removed, _) = remove_link(&inv, id(20), id(4), &protected, &facts).unwrap();
+        assert!(
+            matches!(removed.operations.as_slice(), [Operation::Patch {id:row,body,..}] if *row==id(20)&&body["parent_id"].as_uuid()==id(98))
+        );
+        // Reparent the real object directly inside the pack to exercise that distinct case.
+        inv.items.get_mut(&id(10)).unwrap().parent = id(4);
+        for real in [id(10), id(5)] {
+            assert!(remove_link(&inv, real, id(4), &protected, &facts).is_err());
+        }
+        assert!(remove_link(&inv, id(20), id(5), &protected, &facts).is_err());
+        assert!(remove_link(&inv, id(20), id(4), &HashSet::from([id(20)]), &facts).is_err());
+    }
 
     #[test]
     fn placer_pack_rename_addresses_only_the_link_and_respects_collection_boundary() {

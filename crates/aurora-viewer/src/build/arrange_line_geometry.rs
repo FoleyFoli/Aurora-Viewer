@@ -48,6 +48,17 @@ pub(super) fn legacy_polyline(points: &[Vec3], smooth: bool) -> Vec<Vec3> {
     out
 }
 
+/// Circular-arc cubic stretched along its two guide legs. A right angle
+/// produces a quarter ellipse; an exact reversal collapses both end handles.
+fn basic_controls(start: Vec3, guide: Vec3, end: Vec3) -> [Vec3; 4] {
+    let incoming = guide - start;
+    let outgoing = end - guide;
+    let dot = incoming.normalize_or_zero().dot(outgoing.normalize_or_zero()).clamp(-1., 1.);
+    let half_cos = ((1. + dot) * 0.5).sqrt();
+    let fraction = (4. / 3.) * half_cos / (1. + half_cos);
+    [start, start + incoming * fraction, end - outgoing * fraction, end]
+}
+
 #[derive(Default)]
 pub(super) struct Path {
     pub points: Vec<Vec3>,
@@ -64,17 +75,7 @@ impl Path {
     fn segment(&mut self, points: &[Vec3]) {
         match points {
             [a, b] => self.push_edge(*b, *b - *a, *b - *a),
-            [a, guide, end] => {
-                // A circular-arc cubic, stretched independently along the guide's two legs.
-                // At a right angle this gives a quarter ellipse (handle fraction 0.552285).
-                // The half-angle identity is finite for straight paths and exact reversals.
-                let in_leg = *guide - *a;
-                let out_leg = *end - *guide;
-                let dot = in_leg.normalize_or_zero().dot(out_leg.normalize_or_zero()).clamp(-1., 1.);
-                let cos_half = ((1. + dot) * 0.5).sqrt();
-                let fraction = (4. / 3.) * cos_half / (1. + cos_half);
-                self.cubic([*a, *a + in_leg * fraction, *end - out_leg * fraction, *end], 0);
-            }
+            [a, guide, end] => self.cubic(basic_controls(*a, *guide, *end), 0),
             [a, b, c, d] => self.cubic([*a, *b, *c, *d], 0),
             _ => {}
         }
@@ -229,6 +230,20 @@ pub(super) fn right_angle(before: Vec3, pivot: Vec3, point: Vec3, tolerance_degr
     Some((pivot.truncate() + normal * normal.dot(outgoing)).extend(point.z))
 }
 
+/// Keep a new span on the forward ray of the previous end tangent in plan view.
+pub(super) fn forward_tangent(start: Vec3, guide: Vec3, join: Vec3, point: Vec3, tolerance_degrees: f32) -> Option<Vec3> {
+    let [a, b, c, _] = basic_controls(start, guide, join);
+    // When an endpoint derivative vanishes, the first distinct control gives
+    // the direction of travel arbitrarily close to that endpoint.
+    let incoming = [c, b, a].into_iter().find(|p| *p != join)?;
+    let incoming = (join - incoming).truncate().try_normalize()?;
+    let outgoing = (point - join).truncate();
+    if incoming.dot(outgoing.try_normalize()?) < tolerance_degrees.to_radians().cos() {
+        return None;
+    }
+    Some((join.truncate() + incoming * incoming.dot(outgoing)).extend(point.z))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +295,21 @@ mod tests {
         let (centres, tangents) = curve.stops(1, 40.);
         assert_eq!(centres, vec![Vec3::ZERO]);
         assert!(tangents[0].abs_diff_eq(Vec3::Y, 0.0001));
+    }
+
+    #[test]
+    fn arrange_line_continuous_tangent_uses_forward_curve_direction_and_keeps_height() {
+        let a = Vec3::ZERO;
+        let b = Vec3::X * 6.;
+        let join = b + Vec3::Y * 4.;
+        let near = join + Vec3::new(0.1, 5., 2.);
+        assert_eq!(forward_tangent(a, b, join, near, 5.), Some(Vec3::new(6., 9., 2.)));
+        assert!(forward_tangent(a, b, join, join - Vec3::Y, 5.).is_none());
+        assert!(forward_tangent(a, b, b + Vec3::Z, near, 5.).is_none());
+        assert!(forward_tangent(a, a, a, near, 5.).is_none());
+        // A folded-back basic handle can collapse to a straight from A to C.
+        let joined = Vec3::X * 3.;
+        assert_eq!(forward_tangent(a, b, joined, b, 5.), Some(b));
     }
 
     #[test]

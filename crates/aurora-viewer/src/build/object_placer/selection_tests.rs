@@ -59,12 +59,68 @@ fn arrange_whole_line_selection_moves_the_guide_and_each_member_once_with_an_ind
     for modifier in [shift, ctrl, shift] {
         h.tool.arrange_down(&h.world, &settings, &scene, box_start, modifier);
         h.tool.arrange_hover(&h.world, &settings, Some(&scene), box_end, modifier, false);
+        assert_eq!(h.tool.preview_box_lines().collect::<Vec<_>>(), vec![row.id]);
+        assert!(row.members.iter().all(|id| h.tool.arrange_local_highlighted(*id)));
+        // Before release, the preview changes while journal selection is untouched.
+        assert_eq!(h.tool.selected_draft_ids().contains(&row.members[0]), modifier.ctrl);
         h.tool.arrange_up(&h.world, &settings, Some(&scene), box_end, modifier);
         assert_eq!(
             h.tool.selected_draft_ids().len(),
             if modifier.ctrl { 1 } else { 1 + row.members.len() }
         );
     }
+
+    // Relative precision edits operate on the same captured formation and guide.
+    assert!(h.tool.request_local_formation(Some([2.5, 35., 100.])));
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), bench_cursor, normal, true);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let raised = book.entry(bench.id).unwrap();
+    assert!((raised.position[2] - bench.position[2] - 2.5).abs() < 0.002);
+    assert_ne!(raised.rotation, bench.rotation);
+    let raised_row = book.line(row.id).unwrap();
+    assert_eq!(raised_row.members, row.members);
+    for (a, b) in raised_row.anchors.iter().zip(&row.anchors) {
+        assert!((a[2] - b[2] - 2.5).abs() < 0.002);
+    }
+    book.undo().unwrap();
+    assert_eq!(book.line(row.id), Some(&row));
+    assert_eq!(book.entries(), original.as_slice());
+
+    // Moving from the selected bench body carries both targets with the same delta.
+    // The group gizmo is centred between the bench and the hedges.
+    let dest = (bench_cursor.0 + 36., bench_cursor.1 - 16.);
+    h.tool.arrange_down(&h.world, &settings, &scene, bench_cursor, normal);
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), dest, normal, false);
+    assert!(h.tool.local_carry_active());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), original.as_slice());
+    assert!(h.tool.cancel_arrange_local_gesture());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), original.as_slice());
+    assert_eq!(h.tool.selected_draft_ids().len(), row.members.len() + 1);
+
+    h.tool.arrange_down(&h.world, &settings, &scene, bench_cursor, normal);
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), dest, normal, false);
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), dest, normal);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let delta = Vec3::from_array(book.entry(bench.id).unwrap().position) - Vec3::from_array(bench.position);
+    assert!(delta.length() > 0.1);
+    for e in &original {
+        assert!((Vec3::from_array(book.entry(e.id).unwrap().position) - Vec3::from_array(e.position)).abs_diff_eq(delta, 0.003));
+    }
+    book.undo().unwrap();
+    assert_eq!(book.line(row.id), Some(&row));
+    assert_eq!(book.entries(), original.as_slice());
+
+    // A button-initiated carry is dropped only by an actual world click,
+    // including after a camera gesture or an unmatched mouse release.
+    assert!(h.tool.arm_arrange_local_move());
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), dest, normal, false);
+    assert!(h.tool.local_carry_active());
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), dest, normal);
+    assert!(h.tool.local_carry_active());
+    h.tool.suspend_draft_transform();
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), dest, normal);
+    assert!(h.tool.local_carry_active());
+    assert!(h.tool.cancel_arrange_local_gesture());
 
     // Pick an actual native handle. The bounding centre depends on the group's objects.
     let grab = (270..415)
@@ -111,6 +167,15 @@ fn arrange_whole_line_selection_moves_the_guide_and_each_member_once_with_an_ind
         );
         assert!(h.tool.object_placer.draft_scalable(&h.world, entry.item));
     }
+    let chord = Mods {
+        ctrl: true,
+        shift: true,
+        ..normal
+    };
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), bench_cursor, chord, false);
+    assert_eq!(h.tool.draft_gizmo_mode(), super::super::EditMode::Stretch);
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), bench_cursor, normal, false);
+    assert_eq!(h.tool.draft_gizmo_mode(), super::super::EditMode::Move);
     for mode in [super::super::EditMode::Rotate, super::super::EditMode::Stretch] {
         h.tool.set_draft_gizmo_mode(mode);
         let grab = (190..440)
@@ -159,4 +224,76 @@ fn arrange_whole_line_selection_moves_the_guide_and_each_member_once_with_an_ind
         book.undo().unwrap();
         assert_eq!(book.line(row.id), Some(&row));
     }
+}
+
+#[test]
+fn arrange_existing_selection_carry_uses_place_adjustments_and_drops_once() {
+    let (mut h, mut scene, settings) = draft_gesture_fixture();
+    let normal = Mods::default();
+    let start = (280., 340.);
+    h.tool.arrange_down(&h.world, &settings, &scene, start, normal);
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), start, normal);
+    h.tool.enter_arrange_select(&h.world);
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    h.tool.arrange_down(&h.world, &settings, &scene, start, normal);
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), start, normal);
+    let before = h.tool.draft_book.as_ref().unwrap().entries()[0].clone();
+    let revision = h.tool.draft_book.as_ref().unwrap().revision();
+    h.tool.object_placer.samples.insert(
+        before.item,
+        Sample {
+            asset: h.world.inventory.items[&before.item].asset_id,
+            root: Uuid::new_v4(),
+            authored_rotation: Quat::IDENTITY,
+            authored_size: Vec3::ONE,
+            shown_size: Vec3::ONE,
+            quotes: Default::default(),
+            fresh_rez: true,
+            prepared_scale: Some(PlacementScale::Ready),
+        },
+    );
+    let aim = (320., 320.);
+    let hover = |h: &mut Harness, at, mods| h.tool.arrange_hover(&h.world, &settings, Some(&scene), at, mods, false);
+    assert!(h.tool.arm_arrange_local_move());
+    hover(&mut h, aim, normal);
+    let shift = Mods { shift: true, ..normal };
+    let ctrl = Mods { ctrl: true, ..normal };
+    let both = Mods {
+        ctrl: true,
+        shift: true,
+        ..normal
+    };
+    hover(&mut h, aim, shift);
+    let high = (320., 300.);
+    hover(&mut h, high, shift);
+    hover(&mut h, high, normal);
+    hover(&mut h, high, ctrl);
+    let turn = (340., 300.);
+    hover(&mut h, turn, ctrl);
+    hover(&mut h, turn, normal);
+    hover(&mut h, turn, both);
+    assert_eq!(h.tool.draft_gizmo_mode(), super::super::EditMode::Stretch);
+    let large = (340., 280.);
+    hover(&mut h, large, both);
+    hover(&mut h, large, shift);
+    hover(&mut h, large, normal);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), std::slice::from_ref(&before));
+    h.tool.arrange_down(&h.world, &settings, &scene, large, normal);
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), large, normal);
+    assert!(!h.tool.local_carry_active());
+    assert_eq!(h.tool.selected_draft_ids(), [before.id]);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert_eq!(book.revision(), revision + 1);
+    assert_eq!(book.entries().len(), 1);
+    let placed = book.entry(before.id).unwrap();
+    assert!((placed.position[2] - before.position[2] - 0.2).abs() < 0.003);
+    assert!(
+        Quat::from_array(placed.rotation)
+            .dot(Quat::from_rotation_z(-10_f32.to_radians()) * Quat::from_array(before.rotation))
+            .abs()
+            > 0.99999
+    );
+    assert!(Vec3::from_array(placed.scale).abs_diff_eq(Vec3::from_array(before.scale) * 1.1, 1e-4));
+    book.undo().unwrap();
+    assert_eq!(book.entry(before.id), Some(&before));
 }

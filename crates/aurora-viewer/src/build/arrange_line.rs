@@ -236,10 +236,10 @@ impl BuildTool {
             .collect();
         let prior = self.arrange_line.as_ref();
         let mode = if self.local_mode {
-            prior
-                .map(|line| line.mode)
-                .filter(|mode| *mode != LineMode::Legacy)
-                .unwrap_or(LineMode::Straight)
+            match self.preferred_line_shape {
+                LineMode::Legacy => LineMode::Straight,
+                shape => shape,
+            }
         } else {
             LineMode::Legacy
         };
@@ -1212,11 +1212,19 @@ impl BuildTool {
                 if let Some(kind) = d.snapped {
                     let label = match kind {
                         LineSnapKind::Straight => aurora_i18n::tr!("arrange-line-finish-straight"),
+                        LineSnapKind::BasicCurve => aurora_i18n::tr!("arrange-line-finish-curve"),
+                        LineSnapKind::FinishChain => aurora_i18n::tr!("arrange-line-finish-chain"),
+                        LineSnapKind::Tangent => aurora_i18n::tr!("arrange-line-hit-tangent"),
                         LineSnapKind::Endpoint => aurora_i18n::tr!("arrange-line-hit-end"),
                         LineSnapKind::Node => aurora_i18n::tr!("arrange-line-snap-node"),
                         LineSnapKind::Path => aurora_i18n::tr!("arrange-line-hit-path"),
                         LineSnapKind::RightAngle => aurora_i18n::tr!("arrange-line-hit-right"),
                     };
+                    if kind == LineSnapKind::Tangent
+                        && let Some(pivot) = d.points.last()
+                    {
+                        p.line_cased(*pivot, at, color, 1.5);
+                    }
                     if kind == LineSnapKind::RightAngle {
                         let index = d.pressed.and_then(|(_, handle, _)| handle).unwrap_or(d.points.len());
                         if let Some((before, pivot)) = d.angle_axes(index) {

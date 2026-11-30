@@ -6,7 +6,13 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod marquee;
+
 type Pixel = (f32, f32);
+
+#[path = "selection_menu.rs"]
+mod selection_menu;
+pub(crate) use selection_menu::{ArrangeMenuPick, ArrangeMenuSelection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -39,6 +45,7 @@ pub(in crate::build) struct Selection {
     sampled: Option<(Pixel, glam::Mat4, Instant)>,
     press: Option<Press>,
     group_press: bool,
+    marquee: marquee::Marquee,
 }
 
 impl BuildTool {
@@ -116,6 +123,24 @@ impl BuildTool {
         self.arrange_select = Default::default();
     }
 
+    pub(in crate::build) fn local_select_pressed(&self) -> bool {
+        self.arrange_select.press.is_some()
+    }
+    pub(in crate::build) fn cancel_local_select_press(&mut self) {
+        self.drop_selection_press();
+    }
+
+    pub(in crate::build) fn selection_support(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        scene: &Scene,
+        cursor: Pixel,
+    ) -> Option<glam::Vec3> {
+        let ray = self.cam.ray(cursor.0, cursor.1);
+        self.arrange_scene_contact(world, s, scene, ray).map(|h| h.point)
+    }
+
     pub(super) fn has_selection_press(&self) -> bool {
         self.arrange_select.press.is_some() || self.arrange_select.group_press
     }
@@ -125,6 +150,7 @@ impl BuildTool {
             self.rect = None;
             self.rect_walked = false;
         }
+        self.arrange_select.marquee.clear();
         self.arrange_select.group_press = false;
         self.arrange_select.hover = None;
         self.arrange_select.sampled = None;
@@ -134,6 +160,7 @@ impl BuildTool {
         self.open
             && self.tool == Tool::ObjectPlacer
             && (self.arrange_select.hover == Some(Target::Draft(id))
+                || self.arrange_select.marquee.objects.contains(&id)
                 || self.arrange_select.local.contains(&LocalSelection::Object(id))
                 || self
                     .draft_book
@@ -147,7 +174,13 @@ impl BuildTool {
             Some(Target::World(id)) => Some(id),
             _ => None,
         };
-        for id in self.arrange_outline_roots().iter().copied().chain(hover) {
+        for id in self
+            .arrange_outline_roots()
+            .iter()
+            .copied()
+            .chain(hover)
+            .chain(self.arrange_select.marquee.world.iter().copied())
+        {
             if let Some(root) = world.objects.index_of_uuid(&id) {
                 prims.extend(family(world, root));
             }
@@ -278,7 +311,13 @@ impl BuildTool {
         blocked: bool,
     ) -> bool {
         let dragging = !self.arrange_select.live_members.is_empty();
-        if !dragging && (blocked || mods.shift || mods.ctrl || self.has_selection_press() || self.object_placer.world_menu_paused) {
+        let stretch_chord = mods.shift && mods.ctrl && self.draft_gizmo_mode() == crate::build::EditMode::Stretch;
+        if !dragging
+            && (blocked
+                || ((mods.shift || mods.ctrl) && !stretch_chord)
+                || self.has_selection_press()
+                || self.object_placer.world_menu_paused)
+        {
             return false;
         }
         let keys = self.arrange_world_keys(world, s);
@@ -387,6 +426,18 @@ impl BuildTool {
         if !neutral && !mods.shift && !extending {
             return false;
         }
+        if neutral && self.local_carry_active() {
+            self.press_local_carry();
+            return true;
+        }
+        self.show_selection_stretch(world, mods);
+        if neutral && mods.ctrl && mods.shift && !mods.alt {
+            // No Ctrl+Shift click or box may silently remove a selection.
+            if self.draft_gizmo_mode() == crate::build::EditMode::Stretch && !self.world_gizmo_down(world, s, cursor) {
+                self.draft_gizmo_down(world, s, scene, cursor);
+            }
+            return true;
+        }
         if neutral && !mods.shift && !mods.ctrl {
             if self.world_gizmo_down(world, s, cursor) || self.draft_gizmo_down(world, s, scene, cursor) {
                 return true;
@@ -432,7 +483,22 @@ impl BuildTool {
             self.arrange_select.hover = None;
             return false;
         }
-        if neutral && !mods.shift && !mods.ctrl && self.draft_gizmo_hover(world, s, scene, cursor, blocked) {
+        if neutral && let Some(scene) = scene {
+            self.poll_formation_request(world, s, scene, cursor, blocked);
+            if blocked && self.local_move_pending() {
+                return true;
+            }
+            if self.local_carry_active() {
+                self.update_local_carry(world, s, scene, cursor, mods, blocked);
+                return true;
+            }
+        }
+        self.show_selection_stretch(world, mods);
+        if neutral
+            && self.arrange_select.press.is_none()
+            && (!mods.shift && !mods.ctrl || mods.shift && mods.ctrl || self.local_handle_dragging())
+            && self.draft_gizmo_hover(world, s, scene, cursor, blocked)
+        {
             self.arrange_select.hover = None;
             return true;
         }
@@ -445,7 +511,15 @@ impl BuildTool {
         } else if let Some(press) = self.arrange_select.press {
             self.rect_walked |= rect_dragged(press.start, cursor, self.cam.ppp);
             if self.rect_walked {
+                if let Some(scene) = scene
+                    && self.begin_selected_body_drag(world, s, scene, press, cursor, mods)
+                {
+                    return true;
+                }
                 self.rect = Some((press.start, cursor, press.mods.shift || press.mods.ctrl));
+                if let Some(scene) = scene {
+                    self.preview_selection_box(world, s, scene, press, cursor);
+                }
                 self.arrange_select.hover = None;
             }
         } else if !self
@@ -456,6 +530,28 @@ impl BuildTool {
             self.arrange_select.hover = scene.and_then(|scene| self.selection_hit(world, s, scene, cursor)).map(|h| h.0);
             self.arrange_select.sampled = Some((cursor, self.cam.view_proj, Instant::now()));
         }
+        true
+    }
+
+    fn begin_selected_body_drag(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        scene: &Scene,
+        press: Press,
+        cursor: Pixel,
+        mods: Mods,
+    ) -> bool {
+        if !self.arrange_selecting() || press.mods.shift || press.mods.ctrl || self.placement_group.count() != 0 {
+            return false;
+        }
+        let Some(Target::Draft(id)) = press.hit else { return false };
+        if !self.selected_draft_ids().contains(&id) || !self.begin_local_carry(world, s, scene, press.start, false) {
+            return false;
+        }
+        self.rect = None;
+        self.arrange_select.hover = None;
+        self.update_local_carry(world, s, scene, cursor, mods, false);
         true
     }
 
@@ -518,6 +614,18 @@ impl BuildTool {
         let neutral = self.arrange_selecting();
         let blocked =
             mods.alt || self.object_placer.world_menu_paused || self.object_placer.sources.picker.is_some() || world.rlva_drops_picks();
+        if neutral && self.local_carry_active() {
+            if blocked {
+                self.suspend_draft_transform();
+            } else if self.local_drop_requested() {
+                if let Some(scene) = scene {
+                    self.update_local_carry(world, s, scene, cursor, mods, false);
+                }
+                self.finish_local_carry(world, scene, false);
+            }
+            self.drop_selection_press();
+            return true;
+        }
         if neutral && !self.has_selection_press() {
             self.draft_gizmo_hover(world, s, scene, cursor, blocked);
             if self.draft_gizmo_up(world, scene, blocked) {
@@ -533,27 +641,28 @@ impl BuildTool {
         };
         let dragged = std::mem::take(&mut self.rect_walked) || rect_dragged(press.start, cursor, self.cam.ppp);
         self.rect = None;
+        self.arrange_select.marquee.clear();
         self.arrange_select.sampled = None;
         let Some(scene) = scene.filter(|_| !blocked) else { return true };
         if dragged {
-            let rect = egui::Rect::from_two_pos(press.start.into(), cursor.into());
-            let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
-            let mut local = scene.box_arrange_local(world, &self.cam, rect, s.select_surrounding, reach);
-            if reach.is_some() && !press.mods.ctrl {
-                local.retain(|id| self.row_within_selection_reach(world, *id, reach));
+            // A full body drag may arrive between two render ticks.
+            if self.begin_selected_body_drag(world, s, scene, press, cursor, mods) {
+                self.finish_local_carry(world, Some(scene), false);
+                return true;
             }
-            let live = self.arrange_box_hits(world, s, Some(scene), press.start, cursor);
-            self.apply_arrange_hits(
-                world,
-                local.into_iter().map(Target::Draft).chain(live.into_iter().map(Target::World)),
-                press.mods,
-            );
+            let hits = self.selection_box_hits(world, s, scene, press, cursor);
+            self.apply_arrange_hits(world, hits, press.mods);
         } else {
             let hit = self.selection_hit(world, s, scene, cursor).map(|h| h.0);
             if hit != press.hit {
                 return true;
             }
             self.apply_arrange_hits(world, hit, press.mods);
+            if neutral && hit.is_none() && !press.mods.ctrl && !press.mods.shift {
+                self.cancel_arrange_line();
+                self.arrange_enter_place_on_empty(world);
+                return true;
+            }
             if !neutral
                 && press.mods.shift
                 && !press.mods.ctrl

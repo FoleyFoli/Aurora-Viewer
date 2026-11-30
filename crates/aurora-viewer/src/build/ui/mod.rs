@@ -76,6 +76,7 @@ pub struct Env<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     ArrangeDelete(Vec<Uuid>),
+    ArrangeFindOriginal(Uuid),
     PlacerEdit(crate::build::object_placer_source::PackEdit),
     PlacerCommand {
         item: Uuid,
@@ -584,6 +585,7 @@ pub fn show(
     let restore_text = name_focus::pending(ctx);
     press_takes_build_field_focus(ctx);
     let before = s.clone();
+    tool.preferred_line_shape = s.arrange_line_shape;
     let property_lines_before = *env.property_lines;
     // drafts belong to the selection they were typed for
     if tool.ui.last_selection != tool.selection {
@@ -891,6 +893,7 @@ pub fn show(
     } else {
         status_notice(ctx, p, tool);
     }
+    s.arrange_line_shape = tool.preferred_line_shape;
     *s != before || *env.property_lines != property_lines_before
 }
 

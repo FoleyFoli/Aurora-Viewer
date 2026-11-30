@@ -43,7 +43,51 @@ impl Request {
     }
 }
 
+impl BuildTool {
+    pub(crate) fn can_make_live(&self, world: &World) -> bool {
+        self.draft_context_matches(world)
+            && !self.draft_publishing()
+            && !world.rlva.has("showinv")
+            && !world.rlva_drops_picks()
+            && world.rlva_can_rez(None)
+            && self.draft_book.as_ref().is_some_and(|book| {
+                let totals = book.summary();
+                !book.write_failed() && totals.local > 0 && totals.in_flight == 0
+            })
+    }
+
+    pub(crate) fn menu_make_live(&mut self, ctx: &egui::Context, world: &World) {
+        if !self.can_make_live(world) {
+            return;
+        }
+        let request = Request::snapshot(self.draft_book.as_ref().unwrap(), self.selected_draft_ids());
+        if request.needs_confirmation(self.draft_session.finalize_after_edits) {
+            ctx.data_mut(|d| d.insert_temp(request_id(world), request));
+        } else {
+            self.publish_local_entries(world, &request.all);
+        }
+    }
+}
+
+fn request_id(world: &World) -> egui::Id {
+    egui::Id::unique((
+        "arrange-make-live",
+        world.agent_id,
+        world.main_region,
+        world
+            .main_region
+            .and_then(|h| world.regions.get(&h))
+            .and_then(|r| r.info.as_ref())
+            .map(|i| i.region_id),
+    ))
+}
+
 pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+    let id = request_id(world);
+    let can_publish = tool.can_make_live(world);
+    if !can_publish {
+        ui.data_mut(|data| data.remove::<Request>(id));
+    }
     let valid = tool.draft_context_matches(world);
     if !valid || tool.draft_book.as_ref().is_some_and(|b| b.write_failed()) {
         if !tool.draft_session.notice.is_empty() || tool.draft_book.as_ref().is_some_and(|b| b.write_failed()) {
@@ -64,16 +108,6 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     if world.rlva.has("showinv") || world.rlva_drops_picks() {
         return;
     }
-    let id = egui::Id::unique((
-        "arrange-make-live",
-        world.agent_id,
-        world.main_region,
-        world
-            .main_region
-            .and_then(|h| world.regions.get(&h))
-            .and_then(|r| r.info.as_ref())
-            .map(|i| i.region_id),
-    ));
     let totals = tool.draft_book.as_ref().unwrap().summary();
     let mut auto = tool.draft_session.finalize_after_edits;
     if widgets::checkbox(ui, p, &mut auto, tr!("arrange-finalize-edits")).changed() {
@@ -96,18 +130,11 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
                 tool.stop_draft_queue();
             }
         } else if ui
-            .add_enabled_ui(totals.local > 0 && totals.in_flight == 0 && world.rlva_can_rez(None), |ui| {
-                widgets::flat_button(ui, p, tr!("arrange-make-live"))
-            })
+            .add_enabled_ui(can_publish, |ui| widgets::flat_button(ui, p, tr!("arrange-make-live")))
             .inner
             .clicked()
         {
-            let request = Request::snapshot(tool.draft_book.as_ref().unwrap(), tool.selected_draft_ids());
-            if request.needs_confirmation(auto) {
-                ui.data_mut(|d| d.insert_temp(id, request));
-            } else {
-                tool.publish_local_entries(world, &request.all);
-            }
+            tool.menu_make_live(ui.ctx(), world);
         }
         if tool.local_mode {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -119,6 +146,7 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
                         tool.arrange_sample_begin(world);
                     }
                 }
+                super::browser_diagnostics::button(ui, p, tool, world);
                 if totals.local > 0 {
                     ui.weak(tr!("arrange-local-count", count = totals.local));
                 }
@@ -127,10 +155,10 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
             ui.weak(tr!("arrange-local-count", count = totals.local));
         }
     });
-    if !busy {
+    if !tool.local_mode && !busy {
         draft_entries::recovery(ui, p, tool, world);
     }
-    if !tool.draft_session.notice.is_empty() {
+    if !tool.local_mode && !tool.draft_session.notice.is_empty() {
         ui.colored_label(p.amber, &tool.draft_session.notice);
     }
     let Some(request) = ui.data(|d| d.get_temp::<Request>(id)) else {
@@ -170,8 +198,16 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
             }
         });
     });
-    if let Some(selected) = answer {
-        tool.publish_local_entries(world, if selected { &request.selected } else { &request.all });
+    if let Some(selected) = answer
+        && tool.can_make_live(world)
+    {
+        let ids = if selected { &request.selected } else { &request.all };
+        if tool.draft_book.as_ref().is_some_and(|book| {
+            ids.iter()
+                .all(|id| book.entry(*id).is_some_and(|entry| entry.status == DraftStatus::Local))
+        }) {
+            tool.publish_local_entries(world, ids);
+        }
     }
     if answer.is_some() || cancelled || modal.should_close() || busy || totals.local == 0 {
         ui.data_mut(|d| d.remove::<Request>(id));

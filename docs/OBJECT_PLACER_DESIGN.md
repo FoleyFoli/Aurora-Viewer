@@ -1,6 +1,6 @@
 # Asset Placement prototype study
 
-For Build 22 controls and design decisions, see the [Arrange interaction map](ARRANGE_INTERACTIONS.md).
+For Build 23 controls and design decisions, see the [Arrange interaction map](ARRANGE_INTERACTIONS.md).
 
 This document records the original mini-editor and the reasoning behind it.
 The native tool now has separate pack and asset arrows, modifier-key adjustments,
@@ -9,7 +9,7 @@ For current controls and an offline test of the viewer, see the [Asset Placement
 
 ## Design notes after Build 22
 
-The following are proposed interaction checks for a later build. The [Arrange interaction map](ARRANGE_INTERACTIONS.md#next-design-review) records the gestures.
+These interaction checks informed Build 23. The [Arrange interaction map](ARRANGE_INTERACTIONS.md#next-design-review) records the gestures.
 
 - Draw the same hedge row twice. Use **Curve** with three distinct clicks, then **Complex Curve** with the same three clicks and a repeat on the endpoint. Compare the preview, final guide, and object positions. For a continuous row, start the next span along the previous curve’s forward tangent, then move off the guide to make a deliberate corner.
 - With auto-finalize on, complete one Continuous span and start another. Esc should keep only the completed span locally and leave Line ready. A second Esc should return to **Select**. Re-enter Line and check the chosen drawing shape, including after inspecting a saved line of another shape.

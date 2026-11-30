@@ -238,3 +238,97 @@ fn arrange_inline_empty_collection_keeps_inventory_visible() {
     assert!(personal.width() < 228. && personal.width() > 150.);
     assert!(m.tool.object_placer.sources.selected.is_none());
 }
+
+#[test]
+fn arrange_browser_search_collapse_and_arrow_geometry_preserve_the_active_source() {
+    let mut m = Manager::new();
+    m.inline = true;
+    m.tool.local_mode = true;
+    {
+        let s = &mut m.tool.object_placer.sources;
+        s.close_picker();
+        s.select_inline(&m.inv, id(6));
+    }
+    m.draw(vec![], 340., 300.);
+    let original = m.tool.object_placer.sources.display_row(&m.inv);
+    let positions = [false, true].map(|forward| m.rect(("arrange-inline-cycle", forward)));
+    assert!(positions[1].left() - positions[0].right() > 150.);
+    {
+        let tree = &mut m.tool.ui.placer_tree;
+        tree.query = "pine".into();
+        tree.invalidate();
+    }
+    m.draw(vec![], 340., 300.);
+    assert!(m.rect(("pack-tree-row", id(11))).width() > 100.);
+    assert!(m.rect(("pack-tree-row", id(21))).width() > 100.);
+    assert_eq!(m.tool.object_placer.sources.selected, Some(id(6)));
+    assert_eq!(m.tool.object_placer.sources.display_row(&m.inv), original);
+    assert_eq!(positions, [false, true].map(|forward| m.rect(("arrange-inline-cycle", forward))));
+    m.tool.ui.placer_tree.collapsed = true;
+    m.draw(vec![], 340., 300.);
+    let compact = [false, true].map(|forward| m.rect(("arrange-inline-cycle", forward)));
+    assert_eq!((positions[0].left(), positions[1].right()), (compact[0].left(), compact[1].right()));
+    assert!(compact[0].top() < positions[0].top());
+    m.click(compact[1].center(), egui::PointerButton::Primary);
+    assert_ne!(m.tool.object_placer.sources.display_row(&m.inv), original);
+    assert_eq!(m.tool.object_placer.sources.selected, Some(id(6)));
+}
+
+#[test]
+fn arrange_browser_hidden_subtree_leaves_aliases_native_inventory_and_selection_untouched() {
+    let mut m = Manager::new();
+    m.inline = true;
+    m.tool.local_mode = true;
+    let s = &mut m.tool.object_placer.sources;
+    s.close_picker();
+    s.select_inline(&m.inv, id(6));
+    s.browser.change(None, Some(true));
+    let revision = s.explicit_revision;
+    m.tool.ui.placer_tree.ask_remove(&m.inv, s, id(6));
+    s.refresh(&mut m.inv);
+    s.apply_filter(s.candidates.clone());
+    assert!(s.candidates.is_empty());
+    assert!(s.browser.hidden(&m.inv, id(10)));
+    assert!(!s.browser.hidden(&m.inv, id(20)));
+    assert_eq!(s.explicit_revision, revision);
+    assert_eq!(s.selected, Some(id(6)));
+    assert!(m.inv.folders[&id(6)].items.contains(&id(10)));
+    s.set_hidden(&m.inv, id(6), false);
+    s.refresh(&mut m.inv);
+    assert!(s.candidates.contains(&id(10)));
+    m.tool.ui.placer_tree.ask_remove(&m.inv, s, id(20));
+    assert!(s.is_queued(&PackEdit::RemoveLink {
+        item: id(20),
+        parent: id(4)
+    }));
+    assert!(m.inv.items.contains_key(&id(10)));
+}
+
+#[test]
+fn arrange_browser_dragging_a_pack_link_moves_only_that_link_without_activating_it() {
+    let mut m = Manager::new();
+    m.inline = true;
+    m.tool.local_mode = true;
+    m.tool.object_placer.sources.close_picker();
+    m.draw(vec![], 340., 300.);
+    let pack = m.rect(("pack-tree-row", id(4)));
+    m.click(egui::pos2(pack.left() + 22., pack.center().y), egui::PointerButton::Primary);
+    let src = m.rect(("pack-tree-row", id(20))).center();
+    let dest = m.rect(("pack-tree-row", id(5))).center();
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    m.draw(vec![egui::Event::PointerMoved(src)], 340., 300.);
+    m.draw(vec![press(src, true)], 340., 300.);
+    m.draw(vec![egui::Event::PointerMoved(src + egui::vec2(8., 0.))], 340., 300.);
+    m.draw(vec![egui::Event::PointerMoved(dest)], 340., 300.);
+    m.draw(vec![press(dest, false)], 340., 300.);
+    assert!(m.tool.object_placer.sources.is_queued(&PackEdit::MoveLink {
+        item: id(20),
+        folder: id(5)
+    }));
+    assert_eq!(m.tool.object_placer.sources.selected, Some(id(4)));
+}

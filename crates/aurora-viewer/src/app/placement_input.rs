@@ -187,6 +187,7 @@ impl App {
         }
         self.finish_placement_adjustment(cancel);
         self.placement_input.group_edit = false;
+        self.build.set_selection_offset_key(false);
         self.placement_input.offset_key = None;
         self.placement_input.wait_for_neutral = self.ctrl || self.shift;
         self.placement_input.scale_pending = false;
@@ -398,6 +399,7 @@ impl App {
             && self.placement_input.offset_key == Some(code)
         {
             self.placement_input.offset_key = None;
+            self.build.set_selection_offset_key(false);
             self.end_placement_gesture(false, false);
             return true;
         }
@@ -419,7 +421,11 @@ impl App {
                     if code == KeyCode::Escape {
                         self.placement_input.ate_escape = true;
                         self.end_placement_gesture(true, false);
-                        self.build.arrange_ready(&self.world);
+                        if self.build.local_mode {
+                            self.build.enter_arrange_select(&self.world);
+                        } else {
+                            self.build.arrange_ready(&self.world);
+                        }
                         return true;
                     }
                     if !Input::is_modifier(code) {
@@ -443,6 +449,11 @@ impl App {
                 let Some(action) = self.settings.keybinds.placement_action(&input, mods) else {
                     return false;
                 };
+                if action == Action::PlacementOffset && self.build.local_carry_active() && !self.ui_takes_pointer() {
+                    self.placement_input.offset_key = Some(code);
+                    self.build.set_selection_offset_key(true);
+                    return true;
+                }
                 if (self.build.placement_group.enabled && action != Action::PlacementOffset) || !self.placement_accepts_pointer() {
                     return false;
                 }

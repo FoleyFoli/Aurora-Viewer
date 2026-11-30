@@ -5,6 +5,8 @@ use super::*;
 use crate::interaction::{self, Action};
 use crate::ui::context::{CtxAction, Facts, ObjectFacts, Target};
 use uuid::Uuid;
+#[path = "arrange_menu.rs"]
+mod arrange_menu;
 
 /// The native list or pie menu sees its ordinary egui events. Its whole
 /// primary gesture is reserved from the world, even if an action closes the
@@ -13,6 +15,8 @@ use uuid::Uuid;
 pub(super) struct PlacementMenuInput {
     pub(super) primary: bool,
     escape: bool,
+    arrange: Option<(egui::Pos2, crate::build::object_placer::ArrangeMenuSelection)>,
+    native_selection: Option<crate::build::object_placer::ArrangeMenuSelection>,
 }
 
 impl PlacementMenuInput {
@@ -84,10 +88,14 @@ impl App {
         }
     }
 
+    pub(super) fn placement_world_popup_open(&self) -> bool {
+        self.placement_menu_input.arrange.is_some() || self.context_menu.is_some()
+    }
+
     pub(super) fn placement_menu_open(&self) -> bool {
         self.build.open
             && self.build.tool == crate::build::Tool::ObjectPlacer
-            && (self.context_menu.is_some() || self.delete_confirm.is_some() || self.clicks.waiting_for_menu())
+            && (self.placement_world_popup_open() || self.delete_confirm.is_some() || self.clicks.waiting_for_menu())
     }
 
     pub(super) fn placement_menu_primary(&mut self, pressed: bool) -> bool {
@@ -125,6 +133,8 @@ impl App {
     }
 
     pub(super) fn dismiss_placement_world_menu(&mut self) {
+        self.placement_menu_input.native_selection = None;
+        self.placement_menu_input.arrange = None;
         self.context_menu = None;
         self.context_customization
             .close(&self.egui_ctx, &mut self.settings.world_context_menus);
@@ -215,9 +225,40 @@ impl App {
         if self.gfx.is_none() {
             return;
         }
+        self.placement_menu_input.native_selection = None;
+        self.placement_menu_input.arrange = None;
+        use crate::build::object_placer::ArrangeMenuPick;
+        let world_hud = self.scene.hud_edit_pick(&self.world, self.cursor_pos).is_some();
+        if !world_hud {
+            match self
+                .build
+                .arrange_menu_target(&self.world, &self.settings.build, &self.scene, self.cursor_pos)
+            {
+                ArrangeMenuPick::Selection(scope) => {
+                    self.open_arrange_selection_menu(scope);
+                    return;
+                }
+                ArrangeMenuPick::Blocked => {
+                    self.dismiss_placement_world_menu();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let Some((picked, point)) = self.menu_pick() else {
             return;
         };
+        let mut native_selection = None;
+        if !world_hud && let Some(idx) = picked {
+            match self.build.arrange_world_menu_target(&self.world, &self.settings.build, idx, point) {
+                ArrangeMenuPick::Selection(scope) => {
+                    self.open_arrange_selection_menu(scope);
+                    return;
+                }
+                ArrangeMenuPick::WorldSelection(scope) => native_selection = Some(scope),
+                _ => {}
+            }
+        }
         // The simulator has already rezzed the moving preview. It only
         // becomes a normal menu target once the placement relinquishes it.
         // Suppress the hit itself, including the Ctrl+right-click Edit shortcut.
@@ -332,6 +373,17 @@ impl App {
             }
             None => Target::Ground,
         };
+        if let Target::Object { key, .. } = &target
+            && let Some(scope) = native_selection
+            && let Some(root) = self
+                .world
+                .objects
+                .index_of(key)
+                .and_then(|idx| self.world.objects.get(linkset_root(&self.world, idx)))
+            && scope.live.contains(&root.full_id)
+        {
+            self.placement_menu_input.native_selection = Some(scope);
+        }
         if let Target::Avatar { id, own: false, .. } = target {
             self.moderation_menu_opened(id);
         }
@@ -459,6 +511,12 @@ impl App {
                     f.object = self.object_facts(idx);
                 }
                 if matches!(self.context_menu.as_ref().map(|m| &m.target), Some(Target::Object { .. })) {
+                    if let Some(scope) = &self.placement_menu_input.native_selection
+                        && let Some(root) = w.objects.index_of(key).and_then(|idx| w.objects.get(linkset_root(w, idx)))
+                        && scope.live.contains(&root.full_id)
+                    {
+                        f.arrange_delete = Some((scope.clone(), self.arrange_deletable_roots(scope).is_some()));
+                    }
                     f.attach_points = self.attach_choices();
                     if w.rlva.enabled() {
                         f.wear_default_blocked = !w.rlva_can_attach_object(0);
@@ -1134,6 +1192,11 @@ impl App {
                     self.release_action_selection();
                 }
             }
+            CtxAction::ArrangeDeleteSelection(scope) => {
+                if self.arrange_deletable_roots(&scope).is_some() {
+                    self.ask_scoped_delete_objects(scope.live.clone(), Some(scope));
+                }
+            }
             CtxAction::Delete(id) => {
                 if let Some(source) = self.blender_live.source_for_object(id) {
                     self.blender_live.object_action = Some((source, crate::blender_live::objects::Action::Derez));
@@ -1148,7 +1211,7 @@ impl App {
                     .filter_map(|&i| self.world.objects.get(i).map(|o| o.update_flags))
                     .collect();
                 match ui::context::delete_warning(&prim_flags) {
-                    Some(text) => self.delete_confirm = Some((vec![id], text)),
+                    Some(text) => self.delete_confirm = Some((vec![id], text, None)),
                     None => self.on_ctx_action(CtxAction::DeleteConfirmed(id)),
                 }
             }

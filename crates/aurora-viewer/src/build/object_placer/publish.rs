@@ -296,7 +296,7 @@ impl BuildTool {
                 && Some(e.id) != visible_world
             {
                 out.push(PreviewInstance {
-                    entry_id: (e.status == DraftStatus::Local).then_some(e.id),
+                    entry_id: Some(e.id),
                     saved_local: e.status == DraftStatus::Local,
                     item: e.item,
                     position: Vec3::from_array(e.position) + off,

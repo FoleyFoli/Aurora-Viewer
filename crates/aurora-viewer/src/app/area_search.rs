@@ -531,6 +531,10 @@ impl App {
 
     /// Use the normal linkset confirmation for an explicit list of world roots.
     pub(super) fn ask_delete_objects(&mut self, ids: Vec<Uuid>) {
+        self.ask_scoped_delete_objects(ids, None);
+    }
+
+    pub(super) fn ask_scoped_delete_objects(&mut self, ids: Vec<Uuid>, scope: Option<crate::build::object_placer::ArrangeMenuSelection>) {
         // LLSelectMgr::selectDelete's question, on all their linksets
         let flags: Vec<u32> = ids
             .iter()
@@ -539,9 +543,21 @@ impl App {
             .filter_map(|i| self.world.objects.get(i).map(|o| o.update_flags))
             .collect();
         match ui::context::delete_warning(&flags) {
-            Some(text) => self.delete_confirm = Some((ids, text)),
-            None => self.delete_objects(&ids),
+            Some(text) => self.delete_confirm = Some((ids, text, scope)),
+            None => self.confirm_scoped_delete(&ids, scope.as_ref()),
         }
+    }
+
+    pub(super) fn confirm_scoped_delete(&mut self, ids: &[Uuid], scope: Option<&crate::build::object_placer::ArrangeMenuSelection>) {
+        let Some(scope) = scope else {
+            self.delete_objects(ids);
+            return;
+        };
+        if ids != scope.live || self.arrange_deletable_roots(scope).is_none() {
+            return;
+        }
+        self.build.delete_arrange_live(&mut self.world, &self.settings.build, scope);
+        self.flush_build();
     }
 
     /// Delete to the trash, confirmed: the objects of several rows together.

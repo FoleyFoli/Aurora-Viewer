@@ -1,6 +1,6 @@
 # Arrange in Build through Build 21
 
-For Build 22 controls and design decisions, see the [Arrange interaction map](ARRANGE_INTERACTIONS.md).
+For Build 23 controls and design decisions, see the [Arrange interaction map](ARRANGE_INTERACTIONS.md).
 
 Open **Build** and choose **Arrange** from the tool selector. Its controls occupy the main Build window in both the Aurora and Legacy layouts. Switch to **Edit**, **Create** or **Land** using the same selector. You can also right-click a copyable inventory object and choose **Place in world…** to start with that asset.
 

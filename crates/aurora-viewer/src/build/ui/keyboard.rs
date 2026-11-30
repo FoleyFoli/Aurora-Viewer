@@ -180,7 +180,11 @@ impl Shortcut {
             }
             Self::GridOptions => tool.ui.grid_options_open = !tool.ui.grid_options_open,
             // Esc first turns "Place on surface" off
-            Self::Close if tool.tool == Tool::ObjectPlacer => tool.enter_arrange_select(world),
+            Self::Close if tool.tool == Tool::ObjectPlacer => {
+                if !tool.arrange_sample_cancel() && !tool.cancel_arrange_local_gesture() && !tool.escape_line(world) {
+                    tool.enter_arrange_select(world);
+                }
+            }
             Self::Close if tool.place.active => tool.toggle_place(world),
             Self::Close => tool.close(world, settings),
             Self::Delete if tool.tool == Tool::ObjectPlacer && tool.arrange_line.is_some() => tool.delete_line_point(),
