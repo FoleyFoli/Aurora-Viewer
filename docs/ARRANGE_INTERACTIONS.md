@@ -11,6 +11,8 @@ The [Build 22 map and original Build 23 proposals](https://github.com/FoleyFoli/
 
 <a id="picking-assets"></a>
 
+The [Scene Builder 27 verification notes](SCENE_BUILDER_27.md) cover the rename, first-point snapping, drag release, and the preview and Make Live timing traces for the next kit.
+
 ## Picking objects
 
 | When I… | Build 23 does this |
