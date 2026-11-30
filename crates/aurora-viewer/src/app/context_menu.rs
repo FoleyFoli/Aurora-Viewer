@@ -619,6 +619,7 @@ impl App {
         f.edit = crate::build::selectable_within(w, idx)
             && (w.rlva_within_fartouch(idx) || w.objects.get(root).is_some_and(|r| self.object_menu.near == Some(r.key)));
         f.id = o.full_id;
+        f.arrange_source = self.build.can_use_scene_source(w, o.full_id);
         f.owned = w
             .objects
             .get(root)
@@ -1190,6 +1191,12 @@ impl App {
                 {
                     self.build.take(&mut self.world, copy);
                     self.release_action_selection();
+                }
+            }
+            CtxAction::ArrangeUseSource(id) => {
+                if self.build.can_use_scene_source(&self.world, id) {
+                    self.build.arrange_sample_begin(&self.world);
+                    self.build.arrange_sample_click(&self.world, self.world.objects.index_of_uuid(&id));
                 }
             }
             CtxAction::ArrangeDeleteSelection(scope) => {

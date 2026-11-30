@@ -34,7 +34,95 @@ fn pixel_distance(cam: &Cam, point: Vec3, cursor: Pixel) -> Option<f32> {
     Some((x - cursor.0).hypot(y - cursor.1))
 }
 
+/// Keep the entered handles until the next actual edit. Trying a simpler
+/// construction and switching back can therefore restore a complex bend exactly.
+#[derive(Clone)]
+pub(super) struct ShapeChoice {
+    mode: LineMode,
+    points: Vec<Vec3>,
+    tip: Option<Vec3>,
+    leading_spans: u8,
+    drawing: bool,
+}
+
 impl Draft {
+    fn tail_len(&self) -> usize {
+        self.points.len().saturating_sub(usize::from(self.leading_spans) * 2)
+    }
+
+    fn change_shape(&mut self, mode: LineMode) {
+        let previous = self
+            .prior_shape
+            .get_or_insert_with(|| ShapeChoice {
+                mode: self.mode,
+                points: self.points.clone(),
+                tip: self.tentative,
+                leading_spans: self.leading_spans,
+                drawing: self.drawing,
+            })
+            .clone();
+        self.points = previous.points;
+        self.leading_spans = previous.leading_spans;
+        self.drawing = previous.drawing;
+        self.tentative = previous.tip;
+        self.mode = mode;
+        self.selected = None;
+        self.pressed = None;
+        self.snapped = None;
+        self.last_snap = None;
+        self.valid = false;
+        self.dirty = true;
+        self.save_on_refresh = false;
+        self.finish_after_save = false;
+        if previous.mode == mode {
+            self.prior_shape = None;
+            return;
+        }
+        if previous.mode == LineMode::Continuous {
+            // All finished spans stay in this same row. An opened, completed
+            // chain instead exposes its last span for shape editing.
+            let controls = self.points.len();
+            self.leading_spans = if self.drawing {
+                self.saved.as_ref().map_or(0, |line| line.anchors.len().saturating_sub(1) / 2)
+            } else {
+                controls.saturating_sub(3) / 2
+            } as u8;
+        }
+        let at = usize::from(self.leading_spans) * 2;
+        let tail = &self.points[at..];
+        if self.drawing {
+            // Only the next endpoint is provisional. Switching modes must
+            // never invent a click or publish whatever the cursor hovered.
+            let max_pins = match mode {
+                LineMode::Straight => 1,
+                LineMode::Curve | LineMode::Continuous => 2,
+                _ => 3,
+            };
+            if tail.len() > max_pins {
+                self.tentative = tail.last().copied();
+                self.points.truncate(at + max_pins);
+            }
+        } else if let (Some(&start), Some(&end)) = (tail.first(), tail.last()) {
+            let mid = start.midpoint(end);
+            let converted = match (mode, tail) {
+                (LineMode::Straight, _) => vec![start, end],
+                (LineMode::Complex, [a, b, c]) => super::super::arrange_line_geometry::basic_controls(*a, *b, *c).to_vec(),
+                (LineMode::Complex, [a, b]) => vec![*a, a.lerp(*b, 1. / 3.), a.lerp(*b, 2. / 3.), *b],
+                (LineMode::Curve | LineMode::Continuous, [_, b, c, _]) => {
+                    vec![start, (start + 1.5 * (*b - start)).midpoint(end + 1.5 * (*c - end)), end]
+                }
+                (LineMode::Curve | LineMode::Continuous, [_, _]) => vec![start, mid, end],
+                _ => tail.to_vec(),
+            };
+            self.points.truncate(at);
+            self.points.extend(converted);
+        }
+        if mode == LineMode::Continuous {
+            // All prefix spans and the new tail use the same construction.
+            self.leading_spans = 0;
+        }
+    }
+
     pub(crate) fn preview_points(&self) -> Vec<Vec3> {
         let mut points = self.points.clone();
         if let Some(tip) = self.tentative
@@ -46,7 +134,11 @@ impl Draft {
     }
 
     pub(crate) fn can_save_geometry(&self) -> bool {
-        self.tentative.is_none() && self.mode.valid_count(self.points.len())
+        self.tentative.is_none() && self.mode.valid_count(self.tail_len())
+    }
+
+    pub(crate) fn can_back_out(&self) -> bool {
+        self.drawing && !self.frozen && !self.points.is_empty() && (self.mode != LineMode::Legacy || self.saved.is_none())
     }
 
     pub(crate) fn can_delete_point(&self) -> bool {
@@ -64,7 +156,7 @@ impl Draft {
     }
 
     fn guide_dead_zone(&self, cam: &Cam, cursor: Pixel) -> Option<(Vec3, LineSnapKind)> {
-        let n = self.points.len();
+        let n = self.tail_len();
         if !self.drawing || n == 0 {
             return None;
         }
@@ -73,10 +165,12 @@ impl Draft {
             LineMode::Curve | LineMode::Complex if n == 2 => LineSnapKind::Straight,
             LineMode::Complex if n == 3 => LineSnapKind::BasicCurve,
             LineMode::Continuous if n % 2 == 0 => LineSnapKind::Straight,
-            LineMode::Continuous if self.saved.as_ref().is_some_and(|line| line.anchors.len() == n) => LineSnapKind::FinishChain,
+            LineMode::Continuous if self.saved.as_ref().is_some_and(|line| line.anchors.len() == self.points.len()) => {
+                LineSnapKind::FinishChain
+            }
             _ => return None,
         };
-        let last = self.points[n - 1];
+        let last = *self.points.last()?;
         (pixel_distance(cam, last, cursor)? <= 8. * cam.ppp).then_some((last, kind))
     }
 
@@ -98,9 +192,10 @@ impl Draft {
         if index < 2 || index > self.points.len() {
             return None;
         }
+        let tail_index = index.saturating_sub(usize::from(self.leading_spans) * 2);
         let use_angle = match self.mode {
-            LineMode::Curve => index == 2,
-            LineMode::Complex => index == 2 || index == 3,
+            LineMode::Curve => tail_index == 2,
+            LineMode::Complex => tail_index == 2 || tail_index == 3,
             LineMode::Continuous => index % 2 == 0,
             _ => false,
         };
@@ -110,7 +205,9 @@ impl Draft {
     /// Object joints and the painted centerline are physical positions.
     /// Their exact position wins when an angle guide would move it off-path.
     fn path_target(&mut self, cam: &Cam, cursor: Pixel) -> Option<(Vec3, LineSnapKind)> {
-        if !self.snap_lines {
+        // A fresh stroke selects an existing guide. Joining that guide starts
+        // once the resident has pinned the new stroke's first control.
+        if !self.snap_lines || (self.drawing && self.points.is_empty()) {
             return None;
         }
         let excluded = self
@@ -164,6 +261,8 @@ impl Draft {
     /// segment (and makes it eligible for a single journal transaction).
     fn pin(&mut self, at: Vec3) -> bool {
         let n = self.points.len();
+        let tail = self.tail_len();
+        self.prior_shape = None;
         self.tentative = None;
         self.snapped = None;
         self.dirty = true;
@@ -172,15 +271,15 @@ impl Draft {
         }
         let repeated = self.points.last().is_some_and(|last| last.distance_squared(at) < 0.0004);
         if repeated {
-            if self.mode == LineMode::Complex && (n == 2 || n == 3) {
+            if self.mode == LineMode::Complex && (tail == 2 || tail == 3) {
                 // The preview with two or three distinct controls was already a
                 // straight or basic curve. Keep that exact guide and its editing handles.
-                self.mode = if n == 2 { LineMode::Straight } else { LineMode::Curve };
+                self.mode = if tail == 2 { LineMode::Straight } else { LineMode::Curve };
                 self.drawing = false;
                 self.selected = Some(n - 1);
                 return true;
             }
-            if n >= 2 && (self.mode == LineMode::Curve || self.mode == LineMode::Continuous) && n % 2 == 0 {
+            if tail >= 2 && (self.mode == LineMode::Curve || self.mode == LineMode::Continuous) && n % 2 == 0 {
                 self.points[n - 1] = self.points[n - 2].lerp(self.points[n - 1], 0.5);
             } else {
                 return false;
@@ -188,7 +287,7 @@ impl Draft {
         }
         self.points.push(at);
         self.selected = Some(n);
-        if self.mode.valid_count(n + 1) {
+        if self.mode.valid_count(tail + 1) {
             self.drawing = self.mode == LineMode::Continuous && n + 3 <= MAX_POINTS;
             return true;
         }
@@ -198,20 +297,26 @@ impl Draft {
 
 impl BuildTool {
     pub(crate) fn set_line_mode(&mut self, world: &World, mode: LineMode) {
-        if !self.local_mode || mode == LineMode::Legacy || self.arrange_line.as_ref().is_none_or(|d| d.mode == mode) {
-            return;
-        }
-        if self.object_placer.sources.current_item(world).is_none() {
-            return;
-        }
-        self.begin_new_line(world);
-        if let Some(d) = &mut self.arrange_line
-            && d.saved.is_none()
-            && d.points.is_empty()
+        if !self.local_mode
+            || mode == LineMode::Legacy
+            || self.active_line_publishing()
+            || self.object_placer.sources.current_item(world).is_none()
         {
-            d.mode = mode;
-            self.preferred_line_shape = mode;
+            return;
         }
+        let Some(d) = self.arrange_line.as_mut() else { return };
+        if d.mode == mode || d.frozen || d.existing {
+            return;
+        }
+        // Legacy routes can contain any number of interpolation knots, which
+        // have no lossless meaning as Bezier handles. Keep the saved route.
+        if d.mode == LineMode::Legacy && !d.points.is_empty() {
+            self.preferred_line_shape = mode;
+            self.begin_new_line(world);
+            return;
+        }
+        d.change_shape(mode);
+        self.preferred_line_shape = mode;
     }
 
     pub(crate) fn finish_continuous_line(&mut self, world: &World) {
@@ -229,15 +334,16 @@ impl BuildTool {
         d.tentative = None;
         d.snapped = None;
         d.finish_after_save = true;
-        let terrain = d.surface.unwrap_or(self.object_placer.mode) == SurfaceMode::Terrain;
+        let surface = d.surface.unwrap_or(self.object_placer.mode);
         if d.spacing != saved.spacing
+            || d.transform != saved.transform.unwrap_or_default()
             || d.yaw_deg != saved.yaw_deg
             || d.lateral != saved.lateral
             || d.height != saved.height
             || d.follow_path != saved.follow_path
             || d.replace_slots
             || SourceControls::read(&self.object_placer) != d.source_controls
-            || terrain != saved.terrain
+            || surface != saved.surface_mode()
         {
             self.line_setting_changed();
         } else {
@@ -256,6 +362,39 @@ impl BuildTool {
         }
         self.begin_new_line(world);
         self.leave_arrange_select();
+        true
+    }
+
+    /// Only provisional controls belong to this gesture. Published copies, saved spans
+    /// and the current selection are independent of where the mouse was clicked.
+    pub(crate) fn back_out_of_line(&mut self, world: &World) -> bool {
+        if self.arrange_selecting() || self.active_line_publishing() {
+            return false;
+        }
+        let Some(d) = self
+            .arrange_line
+            .as_mut()
+            .filter(|d| d.can_back_out() && d.region == world.main_region)
+        else {
+            return false;
+        };
+        // Switching from Continuous to another construction can leave its saved spans
+        // at the beginning of this guide. Never pop their shared endpoint.
+        if d.mode == LineMode::Continuous || d.saved.as_ref().is_some_and(|s| d.points.len() <= s.anchors.len()) {
+            return self.escape_line(world);
+        }
+        d.points.pop();
+        d.selected = d.points.len().checked_sub(1);
+        d.prior_shape = None;
+        d.pressed = None;
+        d.tentative = None;
+        d.snapped = None;
+        d.insertion = None;
+        d.save_on_refresh = false;
+        d.finish_after_save = false;
+        d.dirty = true;
+        d.valid = false;
+        self.clear_draft_aims();
         true
     }
 
@@ -308,37 +447,88 @@ impl BuildTool {
         hit
     }
 
+    pub(in crate::build) fn begin_line_back_click(&mut self, cursor: Pixel) -> bool {
+        if self.arrange_selecting() {
+            return false;
+        }
+        // Repeating the chord after the last point was removed must not start a fresh line.
+        let Some(d) = self
+            .arrange_line
+            .as_mut()
+            .filter(|d| d.can_back_out() || (d.drawing && !d.frozen && d.points.is_empty()))
+        else {
+            return false;
+        };
+        d.pressed = Some(LinePress::Back(cursor));
+        true
+    }
+
+    /// Handles belong to the open editor. Away from a handle an idle click can
+    /// open a rendered member (including its source item) or the visible guide.
+    fn idle_line_at(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) -> Option<(Uuid, Option<Uuid>)> {
+        if world.rlva.has("showinv") || world.rlva_drops_picks() || !self.draft_context_matches(world) {
+            return None;
+        }
+        if let Some(member) = self.arrange_line_member_at(world, s, scene, cursor) {
+            let book = self.draft_book.as_ref()?;
+            return Some((book.line_for_member(member)?.id, Some(book.entry(member)?.item)));
+        }
+        let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
+        let d = self.arrange_line.as_ref()?;
+        let book = self.draft_book.as_ref()?;
+        let active = self.active_line_id();
+        d.cached_paths
+            .iter()
+            .filter_map(|(id, poly, _)| {
+                let distance = path_hit(&self.cam, poly, cursor, 7. * self.cam.ppp)?.1;
+                let line = book.line(*id)?;
+                (book.line_editable(line)
+                    && !line.members.iter().any(|id| self.entry_queued_for_publish(*id))
+                    && self.row_within_selection_reach(world, *line.members.first()?, reach))
+                .then_some((*id, distance))
+            })
+            .min_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| (Some(b.0) == active).cmp(&(Some(a.0) == active)))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
+            .map(|(id, _)| (id, None))
+    }
+
     pub(in crate::build) fn line_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
         self.line_refresh(world, scene);
         let Some(d) = &self.arrange_line else { return };
-        if d.mode == LineMode::Legacy {
+        let legacy = d.mode == LineMode::Legacy;
+        let handle = (!d.drawing).then(|| d.nearby_handle(&self.cam, cursor)).flatten();
+        let saved = d.saved.is_some();
+        let idle = (d.drawing && d.points.is_empty()) || (!d.drawing && saved);
+        if self.local_mode && idle && handle.is_none() {
+            if let Some((id, item)) = self.idle_line_at(world, s, scene, cursor) {
+                self.arrange_line.as_mut().unwrap().pressed = Some(LinePress::Open(cursor, id, item));
+                return;
+            }
+            if self.object_placer.sources.current_item(world).is_none() {
+                return;
+            }
+            if saved {
+                if let Some(at) = self.line_hit(world, s, scene, cursor) {
+                    self.arrange_line.as_mut().unwrap().pressed = Some(LinePress::Start(cursor, at));
+                }
+                return;
+            }
+        }
+        if legacy {
             return self.legacy_line_down(world, s, scene, cursor);
         }
-        if self.active_line_publishing() {
-            return;
-        }
-        let handle = (!d.drawing).then(|| d.nearby_handle(&self.cam, cursor)).flatten();
-        if !d.drawing && handle.is_none() {
-            if path_hit(&self.cam, &d.poly, cursor, 7. * self.cam.ppp).is_none()
-                && let Some((id, _)) = d
-                    .cached_paths
-                    .iter()
-                    .filter(|(id, _, _)| d.saved.as_ref().is_none_or(|l| *id != l.id))
-                    .filter_map(|(id, poly, _)| Some((*id, path_hit(&self.cam, poly, cursor, 7. * self.cam.ppp)?.1)))
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-            {
-                self.select_saved_line(world, id);
-            }
-            return;
-        }
-        if d.frozen {
+        let d = self.arrange_line.as_ref().unwrap();
+        if d.frozen || self.active_line_publishing() || (!d.drawing && handle.is_none()) {
             return;
         }
         let index = handle.unwrap_or(d.points.len());
         let hit = self.line_target(world, s, scene, cursor, index);
         let d = self.arrange_line.as_mut().unwrap();
         d.selected = handle;
-        d.pressed = Some((cursor, handle, handle.map(|i| d.points[i]).or(hit)));
+        d.pressed = Some(LinePress::Point(cursor, handle, handle.map(|i| d.points[i]).or(hit)));
     }
 
     pub(in crate::build) fn line_hover(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
@@ -363,7 +553,7 @@ impl BuildTool {
             return;
         }
         if !d.frozen {
-            if let Some((start, Some(i), _)) = d.pressed {
+            if let Some(LinePress::Point(start, Some(i), _)) = d.pressed {
                 if super::super::rect_dragged(start, cursor, self.cam.ppp)
                     && let Some(p) = self.line_target(world, s, scene, cursor, i)
                     && let Some(d) = &mut self.arrange_line
@@ -371,9 +561,10 @@ impl BuildTool {
                     && !pt.abs_diff_eq(p, 0.001)
                 {
                     *pt = p;
+                    d.prior_shape = None;
                     d.dirty = true;
                 }
-            } else if d.drawing && d.pressed.is_none() {
+            } else if d.drawing && d.pressed.is_none() && self.object_placer.sources.current_item(world).is_some() {
                 let i = d.points.len();
                 let at = self.line_target(world, s, scene, cursor, i);
                 let d = self.arrange_line.as_mut().unwrap();
@@ -392,12 +583,50 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn line_up(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+        let Some(d) = &mut self.arrange_line else { return };
+        match d.pressed {
+            Some(LinePress::Back(start)) => {
+                d.pressed = None;
+                if !super::super::rect_dragged(start, cursor, self.cam.ppp) {
+                    self.back_out_of_line(world);
+                }
+                return;
+            }
+            Some(LinePress::Open(start, id, item)) => {
+                d.pressed = None;
+                if !super::super::rect_dragged(start, cursor, self.cam.ppp)
+                    && self.idle_line_at(world, s, scene, cursor) == Some((id, item))
+                {
+                    self.focus_line_from_tool(world, id, item);
+                }
+                return;
+            }
+            Some(LinePress::Start(start, at)) => {
+                d.pressed = None;
+                if !super::super::rect_dragged(start, cursor, self.cam.ppp)
+                    && self.draft_context_matches(world)
+                    && !world.rlva_drops_picks()
+                    && !world.rlva.has("showinv")
+                    && self.object_placer.sources.current_item(world).is_some()
+                {
+                    self.begin_new_line(world);
+                    if let Some(d) = self.arrange_line.as_mut().filter(|d| d.drawing && d.points.is_empty()) {
+                        d.pin(at);
+                    }
+                    self.line_refresh(world, scene);
+                }
+                return;
+            }
+            _ => {}
+        }
         if self.arrange_line.as_ref().is_some_and(|d| d.mode == LineMode::Legacy) {
             return self.legacy_line_up(world, s, scene, cursor);
         }
         self.line_hover(world, s, scene, cursor);
         let Some(d) = &mut self.arrange_line else { return };
-        let Some((start, handle, at)) = d.pressed.take() else { return };
+        let Some(LinePress::Point(start, handle, at)) = d.pressed.take() else {
+            return;
+        };
         let drag = super::super::rect_dragged(start, cursor, self.cam.ppp);
         if !drag && handle.is_none() && d.snapped == Some(LineSnapKind::FinishChain) {
             self.finish_continuous_line(world);
@@ -420,6 +649,9 @@ impl BuildTool {
             // Invalid placement (e.g. 128-copy ceiling) can still be fixed by
             // editing handles or spacing. Never continue onto an unsaved span.
             d.drawing = false;
+            if handle.is_none() {
+                d.selected = None;
+            }
         }
     }
 }

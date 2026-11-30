@@ -1151,6 +1151,7 @@ pub struct Scene {
     /// Four cached levels held only for the mesh currently being inspected.
     inspected_mesh: Option<Uuid>,
     /// Temporary build-tool overrides, never saved or sent to the simulator.
+    arrange_detail: HashSet<Uuid>,
     mesh_lod_overrides: HashMap<crate::world::objects::ObjKey, u8>,
     mesh_lod_resets: HashMap<crate::world::objects::ObjKey, mesh_inspection::LodReset>,
     /// Selected prims whose deformed silhouette is prepared with their mesh.
@@ -1987,6 +1988,7 @@ impl Scene {
             shelter_holds: Default::default(),
             selection_wire: Default::default(),
             inspected_mesh: None,
+            arrange_detail: HashSet::new(),
             mesh_lod_overrides: HashMap::new(),
             mesh_lod_resets: HashMap::new(),
             selection_silhouettes: Default::default(),
@@ -2196,6 +2198,10 @@ impl Scene {
 
     /// Ensure a geometry is (being) built. Returns true when ready.
     fn request_geom(&mut self, key: GeomKey, obj: &Object, need: MeshNeed) -> bool {
+        self.request_volume_geom(key, obj.volume, need)
+    }
+
+    fn request_volume_geom(&mut self, key: GeomKey, params: aurora_prim::params::VolumeParams, need: MeshNeed) -> bool {
         if let Some(e) = self.geoms.get(&key) {
             if let (GeomKey::Mesh { id, .. }, GeomState::Pending) = (key, &e.state) {
                 // (another user of a mesh still downloading: it may be nearer)
@@ -2207,7 +2213,6 @@ impl Scene {
         let failed = move || JobResult::GeometryFailed { key };
         match key {
             GeomKey::Prim { lod, .. } => {
-                let params = obj.volume;
                 let detail = aurora_prim::volume::DETAIL_SCALES[lod as usize % 4];
                 let pool = self.staging.clone();
                 self.jobs.spawn_or(
@@ -2219,7 +2224,6 @@ impl Scene {
                 );
             }
             GeomKey::Flexible { lod, .. } => {
-                let params = obj.volume;
                 let detail = aurora_prim::volume::DETAIL_SCALES[lod as usize % 4];
                 let pool = self.staging.clone();
                 self.jobs.spawn_or(
@@ -2237,7 +2241,6 @@ impl Scene {
                 );
             }
             GeomKey::Sculpt { lod, .. } => {
-                let params = obj.volume;
                 let detail = aurora_prim::volume::DETAIL_SCALES[lod as usize % 4];
                 let Some(tex) = params.sculpt.map(|s| s.texture) else {
                     return false;
@@ -2260,7 +2263,6 @@ impl Scene {
                 );
             }
             GeomKey::SculptPlaceholder { lod, .. } => {
-                let params = obj.volume;
                 let detail = aurora_prim::volume::DETAIL_SCALES[lod as usize % 4];
                 let pool = self.staging.clone();
                 self.jobs.spawn_or(
@@ -4342,8 +4344,10 @@ impl Scene {
         } else {
             self.sync_ctx(world, &renderer.records, view.eye, now).lod_metrics(idx, o, pos)
         };
-        let lod = mesh_inspection::display_lod(
+        let lod = mesh_inspection::effective_lod(
             &self.mesh_lod_overrides,
+            &self.mesh_lod_resets,
+            &self.arrange_detail,
             o,
             hud,
             object_lod(o, lod_radius, lod_dist, self.lod_factor, self.tree_lod_factor, self.fov_y),

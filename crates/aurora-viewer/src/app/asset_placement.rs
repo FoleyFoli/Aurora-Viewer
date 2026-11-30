@@ -115,6 +115,11 @@ impl App {
         {
             return None;
         }
+        if let NetCommand::Build(BuildCmd::RezInventory(rez)) = &cmd
+            && rez.placement_preview
+        {
+            self.build.note_draft_inventory_dispatch(rez.item.id, rez.handle);
+        }
         if other_selected_creation(&cmd) {
             if !released && self.build.placer_waiting_for_identity() {
                 self.placement_io.waiting.extend(Held::new(&self.world, cmd, actor));

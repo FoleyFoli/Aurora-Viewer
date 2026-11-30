@@ -13,6 +13,13 @@ use std::sync::atomic::Ordering::Relaxed;
 mod placement;
 pub(crate) use placement::PlacementMasks;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupportPick {
+    Exact,
+    Layers,
+    Stable,
+}
+
 pub struct PickFace {
     pub bounds: super::blend_order::FaceBounds,
     pub positions: Vec<[f32; 3]>,
@@ -631,7 +638,7 @@ impl Scene {
             world,
             ray,
             far,
-            stacked,
+            if stacked { SupportPick::Layers } else { SupportPick::Exact },
             candidates,
             |idx| excluded_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
             masks,
@@ -644,7 +651,7 @@ impl Scene {
         world: &World,
         ray: (Vec3, Vec3),
         far: f32,
-        stacked: bool,
+        mode: SupportPick,
         candidates: &mut Vec<usize>,
         excluded: impl Fn(usize) -> bool,
         masks: &mut PlacementMasks,
@@ -667,7 +674,11 @@ impl Scene {
             // A single mesh can contain a mezzanine and a floor. For Navmesh
             // candidates keep looking below the top triangle in the same mesh.
             // Bound the work even on dense, layered foliage.
-            for _ in 0..if stacked { 12 } else { 1 } {
+            for _ in 0..match mode {
+                SupportPick::Exact => 1,
+                SupportPick::Stable => 6,
+                SupportPick::Layers => 12,
+            } {
                 let probe = (ray.0 + ray.1 * travelled, ray.1);
                 let Some(hit) = self.placement_hit(world, idx, probe, now, masks) else {
                     break;
@@ -676,7 +687,12 @@ impl Scene {
                 if !hit.t.is_finite() || hit.t < 0. || t > far {
                     break;
                 }
-                if hit.normal.is_finite() {
+                if mode == SupportPick::Stable {
+                    if let Some(normal) = masks.support_normal(self, world, idx, ray.0 + t * ray.1, hit.normal, now) {
+                        visit(idx, t, normal);
+                        break;
+                    }
+                } else if hit.normal.is_finite() {
                     visit(idx, t, hit.normal);
                 }
                 travelled = t + 0.025;

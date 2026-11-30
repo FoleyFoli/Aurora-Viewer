@@ -19,6 +19,9 @@ fn arrange_complex_repeat_saves_the_visible_basic_or_straight_shape_and_remember
     let book = h.tool.draft_book.as_ref().unwrap();
     let basic = book.line(last_saved_line(&h.tool)).unwrap().clone();
     let positions: Vec<_> = basic.members.iter().map(|id| book.entry(*id).unwrap().position).collect();
+    // Repeat the exact coordinates on a clear canvas. An idle click on the
+    // original guide would open its editor.
+    h.tool.draft_book.as_mut().unwrap().undo().unwrap();
     h.tool.set_line_mode(&h.world, LineMode::Complex);
     h.tool.arrange_line.as_mut().unwrap().snap_lines = false;
     for point in [start, bend, end] {
@@ -31,6 +34,7 @@ fn arrange_complex_repeat_saves_the_visible_basic_or_straight_shape_and_remember
     click_line_guide(&mut h, &scene, &settings, nearby);
     let book = h.tool.draft_book.as_ref().unwrap();
     let collapsed = book.line(last_saved_line(&h.tool)).unwrap();
+    let collapsed_id = collapsed.id;
     assert_eq!(collapsed.mode, LineMode::Curve);
     assert_eq!(collapsed.anchors, basic.anchors);
     assert_eq!(
@@ -42,16 +46,19 @@ fn arrange_complex_repeat_saves_the_visible_basic_or_straight_shape_and_remember
         positions
     );
     assert_eq!(h.tool.arrange_line.as_ref().unwrap().mode, LineMode::Complex);
-    for point in [start, bend, (bend.0 + 2., bend.1)] {
+    let (start, bend) = ((265., 380.), (345., 368.));
+    for point in [start, bend] {
         click_line_guide(&mut h, &scene, &settings, point);
     }
+    let endpoints: Vec<_> = h.tool.arrange_line.as_ref().unwrap().points.iter().map(|p| p.to_array()).collect();
+    click_line_guide(&mut h, &scene, &settings, (bend.0 + 2., bend.1));
     let book = h.tool.draft_book.as_ref().unwrap();
     let straight = book.line(last_saved_line(&h.tool)).unwrap();
     assert_eq!(straight.mode, LineMode::Straight);
-    assert_eq!(straight.anchors, basic.anchors[..2]);
+    assert_eq!(straight.anchors, endpoints);
     // Looking at another saved recipe, switching tools and returning all
     // preserve the explicit preferred new-line mode.
-    h.tool.select_saved_line(&h.world, basic.id);
+    h.tool.select_saved_line(&h.world, collapsed_id);
     assert_eq!(h.tool.arrange_line.as_ref().unwrap().mode, LineMode::Curve);
     assert!(h.tool.escape_line(&h.world));
     assert!(!h.tool.escape_line(&h.world));
@@ -127,4 +134,244 @@ fn arrange_escape_in_continuous_discards_only_unfinished_span_and_never_publishe
     assert!(h.tool.arrange_line.as_ref().unwrap().points.is_empty());
     assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&saved));
     assert!(!h.tool.draft_publishing());
+}
+
+#[test]
+fn arrange_switch_mid_curve_retains_pins_and_switching_back_restores_the_handles() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    h.tool.set_finalize_after_edits(true);
+    h.tool.set_line_mode(&h.world, LineMode::Curve);
+    for pt in [(265., 310.), (345., 298.)] {
+        click_line_guide(&mut h, &scene, &settings, pt);
+    }
+    let entered = h.tool.arrange_line.as_ref().unwrap().points.clone();
+    assert_eq!(entered.len(), 2);
+    h.tool.set_line_mode(&h.world, LineMode::Complex);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, entered);
+    click_line_guide(&mut h, &scene, &settings, (375., 222.));
+    let three = h.tool.arrange_line.as_ref().unwrap().points.clone();
+    assert_eq!(three.len(), 3);
+    h.tool.set_line_mode(&h.world, LineMode::Straight);
+    h.tool.set_line_mode(&h.world, LineMode::Complex);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, three);
+    assert!(!h.tool.draft_publishing());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 0);
+    click_line_guide(&mut h, &scene, &settings, (402., 247.));
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let row = book.lines().next().unwrap();
+    assert_eq!((row.anchors.len(), row.mode), (4, LineMode::Complex));
+    assert_eq!(book.lines().count(), 1);
+}
+
+#[test]
+fn arrange_switch_continuous_tail_preserves_completed_spans_slots_and_row_identity() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    h.tool.set_line_mode(&h.world, LineMode::Continuous);
+    h.tool.arrange_line.as_mut().unwrap().snap_lines = false;
+    for cursor in [(265., 320.), (350., 320.), (350., 250.), (352., 205.)] {
+        click_line_guide(&mut h, &scene, &settings, cursor);
+    }
+    let id = h.tool.active_line_id().unwrap();
+    let original = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    let entered = h.tool.arrange_line.as_ref().unwrap().points.clone();
+    h.tool.set_line_mode(&h.world, LineMode::Complex);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, entered);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap(), &original);
+    assert!(!h.tool.draft_publishing());
+    for cursor in [(408., 212.), (413., 259.)] {
+        click_line_guide(&mut h, &scene, &settings, cursor);
+    }
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let row = book.line(id).unwrap();
+    assert_eq!((row.mode, row.leading_spans, row.anchors.len()), (LineMode::Complex, 1, 6));
+    assert!(row.anchors.starts_with(&original.anchors));
+    assert!(row.members.starts_with(&original.members));
+    assert_eq!(book.lines().count(), 1);
+}
+
+#[test]
+fn arrange_promote_a_finished_curve_without_moving_its_hedges() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    h.tool.set_line_mode(&h.world, LineMode::Curve);
+    for cursor in [(265., 320.), (350., 320.), (350., 250.)] {
+        click_line_guide(&mut h, &scene, &settings, cursor);
+    }
+    let id = last_saved_line(&h.tool);
+    h.tool.select_saved_line(&h.world, id);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let original: Vec<_> = book
+        .line(id)
+        .unwrap()
+        .members
+        .iter()
+        .map(|id| book.entry(*id).unwrap().clone())
+        .collect();
+    h.tool.set_line_mode(&h.world, LineMode::Complex);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points.len(), 4);
+    h.tool.finish_local_line_edit(&h.world, &scene);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let row = book.line(id).unwrap();
+    assert_eq!(row.mode, LineMode::Complex);
+    assert_eq!(row.members.len(), original.len());
+    for (id, old) in row.members.iter().zip(original) {
+        let entry = book.entry(*id).unwrap();
+        assert_eq!(entry.id, old.id);
+        assert!(Vec3::from_array(entry.position).abs_diff_eq(Vec3::from_array(old.position), 0.001));
+    }
+}
+
+#[test]
+fn arrange_line_back_click_removes_one_pin_per_click_without_touching_the_journal() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, scene, s) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    h.tool.set_line_mode(&h.world, LineMode::Complex);
+    for pt in [(265., 320.), (350., 320.), (350., 250.)] {
+        click_line_guide(&mut h, &scene, &s, pt);
+    }
+    let pins = h.tool.arrange_line.as_ref().unwrap().points.clone();
+    let back = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    let sky = (0., 0.);
+    // A Ctrl-drag, and a camera taking ownership mid-press, never undo a point.
+    h.tool.arrange_down(&h.world, &s, &scene, sky, back);
+    h.tool.arrange_up(&h.world, &s, Some(&scene), (40., 0.), back);
+    h.tool.arrange_down(&h.world, &s, &scene, sky, back);
+    h.tool.suspend_arrange_pointer();
+    h.tool.arrange_up(&h.world, &s, Some(&scene), sky, Mods::default());
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins);
+    // Release Ctrl before the mouse. One whole click still owns one back step.
+    h.tool.arrange_down(&h.world, &s, &scene, sky, back);
+    h.tool.arrange_up(&h.world, &s, Some(&scene), sky, Mods::default());
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins[..2]);
+    assert!(h.tool.back_out_of_line(&h.world));
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins[..1]);
+    assert!(h.tool.back_out_of_line(&h.world));
+    assert!(!h.tool.back_out_of_line(&h.world));
+    let ground = (350., 320.);
+    h.tool.arrange_down(&h.world, &s, &scene, ground, back);
+    h.tool.arrange_up(&h.world, &s, Some(&scene), ground, back);
+    assert!(h.tool.arrange_line.as_ref().unwrap().points.is_empty());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 0);
+    click_line_guide(&mut h, &scene, &s, (265., 320.));
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points.len(), 1);
+}
+
+#[test]
+fn arrange_line_back_stops_continuous_before_and_after_the_first_saved_span() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, scene, s) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    h.tool.set_line_mode(&h.world, LineMode::Continuous);
+    h.tool.set_finalize_after_edits(true);
+    let (start, bend, end) = ((265., 320.), (350., 320.), (350., 250.));
+    for pt in [start, bend] {
+        click_line_guide(&mut h, &scene, &s, pt);
+    }
+    assert!(h.tool.back_out_of_line(&h.world));
+    assert!(h.tool.arrange_line.as_ref().unwrap().points.is_empty());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 0);
+    for pt in [start, bend, end, (345., 190.)] {
+        click_line_guide(&mut h, &scene, &s, pt);
+    }
+    let id = h.tool.active_line_id().unwrap();
+    let saved = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    assert!(h.tool.back_out_of_line(&h.world));
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&saved));
+    assert!(!h.tool.draft_publishing());
+    assert!(!h.tool.back_out_of_line(&h.world));
+    h.tool.select_saved_line(&h.world, id);
+    assert!(!h.tool.back_out_of_line(&h.world));
+}
+
+#[test]
+fn arrange_idle_line_click_selects_a_guide_or_offset_member_and_empty_ground_starts_the_preferred_shape() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, mut scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    // Separate the members from the guide so neither hit test can mask the other.
+    h.tool.arrange_line.as_mut().unwrap().lateral = 3.;
+    let (a, b, middle) = ((240., 310.), (390., 310.), (315., 310.));
+    for point in [a, b] {
+        click_line_guide(&mut h, &scene, &settings, point);
+    }
+    let first = last_saved_line(&h.tool);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let row = book.line(first).unwrap().clone();
+    let member = row.members[1];
+    let member_position =
+        Vec3::from_array(book.entry(member).unwrap().position) + h.world.region_offset(h.world.main_region.unwrap()).unwrap();
+    let body = h.tool.cam.project_px(member_position).unwrap();
+    assert!((body.1 - middle.1).abs() > 10.);
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    h.tool.set_line_mode(&h.world, LineMode::Curve);
+    h.tool.object_placer.sources.select(&h.world.inventory, h.second);
+
+    // Releasing a drag or a camera-interrupted pick cannot open the row.
+    h.tool.arrange_down(&h.world, &settings, &scene, middle, Mods::default());
+    h.tool
+        .arrange_up(&h.world, &settings, Some(&scene), (middle.0 + 30., middle.1), Mods::default());
+    assert!(h.tool.active_line_id().is_none());
+    h.tool.arrange_down(&h.world, &settings, &scene, middle, Mods::default());
+    h.tool.suspend_arrange_pointer();
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), middle, Mods::default());
+    assert!(h.tool.active_line_id().is_none());
+
+    click_line_guide(&mut h, &scene, &settings, body);
+    assert_eq!(h.tool.active_line_id(), Some(first));
+    assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(h.first));
+    assert_eq!(h.tool.selected_draft_ids(), row.members);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().selected, None);
+    click_line_guide(&mut h, &scene, &settings, a);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().selected, Some(0));
+    click_line_guide(&mut h, &scene, &settings, middle);
+    assert_eq!(h.tool.active_line_id(), Some(first));
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().selected, None);
+
+    let empty = (210., 410.);
+    h.tool.arrange_down(&h.world, &settings, &scene, empty, Mods::default());
+    h.tool.suspend_arrange_pointer();
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), empty, Mods::default());
+    assert_eq!(h.tool.active_line_id(), Some(first));
+    click_line_guide(&mut h, &scene, &settings, empty);
+    let draft = h.tool.arrange_line.as_ref().unwrap();
+    assert!(draft.drawing && draft.points.len() == 1);
+    assert_eq!(draft.mode, LineMode::Curve);
+    assert!(h.tool.selected_draft_ids().is_empty());
+    assert!(h.tool.active_line_id().is_none());
+    click_line_guide(&mut h, &scene, &settings, b);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points[1].to_array(), row.anchors[1]);
+    assert!(h.tool.active_line_id().is_none(), "an in-progress guide owns the snapped click");
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(first), Some(&row));
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 1);
+    assert!(h.tool.escape_line(&h.world));
+    h.tool.focus_line_from_tool(&h.world, first, None);
+    h.tool.object_placer.sources.clear_source();
+    h.tool.delete_saved_line(&h.world);
+    let fresh = h.tool.arrange_line.as_ref().unwrap();
+    assert!(fresh.drawing && fresh.points.is_empty());
+    assert_eq!(fresh.mode, LineMode::Curve);
+    assert_eq!(fresh.lateral, row.lateral);
+    assert!(h.tool.active_line_id().is_none() && h.tool.selected_draft_ids().is_empty());
+    assert!(h.tool.out.is_empty());
 }

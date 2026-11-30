@@ -61,18 +61,152 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(160);
 
 /// Absolute local dimensions entered in Edit. Record their overall percentage at
 /// the time of editing, so subsequent uniform changes preserve the new proportions.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct AxisEdits([Option<(f32, u16)>; 3]);
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AxisEdits {
+    dimensions_at_percent: [Option<(f32, u16)>; 3],
+    locked_metres: [Option<f32>; 3],
+}
 
 impl AxisEdits {
+    fn exact(dimensions: Vec3) -> Self {
+        Self {
+            dimensions_at_percent: dimensions.to_array().map(|metres| Some((metres, ORIGINAL))),
+            ..Default::default()
+        }
+    }
+
     fn dimensions(self, authored: Vec3, percent: u16) -> Vec3 {
         let mut size = authored * factor(percent);
-        for (axis, entry) in self.0.into_iter().enumerate() {
-            if let Some((metres, entered_at)) = entry {
+        for (axis, entry) in self.dimensions_at_percent.into_iter().enumerate() {
+            if let Some(locked) = self.locked_metres[axis] {
+                size[axis] = locked;
+            } else if let Some((metres, entered_at)) = entry {
                 size[axis] = metres * (f32::from(percent) / f32::from(entered_at));
             }
         }
         size
+    }
+}
+
+/// Transform recipe for a set of inventory placements. Random choices are
+/// derived from each slot's seed, so dragging or reopening a guide is repeatable.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct LayoutTransform {
+    pub(crate) rotation_deg: f32,
+    pub(crate) scale_percent: u16,
+    pub(crate) random_rotation: bool,
+    pub(crate) random_scale: bool,
+    pub(crate) min_scale_percent: u16,
+    pub(crate) max_scale_percent: u16,
+    pub(crate) axes: AxisEdits,
+}
+
+impl Default for LayoutTransform {
+    fn default() -> Self {
+        Self {
+            rotation_deg: 0.,
+            scale_percent: ORIGINAL,
+            random_rotation: false,
+            random_scale: false,
+            min_scale_percent: 85,
+            max_scale_percent: 115,
+            axes: AxisEdits::default(),
+        }
+    }
+}
+
+impl LayoutTransform {
+    pub(crate) fn valid(self) -> bool {
+        let legal = MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT;
+        self.rotation_deg.is_finite()
+            && legal.contains(&self.scale_percent)
+            && legal.contains(&self.min_scale_percent)
+            && legal.contains(&self.max_scale_percent)
+            && self.min_scale_percent <= self.max_scale_percent
+            && self
+                .axes
+                .dimensions_at_percent
+                .iter()
+                .flatten()
+                .all(|(metres, percent)| metres.is_finite() && *metres > 0. && legal.contains(percent))
+            && self
+                .axes
+                .locked_metres
+                .iter()
+                .flatten()
+                .all(|metres| metres.is_finite() && *metres > 0.)
+    }
+
+    pub(crate) fn slot_pose(self, seed: u64, slot: usize, authored: Vec3) -> (f32, Vec3) {
+        let noise = draft_input::bits(seed, slot);
+        let mut heading = self.rotation_deg.to_radians();
+        if self.random_rotation {
+            heading += ((noise >> 40) as f32 / 16777216.) * std::f32::consts::TAU;
+        }
+        let percent = if self.random_scale {
+            let min = self.min_scale_percent.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
+            let max = self.max_scale_percent.clamp(min, MAX_SCALE_PERCENT);
+            // Keep a slot's fractional position in the range when its row is stretched.
+            let draw = draft_input::bits(noise, 1) >> 32;
+            min + ((draw * u64::from(max - min + 1)) >> 32) as u16
+        } else {
+            self.scale_percent
+        };
+        (heading, self.axes.dimensions(authored, percent))
+    }
+
+    pub(crate) fn rescaled_for_group(mut self, factor: f32) -> Self {
+        let rescale_percent = |value: u16| {
+            (f32::from(value) * factor)
+                .round()
+                .clamp(f32::from(MIN_SCALE_PERCENT), f32::from(MAX_SCALE_PERCENT)) as u16
+        };
+        self.scale_percent = rescale_percent(self.scale_percent);
+        self.min_scale_percent = rescale_percent(self.min_scale_percent);
+        self.max_scale_percent = rescale_percent(self.max_scale_percent);
+        for (metres, reference) in self.axes.dimensions_at_percent.iter_mut().flatten() {
+            *metres *= factor;
+            *reference = rescale_percent(*reference);
+        }
+        for metres in self.axes.locked_metres.iter_mut().flatten() {
+            *metres *= factor;
+        }
+        self
+    }
+
+    pub(crate) fn dimensions(self, authored: Vec3) -> Vec3 {
+        self.axes.dimensions(authored, self.scale_percent)
+    }
+
+    pub(in crate::build) fn axis_explicit(self, axis: usize) -> bool {
+        self.locked(axis) || self.axes.dimensions_at_percent[axis].is_some()
+    }
+
+    pub(crate) fn locked(self, axis: usize) -> bool {
+        self.axes.locked_metres[axis].is_some()
+    }
+
+    pub(crate) fn toggle_lock(&mut self, axis: usize, metres: f32) {
+        if self.locked(axis) {
+            self.axes.locked_metres[axis] = None;
+            // Unlock without jumping back to the dimension before locking.
+            self.set_axis(axis, metres);
+        } else {
+            self.axes.locked_metres[axis] = Some(metres);
+        }
+    }
+
+    pub(crate) fn set_axis(&mut self, axis: usize, metres: f32) {
+        if !self.locked(axis) && metres.is_finite() && metres > 0. {
+            self.axes.dimensions_at_percent[axis] = Some((metres, self.scale_percent));
+        }
+    }
+
+    pub(crate) fn reset_scale(&mut self) {
+        self.scale_percent = ORIGINAL;
+        self.axes.dimensions_at_percent = Default::default();
     }
 }
 
@@ -267,6 +401,15 @@ impl ParcelTransfer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlacementBirth {
+    PickedSurface,
+    AtPosition,
+    Terrain,
+    ObjectSurface { ray_start: Vec3, bounds_z: [f32; 2] },
+    Duplicate(publish::CopyBirth),
+}
+
 /// A viewer-directed create-selected birth is correlated against the pre-rez
 /// scene, full properties, ownership and original request before edits or derez.
 struct Receipt {
@@ -277,12 +420,15 @@ struct Receipt {
     agent: Uuid,
     handle: RegionHandle,
     aim: Aim,
+    // Only a saved placement onto a named mesh can resolve along its vertical ray.
+    birth_column: Option<[f32; 2]>,
     started: Instant,
     /// Wall-clock timestamp attached to incoming circuit updates.
     sent_at: Instant,
     next_probe: Instant,
     old: HashSet<Uuid>,
     queried: HashSet<Uuid>,
+    probed_properties: usize,
     baseline: i32,
     origin_parcel: i32,
     foreign_visual: bool,
@@ -296,6 +442,8 @@ struct Receipt {
     source: Option<Uuid>,
     inventory_revision: u64,
     alert_serial: u64,
+    /// Only temporary cache samples use this bounded wait for an unidentified late arrival.
+    cache_cleanup_until: Option<Instant>,
     root: Option<Uuid>,
     local_id: Option<u32>,
     cancelled: bool,
@@ -307,6 +455,17 @@ struct Receipt {
     resize_sent: Option<Instant>,
     /// A competing birth never becomes safe just because it later disappears.
     disputed: bool,
+}
+
+impl Receipt {
+    fn fresh_rez_refusal<'a>(&self, world: &'a World) -> Option<&'a str> {
+        if self.root.is_some() || self.disputed || !self.queried.is_empty() {
+            return None;
+        }
+        world.recent_alerts.iter().rev().find_map(|(serial, text)| {
+            (*serial > self.alert_serial && super::deep_perms::rez_refusal(text, &self.name)).then_some(text.as_str())
+        })
+    }
 }
 
 struct DeferredRemoval {
@@ -331,6 +490,7 @@ pub(crate) struct ObjectPlacer {
     pub(crate) mode: SurfaceMode,
     offsets: AssetOffsets,
     next_heading: f32,
+    locked_axes: [Option<f32>; 3],
     pub(crate) random_rotation: bool,
     pub(crate) random_scale: bool,
     pub(crate) min_scale_percent: u16,
@@ -379,6 +539,7 @@ impl Default for ObjectPlacer {
             mode: SurfaceMode::default(),
             offsets: AssetOffsets::default(),
             next_heading: 0.0,
+            locked_axes: Default::default(),
             random_rotation: false,
             random_scale: false,
             min_scale_percent: 85,
@@ -769,10 +930,6 @@ impl ObjectPlacer {
             self.next_heading = degrees;
         }
     }
-    pub(crate) fn reset_rotation(&mut self) {
-        self.set_current_heading(0.);
-    }
-
     fn select_account(&mut self, agent: Uuid) {
         if self.agent != agent {
             if !self.agent.is_nil() {
@@ -832,33 +989,45 @@ impl ObjectPlacer {
         }
     }
 
-    fn current_dimensions(&self, item: Uuid) -> Option<Vec3> {
-        let sample = self.samples.get(&item).filter(|s| s.fresh_rez)?;
-        let v = self.variation.as_ref().filter(|v| v.item == item)?;
-        Some(v.edits.axes.dimensions(sample.authored_size, self.current_scale_percent()))
-    }
-    pub(crate) fn current_axis_metres(&self, item: Uuid, axis: usize) -> Option<f32> {
-        self.current_dimensions(item)?.to_array().get(axis).copied()
-    }
-    pub(crate) fn set_axis_metres(&mut self, item: Uuid, axis: usize, metres: f32) {
-        if axis >= 3 || !metres.is_finite() || metres <= 0. {
-            return;
-        }
-        let percent = self.current_scale_percent();
-        if let Some(v) = self.variation.as_mut().filter(|v| v.item == item) {
-            v.edits.axes.0[axis] = Some((metres, percent));
+    pub(crate) fn panel_transform(&self, item: Option<Uuid>) -> LayoutTransform {
+        LayoutTransform {
+            rotation_deg: self.current_heading(),
+            scale_percent: self.current_scale_percent(),
+            random_rotation: self.random_rotation,
+            random_scale: self.random_scale,
+            min_scale_percent: self.min_scale_percent,
+            max_scale_percent: self.max_scale_percent,
+            axes: self.effective_axes(item),
         }
     }
-    pub(crate) fn scale_changed(&self, item: Uuid) -> bool {
-        self.current_dimensions(item)
-            .zip(self.samples.get(&item))
-            .is_some_and(|(size, sample)| self.current_scale_percent() != ORIGINAL || size != sample.authored_size)
+
+    fn effective_axes(&self, item: Option<Uuid>) -> AxisEdits {
+        let mut axes = self
+            .variation
+            .as_ref()
+            .filter(|v| Some(v.item) == item)
+            .map_or_else(AxisEdits::default, |v| v.edits.axes);
+        axes.locked_metres = self.locked_axes;
+        axes
     }
-    pub(crate) fn reset_scale(&mut self) {
-        if let Some(v) = &mut self.variation {
-            v.edits.size = Some(ORIGINAL);
-            v.edits.axes = AxisEdits::default();
+
+    pub(crate) fn apply_panel_transform(&mut self, item: Option<Uuid>, old: LayoutTransform, new: LayoutTransform) {
+        if old.rotation_deg != new.rotation_deg {
+            self.set_current_heading(new.rotation_deg);
         }
+        if old.scale_percent != new.scale_percent {
+            self.set_current_scale_percent(new.scale_percent);
+        }
+        if old.axes != new.axes {
+            self.locked_axes = new.axes.locked_metres;
+            if let Some(v) = self.variation.as_mut().filter(|v| Some(v.item) == item) {
+                v.edits.axes.dimensions_at_percent = new.axes.dimensions_at_percent;
+            }
+        }
+        self.random_rotation = new.random_rotation;
+        self.random_scale = new.random_scale;
+        self.min_scale_percent = new.min_scale_percent;
+        self.max_scale_percent = new.max_scale_percent;
     }
 
     pub(crate) fn begin_adjustment(&mut self, world: &World, mode: PlacementAdjustment) -> bool {
@@ -966,6 +1135,7 @@ impl ObjectPlacer {
         }
         let before = preview_history::State {
             edits: a.before,
+            locked_axes: self.locked_axes,
             offset: self.offsets.get(a.aim.item),
         };
         if a.mode == PlacementAdjustment::Offset
@@ -1586,7 +1756,7 @@ impl BuildTool {
             .is_some();
         if !identified || p.scale_available(world, id) {
             aim.size = chosen;
-            aim.axes = p.variation.as_ref().map_or_else(AxisEdits::default, |v| v.edits.axes);
+            aim.axes = p.effective_axes(Some(id));
             if let Some(press) = p.press.filter(|p| p.adjusting && p.stretch.abs() >= 2.) {
                 aim.size =
                     (f32::from(chosen) + press.stretch.round()).clamp(f32::from(MIN_SCALE_PERCENT), f32::from(MAX_SCALE_PERCENT)) as u16;
@@ -1883,7 +2053,7 @@ impl BuildTool {
     }
 
     fn request_preview(&mut self, world: &World, s: &BuildSettings, aim: Aim, handle: RegionHandle, now: Instant) {
-        self.request_placement_birth(world, s, aim, handle, now, None);
+        self.request_placement_birth(world, s, aim, handle, now, PlacementBirth::PickedSurface);
     }
 
     fn request_placement_birth(
@@ -1893,7 +2063,7 @@ impl BuildTool {
         aim: Aim,
         handle: RegionHandle,
         now: Instant,
-        copy_birth: Option<publish::CopyBirth>,
+        birth: PlacementBirth,
     ) {
         if self.preparing_previews() {
             return;
@@ -1931,11 +2101,27 @@ impl BuildTool {
         }
         // Give the sim the actual picked face, as for a native inventory drop.
         // The initial contact and any exact subsequent root adjustment belong to the same parcel.
-        let Some(BuildCmd::RezInventory(mut rez)) =
-            crate::app::inventory_drag::placer_request(world, id, self.cam.eye, (aim.contact, target))
+        let ray_start = match birth {
+            PlacementBirth::ObjectSurface { ray_start, .. } => ray_start,
+            PlacementBirth::AtPosition | PlacementBirth::Terrain => aim.contact,
+            PlacementBirth::PickedSurface | PlacementBirth::Duplicate(_) => self.cam.eye,
+        };
+        let Some(BuildCmd::RezInventory(mut rez)) = crate::app::inventory_drag::placer_request(world, id, ray_start, (aim.contact, target))
         else {
             self.status = aurora_i18n::tr!("placer-not-rezzable").into();
             return;
+        };
+        let copy_birth = match birth {
+            // The fixed-position path has equal endpoints, as in nested contents permissions.
+            PlacementBirth::PickedSurface | PlacementBirth::AtPosition | PlacementBirth::ObjectSurface { .. } => None,
+            PlacementBirth::Terrain => {
+                // A short vertical segment straddles the received terrain surface
+                // regardless of camera angle, even with the camera below the land.
+                rez.ray_start = rez.ray_end + Vec3::Z;
+                rez.ray_end -= Vec3::Z * 0.5;
+                None
+            }
+            PlacementBirth::Duplicate(copy) => Some(copy),
         };
         let asset = world.inventory.items[&id].asset_id;
         let (Some((baseline, _)), Some(origin_pool), Some(origin_parcel)) =
@@ -1962,11 +2148,16 @@ impl BuildTool {
             asset,
             handle,
             aim,
+            birth_column: match birth {
+                PlacementBirth::ObjectSurface { bounds_z, .. } => Some(bounds_z),
+                _ => None,
+            },
             started: now,
             sent_at,
             next_probe: now,
             old,
             queried: HashSet::new(),
+            probed_properties: 0,
             name: copy_birth
                 .and_then(|c| self.props.get(&c.source))
                 .map_or_else(|| rez.item.name.clone(), |p| p.name.clone()),
@@ -1995,6 +2186,7 @@ impl BuildTool {
             source: self.object_placer.sources.selected,
             inventory_revision: world.inventory.items.revision(),
             alert_serial: world.recent_alerts.back().map_or(0, |(serial, _)| *serial),
+            cache_cleanup_until: None,
         });
         rez.group = self.object_placer.parcel.rez_group(world, now, s.rez_under_land_group);
         self.object_placer.parcel.invalidate();
@@ -2024,6 +2216,10 @@ impl BuildTool {
     }
 
     fn follow_preview(&mut self, world: &World, aim: Aim, now: Instant, final_pose: bool) -> bool {
+        self.follow_placement_pose(world, aim, now, final_pose, false)
+    }
+
+    fn follow_placement_pose(&mut self, world: &World, aim: Aim, now: Instant, final_pose: bool, publishing: bool) -> bool {
         let p = &self.object_placer;
         if final_pose && !p.parcel.surface_confirmed() {
             return false;
@@ -2074,10 +2270,17 @@ impl BuildTool {
             self.status = aurora_i18n::tr!("placer-transfer-entry").into();
             return false;
         }
-        let budget = if final_pose || crossing {
-            p.parcel.admission(now)
-        } else {
+        // Publication already admitted this root to the parcel. A pure
+        // rotation/translation can be transmitted while its refreshed parcel
+        // reading and LI are in flight. Final confirmation still requires both.
+        let existing_size =
+            publishing && same_dimensions(aim.dimensions(profile.authored_size), o.scale) && r.awaiting_size.is_none() && !crossing;
+        let budget = if !crossing && !final_pose {
             p.parcel.movement_budget(now)
+        } else {
+            p.parcel
+                .admission(now)
+                .or_else(|| existing_size.then(|| p.parcel.movement_budget(now)).flatten())
         };
         let Some((used, limit)) = budget else {
             return false;
@@ -2382,7 +2585,26 @@ impl BuildTool {
                 })
             });
         // Cleanup may need to run in the last frame before logout.
-        if now < r.next_probe && !new_birth {
+        let full_properties = if r.root.is_none() {
+            r.queried.iter().filter(|id| self.props.get(id).is_some_and(|p| p.full)).count()
+        } else {
+            0
+        };
+        let reply_ready = !r.disputed
+            && !r.cancelled
+            && (full_properties > r.probed_properties
+                || r.root.is_some_and(|id| {
+                    r.confirmed_cost.is_none()
+                        && r.awaiting_size.is_none()
+                        && r.cost_tag.is_some()
+                        && self.costs.objects.get(&id).is_some_and(|cost| measured(cost.linked_set).is_some())
+                        && Self::preview_index(world, &r)
+                            .and_then(|i| world.objects.get(i))
+                            .zip(self.object_placer.samples.get(&r.item))
+                            .is_some_and(|(o, sample)| same_dimensions(o.scale, sample.shown_size))
+                }));
+        r.probed_properties = full_properties;
+        if now < r.next_probe && !new_birth && !reply_ready {
             self.object_placer.receipt = Some(r);
             return;
         }
@@ -2510,14 +2732,21 @@ impl BuildTool {
                 r.cost_tag = Some(self.ask_costs(r.handle, vec![uuid]));
                 r.retry_cost_at = now + Duration::from_secs(4);
             }
-        } else if now.saturating_duration_since(r.started) > REPLY_TIMEOUT
-            || (!r.disputed
-                && r.queried.is_empty()
-                && world
-                    .recent_alerts
-                    .iter()
-                    .any(|(serial, text)| *serial > r.alert_serial && super::deep_perms::rez_refusal(text, &r.name)))
-        {
+        } else if let Some(until) = r.cache_cleanup_until {
+            // We just checked candidate UUIDs. An unacknowledged cache request
+            // owns no object to remove. Release its lane after the grace period.
+            // A verified UUID above continues through normal acknowledged cleanup.
+            // An update on the last frame can still need full properties. Bound that
+            // final query independently so a missing properties reply cannot wedge the lane.
+            let until = if r.queried.is_empty() || r.disputed {
+                until
+            } else {
+                until + Duration::from_secs(2)
+            };
+            if now >= until {
+                return;
+            }
+        } else if now.saturating_duration_since(r.started) > REPLY_TIMEOUT || r.fresh_rez_refusal(world).is_some() {
             // A late unique reply can still supply this preview or finish its
             // cancellation. A silent simulator never causes automatic repeated rezzes.
             self.wait_for_placer_retry(&r);
@@ -2575,7 +2804,12 @@ impl BuildTool {
             let reach = bounds_of(world, &[object.key], false, now).map_or(object.scale.length(), |b| {
                 (object.position + off - b.center).length() + b.half.length()
             });
-            let separation = (object.position + off).distance(r.aim.contact);
+            let position = object.position + off;
+            let mut contact = r.aim.contact;
+            if let Some([low, high]) = r.birth_column {
+                contact.z = position.z.clamp(low, high);
+            }
+            let separation = position.distance(contact);
             let matches_birth = r.copy_birth.map_or(separation <= reach.clamp(2., 128.), |copy| {
                 separation <= 0.05 && same_dimensions(object.scale, copy.size) && object.rotation.dot(copy.rotation).abs() >= 0.9999
             });
@@ -2722,6 +2956,44 @@ impl BuildTool {
             p.line(c - b * r * 1.7, c + b * r * 1.7, super::draw::fade(p.pal.success, 0.65), 1.);
             p.line(c, c + aim.turn * Vec3::X * r * 2., color, 1.25);
         }
+    }
+}
+
+#[cfg(test)]
+impl ObjectPlacer {
+    fn reset_rotation(&mut self) {
+        self.set_current_heading(0.);
+    }
+
+    fn current_dimensions(&self, item: Uuid) -> Option<Vec3> {
+        let authored = self.samples.get(&item).filter(|sample| sample.fresh_rez)?.authored_size;
+        self.variation.as_ref().filter(|v| v.item == item)?;
+        Some(self.panel_transform(Some(item)).dimensions(authored))
+    }
+
+    fn current_axis_metres(&self, item: Uuid, axis: usize) -> Option<f32> {
+        self.current_dimensions(item)?.to_array().get(axis).copied()
+    }
+
+    fn set_axis_metres(&mut self, item: Uuid, axis: usize, metres: f32) {
+        let old = self.panel_transform(Some(item));
+        let mut new = old;
+        new.set_axis(axis, metres);
+        self.apply_panel_transform(Some(item), old, new);
+    }
+
+    fn scale_changed(&self, item: Uuid) -> bool {
+        self.current_dimensions(item)
+            .zip(self.samples.get(&item))
+            .is_some_and(|(size, sample)| self.current_scale_percent() != ORIGINAL || size != sample.authored_size)
+    }
+
+    fn reset_scale(&mut self) {
+        let item = self.variation.as_ref().map(|variation| variation.item);
+        let old = self.panel_transform(item);
+        let mut new = old;
+        new.reset_scale();
+        self.apply_panel_transform(item, old, new);
     }
 }
 
@@ -3509,6 +3781,7 @@ mod tests {
         assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap().anchors.len(), 5);
         assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 1);
         h.tool.set_line_mode(&h.world, LineMode::Straight);
+        click(&mut h.tool, (205., 365.));
         h.tool
             .arrange_hover(&h.world, &settings, Some(&scene), guide, Mods::default(), false);
         assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, Some(LineSnapKind::Node));
@@ -3535,7 +3808,8 @@ mod tests {
         let pts: Vec<_> = anchors.iter().copied().map(Vec3::from_array).collect();
         let middle = (pts[0] + 3. * pts[1] + 3. * pts[2] + pts[3]) / 8.;
         let (x, y) = h.tool.cam.project_px(middle).unwrap();
-        h.tool.set_line_mode(&h.world, LineMode::Straight);
+        h.tool.set_line_mode(&h.world, LineMode::Curve);
+        click(&mut h.tool, (200., 365.));
         let near = (x, y + 2.);
         h.tool
             .arrange_hover(&h.world, &settings, Some(&scene), near, Mods::default(), false);
@@ -3552,8 +3826,8 @@ mod tests {
         h.tool.arrange_line.as_mut().unwrap().snap_lines = true;
         click(&mut h.tool, (x + 1., y + 2.));
         let row = h.tool.draft_book.as_ref().unwrap().line(last_saved_line(&h.tool)).unwrap();
-        assert!(Vec3::from_array(row.anchors[0]).distance(middle) < 0.1);
-        assert_eq!(row.anchors[1], pts[3].to_array());
+        assert!(Vec3::from_array(row.anchors[1]).distance(middle) < 0.1);
+        assert_eq!(row.anchors[2], pts[3].to_array());
         assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 2);
         assert!(h.tool.out.is_empty());
     }
@@ -3586,6 +3860,10 @@ mod tests {
         h.tool.arrange_ready(&h.world);
         h.tool.object_placer.sources.clear_source();
         h.tool.begin_arrange_line(&h.world);
+        assert!(h.tool.active_line_id().is_none());
+        click(&mut h.tool, (240., 420.));
+        assert!(h.tool.arrange_line.as_ref().unwrap().points.is_empty());
+        click(&mut h.tool, (305., 300.));
         assert_eq!(h.tool.active_line_id(), Some(first));
         h.tool.arrange_down(&h.world, &settings, &scene, (388., 300.), mods);
         h.tool.arrange_hover(&h.world, &settings, Some(&scene), (385., 250.), mods, false);
@@ -4388,6 +4666,94 @@ mod tests {
         assert_eq!(p.sample_angle(first), 52_f32.to_radians());
         p.variation = None; // a committed copy drops its draw
         assert_eq!(p.sample_angle(first), 0., "repeating starts at authored rotation");
+    }
+
+    #[test]
+    fn layout_locked_axes_survive_seeded_draws_and_saved_recipe_roundtrip() {
+        let authored = Vec3::new(2., 4., 6.);
+        let mut recipe = LayoutTransform {
+            scale_percent: 150,
+            random_scale: true,
+            random_rotation: true,
+            min_scale_percent: 62,
+            max_scale_percent: 225,
+            ..Default::default()
+        };
+        recipe.set_axis(0, 4.);
+        recipe.toggle_lock(2, recipe.dimensions(authored).z);
+        let saved = serde_json::to_string(&recipe).unwrap();
+        let restored: LayoutTransform = serde_json::from_str(&saved).unwrap();
+        assert!(restored.valid());
+        let samples: Vec<_> = (0..12).map(|slot| recipe.slot_pose(123, slot, authored)).collect();
+        assert!(samples.windows(2).any(|s| s[0].0 != s[1].0 && s[0].1.y != s[1].1.y));
+        for (slot, &(angle, size)) in samples.iter().enumerate() {
+            assert_eq!(restored.slot_pose(123, slot, authored), (angle, size));
+            assert_eq!(size.z, 9.);
+        }
+        recipe.reset_scale();
+        assert_eq!(recipe.dimensions(authored), Vec3::new(2., 4., 9.));
+        recipe.set_axis(2, 12.);
+        assert_eq!(recipe.dimensions(authored).z, 9.);
+        recipe.toggle_lock(2, 9.);
+        recipe.scale_percent = 200;
+        assert_eq!(recipe.dimensions(authored), Vec3::new(4., 8., 18.));
+    }
+
+    #[test]
+    fn group_stretch_rescales_saved_line_recipe_and_locked_dimensions() {
+        let mut recipe = LayoutTransform {
+            scale_percent: 150,
+            random_scale: true,
+            random_rotation: true,
+            min_scale_percent: 70,
+            max_scale_percent: 230,
+            ..Default::default()
+        };
+        let authored = Vec3::new(3., 4., 5.);
+        recipe.set_axis(0, 9.);
+        recipe.toggle_lock(2, 7.5);
+        let stretched = recipe.rescaled_for_group(2.);
+        assert!(stretched.valid());
+        assert_eq!(stretched.scale_percent, 300);
+        assert_eq!((stretched.min_scale_percent, stretched.max_scale_percent), (140, 460));
+        assert_eq!(stretched.axes.dimensions_at_percent[0], Some((18., 300)));
+        assert_eq!(stretched.axes.locked_metres[2], Some(15.));
+        assert_eq!(stretched.dimensions(authored), recipe.dimensions(authored) * 2.);
+        for slot in 0..24 {
+            let (angle, before) = recipe.slot_pose(230, slot, authored);
+            let (after_angle, after) = stretched.slot_pose(230, slot, authored);
+            assert_eq!(angle, after_angle);
+            assert_eq!(after.z, before.z * 2.);
+            // Both endpoints and the chosen value are represented as integer percentages.
+            assert!((after - 2. * before).abs().max_element() <= 0.061);
+        }
+    }
+
+    #[test]
+    fn placer_axis_lock_applies_to_live_aim_and_next_copy_and_can_undo() {
+        let item = Uuid::new_v4();
+        let authored = Vec3::new(2., 3., 4.);
+        let mut p = ObjectPlacer::default();
+        p.sample_angle(item);
+        let before = p.preview_edit_state();
+        let old = p.panel_transform(Some(item));
+        let mut edit = old;
+        edit.toggle_lock(1, 3.);
+        p.apply_panel_transform(Some(item), old, edit);
+        p.finish_preview_edit(before, None);
+        assert!(p.undo_preview_edit(false));
+        assert!(!p.panel_transform(Some(item)).locked(1));
+        assert!(p.undo_preview_edit(true));
+        p.set_current_scale_percent(180);
+        p.set_axis_metres(item, 1, 8.);
+        assert_eq!(p.effective_axes(Some(item)).dimensions(authored, 180).y, 3.);
+        p.variation = None;
+        p.random_scale = true;
+        p.min_scale_percent = 200;
+        p.max_scale_percent = 200;
+        p.sample_angle(item);
+        let size = p.sample_size(item);
+        assert_eq!(p.effective_axes(Some(item)).dimensions(authored, size), Vec3::new(4., 3., 8.));
     }
 
     #[test]

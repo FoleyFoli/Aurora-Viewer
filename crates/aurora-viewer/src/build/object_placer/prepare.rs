@@ -4,6 +4,18 @@
 use super::*;
 use std::collections::VecDeque;
 
+// A no-target RezObject carries its supplied endpoint with BypassRaycast.
+// Leave room inside the interest/reach boundary, and never fall back to feet.
+const TARGET_HEIGHT: f32 = 100.;
+const MIN_HEIGHT: f32 = 32.;
+fn overhead_site(position: Vec3, draw_distance: f32, reach: Option<f32>) -> Option<Vec3> {
+    let height = TARGET_HEIGHT
+        .min(draw_distance - 8.)
+        .min(reach.unwrap_or(f32::INFINITY) - 1.)
+        .min(4095. - position.z);
+    (position.is_finite() && height >= MIN_HEIGHT).then_some(position + Vec3::Z * height)
+}
+
 struct Offer {
     agent: Uuid,
     region: RegionHandle,
@@ -20,7 +32,7 @@ struct Run {
     total: usize,
     done: usize,
     contact: Vec3,
-    support: Option<Uuid>,
+    on_terrain: bool,
     deadline: Instant,
     removed: Option<Uuid>,
     identity_ready: Option<Instant>,
@@ -37,17 +49,35 @@ struct Automatic {
     scope: Option<(Option<Uuid>, u64)>,
     next_poll: Option<Instant>,
     attempted: HashMap<Uuid, (Uuid, Option<String>)>,
-    blocked_floor: Option<(Vec3, Instant, String)>,
-    passive: Option<(Uuid, Uuid, Instant)>,
+    blocked_site: Option<(Vec3, Instant, String)>,
+    passive: Option<Passive>,
     paused: bool,
+    on_terrain: bool,
+    pack_key: Option<(Option<Uuid>, u64, u64, u64)>,
+    pack_queue: VecDeque<Uuid>,
+}
+
+#[derive(Clone, Copy)]
+struct Passive {
+    item: Uuid,
+    root: Uuid,
+    progress: usize,
+    until: Instant,
 }
 
 #[derive(Default)]
 pub(in crate::build) struct Preparation {
+    pub(in crate::build) notice: String,
     offer: Option<Offer>,
     run: Option<Run>,
     cleanup: Option<Receipt>,
     automatic: Automatic,
+}
+
+impl Preparation {
+    pub(in crate::build) fn item_problem(&self, item: Uuid) -> Option<&str> {
+        self.automatic.attempted.get(&item).and_then(|(_, reason)| reason.as_deref())
+    }
 }
 
 impl BuildTool {
@@ -144,25 +174,36 @@ impl BuildTool {
         if !self.can_prepare(world) || !self.current_offer(world, &offer) || offer.items.is_empty() {
             return;
         }
-        self.start_preview_run(world, scene, offer, Instant::now());
+        self.start_preview_run(world, &BuildSettings::default(), scene, offer, Instant::now());
     }
 
-    fn start_preview_run(&mut self, world: &World, scene: &Scene, offer: Offer, now: Instant) {
-        // Pick a real nearby floor, including a skybox. Never send a ground
-        // rez thousands of metres below a flying or seated resident.
-        let at = world.agent.position + world.agent.body_rotation() * Vec3::X * 1.5;
-        let Some((contact, support)) = scene
-            .creation_surface(world, (at + Vec3::Z, Vec3::NEG_Z), 6., &mut Vec::new())
-            .filter(|(p, _)| Self::region_at(world, *p).is_some_and(|(r, _)| r == offer.region) && world.rlva_can_place_at(*p))
+    fn start_preview_run(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, offer: Offer, now: Instant) {
+        let reach = settings
+            .select_limit()
+            .into_iter()
+            .chain(world.rlva_select_limit())
+            .reduce(f32::min);
+        let on_terrain = settings.arrange_cache_on_surface;
+        let site = if on_terrain {
+            crate::build::placer_surface::terrain(world, world.agent.position)
+                .map(|hit| hit.point)
+                .filter(|p| p.distance(world.agent.position) <= reach.unwrap_or(f32::INFINITY).min(scene.draw_distance))
+        } else {
+            overhead_site(world.agent.position, scene.draw_distance, reach)
+        };
+        let Some(contact) =
+            site.filter(|p| Self::region_at(world, *p).is_some_and(|(region, _)| region == offer.region) && world.rlva_can_place_at(*p))
         else {
-            let reason = aurora_i18n::tr!("arrange-prepare-floor").to_owned();
-            if offer.automatic {
-                self.preparation.automatic.blocked_floor = Some((world.agent.position, now + Duration::from_secs(8), reason.clone()));
+            let reason = if on_terrain {
+                aurora_i18n::tr!("arrange-cache-terrain-unavailable")
+            } else {
+                aurora_i18n::tr!("arrange-overhead-unavailable")
             }
-            self.draft_session.notice = reason;
+            .to_owned();
+            self.preparation.automatic.blocked_site = Some((world.agent.position, now + Duration::from_secs(2), reason.clone()));
+            self.preparation.notice = reason;
             return;
         };
-        let support = support.and_then(|i| world.objects.get(i).map(|o| o.full_id));
         #[cfg(test)]
         let total = offer.items.len();
         if let Some(&id) = offer.items.front()
@@ -170,7 +211,7 @@ impl BuildTool {
         {
             self.preparation.automatic.attempted.insert(id, (row.asset_id, None));
         }
-        self.draft_session.notice.clear();
+        self.preparation.notice.clear();
         self.preparation.run = Some(Run {
             offer,
             stage: Box::default(),
@@ -178,7 +219,7 @@ impl BuildTool {
             total,
             done: 0,
             contact,
-            support,
+            on_terrain,
             deadline: now + REPLY_TIMEOUT,
             removed: None,
             identity_ready: None,
@@ -192,6 +233,16 @@ impl BuildTool {
         let Some(mut receipt) = run.stage.receipt.take() else { return };
         receipt.cancelled = true;
         receipt.next_probe = now;
+        if receipt.root.is_none() {
+            // Even a simulator refusal lacks an item or request ID. Give a late
+            // creation a chance to identify itself before releasing the lane.
+            let grace = if receipt.fresh_rez_refusal(world).is_some() {
+                Duration::from_secs(2)
+            } else {
+                REPLY_TIMEOUT
+            };
+            receipt.cache_cleanup_until = Some(now + grace);
+        }
         run.removed = receipt.root;
         // An unrelated native operation may already own the ordinary receipt.
         // Keep both identities until its cleanup slot becomes free.
@@ -215,7 +266,7 @@ impl BuildTool {
         self.resume_prepare_cleanup(world, Instant::now());
         if let Some(mut run) = self.preparation.run.take() {
             self.retire_prepare_sample(&mut run, world, Instant::now());
-            self.draft_session.notice = aurora_i18n::tr!("arrange-prepare-stopped").into();
+            self.preparation.notice = aurora_i18n::tr!("arrange-prepare-stopped").into();
         }
     }
     pub(in crate::build) fn dispute_prepare_identity(&mut self) {
@@ -240,7 +291,7 @@ impl BuildTool {
             return Some(aurora_i18n::tr!("arrange-prepare-stopped"));
         }
         automatic
-            .blocked_floor
+            .blocked_site
             .as_ref()
             .map(|(_, _, why)| why.as_str())
             .or_else(|| automatic.attempted.get(&item).and_then(|(_, why)| why.as_deref()))
@@ -248,6 +299,20 @@ impl BuildTool {
 
     pub(in crate::build) fn auto_preparing(&self) -> bool {
         self.preparation.run.as_ref().is_some_and(|run| run.offer.automatic)
+    }
+
+    pub(crate) fn preparing_item(&self) -> Option<Uuid> {
+        self.preparation
+            .run
+            .as_ref()
+            .and_then(|r| r.offer.items.front().copied())
+            .or_else(|| {
+                self.preparation
+                    .automatic
+                    .passive
+                    .filter(|p| Instant::now() < p.until)
+                    .map(|p| p.item)
+            })
     }
 
     pub(in crate::build) fn auto_preparing_item(&self, item: Uuid) -> bool {
@@ -263,10 +328,10 @@ impl BuildTool {
                 .preparation
                 .automatic
                 .passive
-                .is_some_and(|(id, _, until)| id == item && Instant::now() < until)
+                .is_some_and(|p| p.item == item && Instant::now() < p.until)
     }
 
-    fn start_missing_preview(&mut self, world: &World, scene: &Scene, now: Instant) {
+    fn start_missing_preview(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, now: Instant) {
         // Only opening Arrange in a live local-draft session may warm assets.
         // Merely entering a region, changing camera, or browsing inventory
         // cannot start a pack-wide series of simulator creations.
@@ -276,6 +341,14 @@ impl BuildTool {
             }
             return;
         }
+        if self.draft_publishing() {
+            return;
+        }
+        if self.preparation.automatic.on_terrain != settings.arrange_cache_on_surface {
+            // Changing the sampling site is an explicit retry, including failed pack siblings.
+            self.reset_auto_preparation();
+            self.preparation.automatic.on_terrain = settings.arrange_cache_on_surface;
+        }
         let sources = &self.object_placer.sources;
         let scope = (sources.selected, sources.manual_revision);
         let automatic = &mut self.preparation.automatic;
@@ -283,10 +356,10 @@ impl BuildTool {
             // A deliberate new choice can retry that item. Keep failures for
             // other visible entries, so browsing does not rez them again.
             automatic.scope = Some(scope);
-            automatic.next_poll = Some(now + Duration::from_millis(160));
+            automatic.next_poll = None;
             automatic.paused = false;
             automatic.passive = None;
-            automatic.blocked_floor = None;
+            automatic.blocked_site = None;
             if let Some(item) = sources.current_item(world) {
                 automatic.attempted.remove(&item);
             }
@@ -308,23 +381,48 @@ impl BuildTool {
             return;
         }
         let Some(region) = world.main_region else { return };
-        // The renderer already deduplicates actual draft and gesture IDs.
-        // No per-frame traversal of the saved region or the selected pack.
-        let item = sources
+        // Build the selected pack queue on selection or eligibility changes only.
+        // Each sibling is visited once; a pack larger than the resident budget
+        // never evicts and physically re-rezzes itself in a loop.
+        let automatic = &mut self.preparation.automatic;
+        let pack_key = (
+            sources.selected,
+            sources.manual_revision,
+            sources.filter_revision,
+            world.inventory.items.revision(),
+        );
+        if automatic.pack_key != Some(pack_key) {
+            automatic.pack_key = Some(pack_key);
+            automatic.pack_queue.clear();
+            if sources.selected.is_some_and(|row| {
+                row != world.inventory.root && super::super::object_placer_source::selectable_folder(&world.inventory, row)
+            }) {
+                automatic.pack_queue.extend(sources.warm_candidates());
+            }
+        }
+        let eligible = |id: &Uuid| {
+            scene.arrange_can_sample(*id)
+                && world
+                    .inventory
+                    .items
+                    .get(id)
+                    .is_some_and(|row| automatic.attempted.get(id).is_none_or(|(asset, _)| *asset != row.asset_id))
+                && crate::app::inventory_drag::placer_cargo(world, *id).is_some_and(|row| row.id == *id)
+        };
+        let mut item = sources
             .current_item(world)
             .into_iter()
             .chain(scene.arrange_missing_preview_items(world))
-            .find(|id| {
-                scene.arrange_can_sample(*id)
-                    && world.inventory.items.get(id).is_some_and(|row| {
-                        self.preparation
-                            .automatic
-                            .attempted
-                            .get(id)
-                            .is_none_or(|(asset, _)| *asset != row.asset_id)
-                    })
-                    && crate::app::inventory_drag::placer_cargo(world, *id).is_some_and(|row| row.id == *id)
-            });
+            .find(&eligible);
+        if item.is_none() && !automatic.pack_queue.is_empty() && scene.arrange_pack_has_room(sources) {
+            while let Some(id) = automatic.pack_queue.front().copied() {
+                if eligible(&id) {
+                    item = Some(id);
+                    break;
+                }
+                automatic.pack_queue.pop_front();
+            }
+        }
         let Some(id) = item else {
             self.preparation.automatic.passive = None;
             return;
@@ -340,11 +438,25 @@ impl BuildTool {
         if let Some((root, _)) = self.arrange_visual_source(world, id)
             && world.objects.index_of_uuid(&root).is_some()
         {
-            let passive = &mut self.preparation.automatic.passive;
-            if passive.is_none_or(|(old_item, old_root, _)| (old_item, old_root) != (id, root)) {
-                *passive = Some((id, root, now + Duration::from_secs(8)));
+            if let Some(reason) = scene.arrange_sample_problem(world, root)
+                && let Some(row) = world.inventory.items.get(&id)
+            {
+                let automatic = &mut self.preparation.automatic;
+                automatic.attempted.insert(id, (row.asset_id, Some(reason.into())));
+                automatic.passive = None;
+                return;
             }
-            if passive.is_some_and(|(_, _, until)| now < until) {
+            let progress = scene.arrange_capture_progress(id);
+            let passive = &mut self.preparation.automatic.passive;
+            if passive.is_none_or(|p| p.item != id || p.root != root || p.progress < progress) {
+                *passive = Some(Passive {
+                    item: id,
+                    root,
+                    progress,
+                    until: now + Duration::from_secs(3),
+                });
+            }
+            if passive.is_some_and(|p| now < p.until) {
                 return;
             }
         } else {
@@ -354,14 +466,15 @@ impl BuildTool {
             return;
         }
         let automatic = &mut self.preparation.automatic;
-        if let Some((position, recheck, _)) = automatic.blocked_floor.as_ref() {
+        if let Some((position, recheck, _)) = automatic.blocked_site.as_ref() {
             if position.distance_squared(world.agent.position) < 1. && now < *recheck {
                 return;
             }
-            automatic.blocked_floor = None;
+            automatic.blocked_site = None;
         }
         self.start_preview_run(
             world,
+            settings,
             scene,
             Offer {
                 agent: world.agent_id,
@@ -376,13 +489,21 @@ impl BuildTool {
     }
 
     fn stop_preview_run(&mut self, run: &mut Run, world: &World, now: Instant, reason: String) {
-        if let Some(&id) = run.offer.items.front()
-            && let Some((_, problem)) = self.preparation.automatic.attempted.get_mut(&id)
-        {
-            *problem = Some(reason.clone());
+        if let Some(&id) = run.offer.items.front() {
+            if reason != aurora_i18n::tr!("arrange-prepare-stopped") {
+                log::debug!(
+                    "Arrange preview failed for {:?} ({}): {:?}",
+                    world.inventory.items.get(&id).map_or("<unavailable>", |row| row.name.as_str()),
+                    if run.on_terrain { "terrain" } else { "overhead" },
+                    reason
+                );
+            }
+            if let Some((_, problem)) = self.preparation.automatic.attempted.get_mut(&id) {
+                *problem = Some(reason.clone());
+            }
         }
         self.retire_prepare_sample(run, world, now);
-        self.draft_session.notice = reason;
+        self.preparation.notice = reason;
     }
 
     pub(in crate::build) fn advance_preparation(&mut self, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) {
@@ -393,10 +514,18 @@ impl BuildTool {
         if self.preparation.run.is_none()
             && let Some(scene) = scene
         {
-            self.start_missing_preview(world, scene, now);
+            self.start_missing_preview(world, s, scene, now);
         }
         let Some(mut run) = self.preparation.run.take() else { return };
+        if self.draft_publishing() && run.offer.automatic && run.stage.receipt.is_none() && run.removed.is_none() {
+            // An unsent warmup has no simulator work to reconcile.
+            if let Some(item) = run.offer.items.front() {
+                self.preparation.automatic.attempted.remove(item);
+            }
+            return;
+        }
         let valid = !run.interrupted
+            && s.arrange_cache_on_surface == run.on_terrain
             && self.current_offer(world, &run.offer)
             && scene.is_some()
             && now < run.deadline
@@ -440,7 +569,7 @@ impl BuildTool {
             return;
         }
         let scene = scene.unwrap();
-        run.next = now + PROBE_INTERVAL;
+        run.next = now + Duration::from_millis(40);
         // A different legitimate placement or the eyedropper may have supplied
         // the appearance since confirmation. Skip it without a world command.
         if run.stage.receipt.is_none() {
@@ -452,7 +581,7 @@ impl BuildTool {
             }
         }
         let Some(id) = run.offer.items.front().copied() else {
-            self.draft_session.notice = aurora_i18n::tr!("arrange-prepare-finished", count = run.done).into();
+            self.preparation.notice = aurora_i18n::tr!("arrange-prepare-finished", count = run.done).into();
             return;
         };
         if crate::app::inventory_drag::placer_cargo(world, id).is_none() || self.object_placer.receipt.is_some() {
@@ -478,12 +607,23 @@ impl BuildTool {
             stop = self.object_placer.receipt.as_ref().is_none_or(|r| r.disputed || r.cancelled)
                 || self.object_placer.retry_on_click.is_some();
             if stop
-                && run.offer.automatic
-                && self.object_placer.receipt.as_ref().is_some_and(|r| {
-                    !r.cancelled && !r.disputed && r.root.is_none() && now.saturating_duration_since(r.started) >= REPLY_TIMEOUT
-                })
+                && let Some(receipt) = self
+                    .object_placer
+                    .receipt
+                    .as_ref()
+                    .filter(|r| !r.cancelled && !r.disputed && r.root.is_none())
             {
-                reason = Some(aurora_i18n::tr!("arrange-auto-rez-timeout").into());
+                if let Some(alert) = receipt.fresh_rez_refusal(world) {
+                    reason = Some(
+                        if !run.on_terrain && alert.to_ascii_lowercase().contains("failed to calculate rez position") {
+                            aurora_i18n::tr!("arrange-overhead-rez-refused").into()
+                        } else {
+                            alert.to_owned()
+                        },
+                    );
+                } else if now.saturating_duration_since(receipt.started) >= REPLY_TIMEOUT {
+                    reason = Some(aurora_i18n::tr!("arrange-auto-rez-timeout").into());
+                }
             }
         } else {
             if let Some(cmd) = self.object_placer.parcel.track(world, Some(run.contact), now) {
@@ -493,7 +633,7 @@ impl BuildTool {
                 let message = aurora_i18n::tr!("arrange-auto-denied").to_owned();
                 if run.offer.automatic {
                     self.preparation.automatic.attempted.remove(&id);
-                    self.preparation.automatic.blocked_floor = Some((world.agent.position, now + Duration::from_secs(30), message.clone()));
+                    self.preparation.automatic.blocked_site = Some((world.agent.position, now + Duration::from_secs(30), message.clone()));
                 }
                 reason = Some(message);
                 stop = true;
@@ -504,14 +644,19 @@ impl BuildTool {
                     root: run.contact,
                     contact: run.contact,
                     normal: Vec3::Z,
-                    support: run.support,
+                    support: None,
                     turn: Quat::IDENTITY,
                     rotation: None,
                     size: ORIGINAL,
                     axes: Default::default(),
                 };
                 self.object_placer.aim = Some(aim);
-                self.request_preview(world, s, aim, run.offer.region, now);
+                let birth = if run.on_terrain {
+                    PlacementBirth::Terrain
+                } else {
+                    PlacementBirth::AtPosition
+                };
+                self.request_placement_birth(world, s, aim, run.offer.region, now, birth);
                 stop = self.object_placer.receipt.is_none();
                 if stop && !self.status.is_empty() {
                     reason = Some(self.status.clone());
@@ -534,9 +679,9 @@ impl BuildTool {
         if let Some(receipt) = run.stage.receipt.as_ref()
             && !receipt.cancelled
             && !receipt.disputed
-            && receipt.root.is_some_and(|root| scene.arrange_sample_needs_deformation(world, root))
+            && let Some(problem) = receipt.root.and_then(|root| scene.arrange_sample_problem(world, root))
         {
-            reason = Some(aurora_i18n::tr!("arrange-auto-rigged").into());
+            reason = Some(problem.into());
             stop = true;
         }
         if stop {
@@ -561,7 +706,7 @@ impl BuildTool {
                 now
             });
             if receipt.confirmed_cost.is_none()
-                && (!run.offer.automatic || now.saturating_duration_since(ready) < Duration::from_millis(250))
+                && (!run.offer.automatic || now.saturating_duration_since(ready) < Duration::from_millis(80))
             {
                 self.preparation.run = Some(run);
                 return;
@@ -579,5 +724,20 @@ impl BuildTool {
             run.deadline = now + REPLY_TIMEOUT;
         }
         self.preparation.run = Some(run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrange_overhead_site_respects_horizontal_position_reach_and_ceiling() {
+        let at = Vec3::new(134., 127., 900.);
+        assert_eq!(overhead_site(at, 256., Some(128.)), Some(at + Vec3::Z * 100.));
+        assert_eq!(overhead_site(at, 96., Some(64.)), Some(at + Vec3::Z * 63.));
+        assert_eq!(overhead_site(at, 24., None), None);
+        assert_eq!(overhead_site(at, 256., Some(25.)), None);
+        assert_eq!(overhead_site(Vec3::Z * 4080., 256., None), None);
     }
 }

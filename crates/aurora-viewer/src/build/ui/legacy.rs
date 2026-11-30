@@ -300,7 +300,7 @@ pub(super) fn body(
             toolbar(ui, p, tool, canvas);
             if tool.tool == Tool::ObjectPlacer {
                 ui.strong(aurora_i18n::tr!("arrange-title"));
-                super::placer::panel(ui, p, tool, world, env);
+                super::placer::panel(ui, p, tool, world, s, env);
                 return false;
             }
             let mut status = slot(ui, canvas, [8.0, 28.0, 280.0, 24.0], "legacy-tool-status");

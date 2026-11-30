@@ -146,6 +146,7 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
                         tool.arrange_sample_begin(world);
                     }
                 }
+                super::arrange_source::selection_options(ui, p, tool, world);
                 super::browser_diagnostics::button(ui, p, tool, world);
                 if totals.local > 0 {
                     ui.weak(tr!("arrange-local-count", count = totals.local));
@@ -155,11 +156,13 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
             ui.weak(tr!("arrange-local-count", count = totals.local));
         }
     });
-    if !tool.local_mode && !busy {
+    if !busy {
         draft_entries::recovery(ui, p, tool, world);
     }
-    if !tool.local_mode && !tool.draft_session.notice.is_empty() {
-        ui.colored_label(p.amber, &tool.draft_session.notice);
+    let notice = &tool.draft_session.notice;
+    let recovery_explains_notice = !busy && totals.in_flight > 0 && notice == tr!("arrange-draft-uncertain");
+    if !notice.is_empty() && !recovery_explains_notice {
+        ui.colored_label(p.amber, notice);
     }
     let Some(request) = ui.data(|d| d.get_temp::<Request>(id)) else {
         return;

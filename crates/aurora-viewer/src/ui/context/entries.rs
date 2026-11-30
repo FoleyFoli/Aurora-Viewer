@@ -215,6 +215,13 @@ fn object_menu(ui: &mut Builder, f: &Facts, key: ObjKey, id: Uuid, offset: Vec3,
     let o = &f.object;
     ui.item_if("click-filled", touch_label(o), o.touch, CtxAction::Touch(key.local_id));
     ui.item_if("pencil-filled", aurora_i18n::tr!("common-edit"), f.object.edit, CtxAction::Edit(id));
+    if o.arrange_source && o.id == id && o.roots <= 1 {
+        ui.item(
+            "color-picker",
+            aurora_i18n::tr!("arrange-use-selection"),
+            CtxAction::ArrangeUseSource(id),
+        );
+    }
     ui.item_if(
         "paint-filled",
         aurora_i18n::tr!("ui-context-edit-pbr-material"),
@@ -1986,6 +1993,25 @@ mod tests {
             out.push(e);
         }
         out
+    }
+
+    #[test]
+    fn arrange_source_action_uses_the_clicked_uuid_and_one_eligible_root() {
+        let mut f = Facts::default();
+        let has_source = |f: &Facts| {
+            rows(world_menu(&object_target(), f, Vec3::ZERO))
+                .iter()
+                .any(|row| matches!(row.kind, Kind::Action(CtxAction::ArrangeUseSource(id)) if id == ID))
+        };
+        f.object.id = ID;
+        assert!(!has_source(&f));
+        f.object.arrange_source = true;
+        assert!(has_source(&f));
+        f.object.id = Uuid::new_v4();
+        assert!(!has_source(&f));
+        f.object.id = ID;
+        f.object.roots = 2;
+        assert!(!has_source(&f));
     }
 
     #[test]

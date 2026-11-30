@@ -1,6 +1,6 @@
 # Arrange interaction map
 
-**Build 23 · feature/arrange.** A local object is a placement in this computer’s saved regional draft. A live object is in the region. Open **Build → Arrange** to start in **Select**. **Place**, **Line**, and **Brush** use the active inventory object shown between the arrows.
+**Build 26 · based on Arrange 25 (27d0a4b).** A local object is a placement in this computer’s saved regional draft. A live object is in the region. Open **Build → Arrange** to start in **Select**. **Place**, **Line**, and **Brush** use the active inventory object shown between the arrows.
 
 [Object browser](#picking-objects) · [Right-click](#viewport-right-click) · [Selection and transforms](#select-and-transform) · [Line](#line) · [Esc and camera](#camera-cancel-and-keyboard) · [Make Live](#local-drafts-make-live-and-clear) · [Open decisions](#open-decisions)
 
@@ -11,16 +11,14 @@ The [Build 22 map and original Build 23 proposals](https://github.com/FoleyFoli/
 
 <a id="picking-assets"></a>
 
-The [Scene Builder 27 verification notes](SCENE_BUILDER_27.md) cover the rename, first-point snapping, drag release, and the preview and Make Live timing traces for the next kit.
-
 ## Picking objects
 
-| When I… | Build 23 does this |
+| When I… | Build 26 does this |
 | --- | --- |
 | Open the browser | Starts the Inventory branch collapsed. The selected row, eligible folder members, and active object have separate indicators. The active name sits between full-width navigation arrows. |
 | Search or expand a folder | The search field shares the pinned header with folder and link actions. Search can find rows in collapsed branches and shows their paths. Typing, opening a branch, dragging a row, or opening a context menu leaves the current placement source alone. Choosing a result applies it. |
 | Choose a folder, choose one object, or cycle the arrows | Keeps the active tool. With one editable line selected, an explicit source change updates that line. With a mixed selection, it sets the source for future placements. Arrows on a randomized line preserve already assigned objects. |
-| Collapse or resize the browser | Collapse leaves a single active-object row above the arrows. Expanding restores the tree. A long expanded tree scrolls inside its own area. The settings underneath scroll separately. |
+| Collapse or resize the browser | Collapse keeps the active object’s icon, cache status and name above the arrows. Expanding restores the tree. A long expanded tree scrolls inside its own area. The settings underneath scroll separately. |
 | Right-click a row and choose **Find original** | Opens Inventory at the original object or folder. A pack link leads to its target. |
 | Drag inventory objects into a pack, or move a link between packs | Inventory → pack creates a link. Pack link → another pack moves the link. Moving onto its current folder does nothing. The browser accepts pack folders as destinations. Use **New Folder** and **Add from Inventory** to manage a pack. |
 | Delete an ordinary Inventory row or folder | **Hide from Arrange** excludes that occurrence or subtree. Its original stays in Inventory. **Show hidden rows** and **Restore to Arrange** reverse the exclusion. A separate pack alias can still point to the same original. |
@@ -38,15 +36,17 @@ The [Scene Builder 27 verification notes](SCENE_BUILDER_27.md) cover the rename,
 | Where I click | Selection and available actions |
 | --- | --- |
 | A local preview or its marker in Select, Place, or idle Line | Opens a compact menu for its actual draft ID. Right-clicking outside the current selection selects that object or its whole editable line. Right-clicking a selected member keeps the group. The header counts local objects, live objects, and selected lines. |
-| A local-only selection | **Move selection**, **Make Live**, **Delete selection (count)**, and **Deselect** act on the captured selection. One editable line also offers **Edit line**. **Find original** opens Inventory at the clicked member’s source. Make Live uses the same confirmation as the panel. |
+| A local-only selection | **Move selection**, **Make Live**, **Delete selection (count)**, and **Deselect** act on the captured selection. One editable line also offers **Edit line**. **Use as placement source** chooses the clicked member’s inventory object. **Find original** opens that object in Inventory. Make Live uses the same confirmation as the panel. |
 | A selected member of a combined local/live group | Shows the two counts. Combined deletion is disabled. Deselect or choose a local-only or live-only selection. Local Undo can restore local placements. Simulator deletions use the viewer’s normal permission and confirmation path. |
-| A live-only group | Right-click a selected member for the regular world menu, including permission-checked Delete selection with the captured count. Other world actions keep their usual target. A single live object uses the ordinary Delete command. In Brush, an ordinary right-click retains the Paint/Erase shortcut. |
+| A live-only group | Right-click a selected member for the regular world menu, including permission-checked Delete selection with the captured count. Other world actions keep their usual target. A single live object uses the ordinary Delete command. In Brush, pressing the right button starts an erase stroke and releasing ends it. |
 
-Deleting a local row removes its guide and all its members once. A bench plus six hedge members is seven local objects and one line. One Undo restores all seven and the guide. An unfinished line keeps its pins when right-clicking a local preview. A marker awaiting simulator confirmation intercepts the click so it cannot open the menu of an object behind it. Selection changes, a stale region, an incomplete row, or a queued object block the local delete. [Menu actions](../crates/aurora-viewer/src/app/arrange_menu.rs) · [Scope and picking](../crates/aurora-viewer/src/build/object_placer/selection_menu.rs) · [Local journal](../crates/aurora-viewer/src/build/local_draft.rs)
+Deleting a local row removes its guide and all its members once. A bench plus six hedge members is seven local objects and one line. One Undo restores all seven and the guide. While entering line points, a quick unmodified right-click backs out of the current input even when a local preview is underneath the pointer. Right-drag keeps the camera gesture. A marker awaiting simulator confirmation intercepts the click so it cannot open the menu of an object behind it. Selection changes, a stale region, an incomplete row, or a queued object block the local delete. [Menu actions](../crates/aurora-viewer/src/app/arrange_menu.rs) · [Scope and picking](../crates/aurora-viewer/src/build/object_placer/selection_menu.rs) · [Local journal](../crates/aurora-viewer/src/build/local_draft.rs)
 
 ## Select and transform
 
-| When I… | Build 23 does this |
+The **Selection options** button beside **Pick object from scene** contains **Include shared objects I can move**. It stays in the toolbar across Select, Place, Line, and Brush. The selection summary appears when something is selected. While Arrange is open, an eligible world object also offers **Use as placement source** in its context menu.
+
+| When I… | Build 26 does this |
 | --- | --- |
 | Hover, then click an object | Outlines the object. A local line member also shows its guide and selects the whole editable row. Clicking an object keeps it stationary. |
 | Click empty ground or sky | With an eligible browser object, clears scene selection and arms Place. That click is consumed. The first copy needs a separate valid placement click. With no eligible source, clears selection and stays in Select. |
@@ -62,11 +62,15 @@ Deleting a local row removes its guide and all its members once. A bench plus si
 
 ## Place
 
+Place, Line, and Brush share the same transform fields. **Random rotation** sits below **Rotation**. **Random scale** and its range sit below **Scale**, followed by the X, Y, and Z dimensions. Lock a dimension to hold its current size in metres as the others change. Scale editing requires a verified, modifiable single root. **Offset** follows the chosen placement axis for Place and Brush. In Line it moves the row vertically in world space.
+
 A short left click on a valid support places one copy and readies the next. Scene, Terrain, and Navmesh determine the support. **Upright** and **Follow slope** control orientation. Hold Shift or V and move vertically to change height, Ctrl and move horizontally to rotate, or Ctrl+Shift and move vertically for eligible uniform scale. Numeric fields provide precision. The L shortcut locks the current preview position. Brackets cycle the offered object. [Place input](../crates/aurora-viewer/src/app/placement_input.rs)
 
 <a id="line-drawing-and-smooth-joins"></a>
 
 ## Line
+
+With an idle guide, click a saved guide or one of its local objects to edit that line. Click empty buildable space to start a line with the last chosen shape. The shape row’s **Find line…** menu opens a saved line by number, including one outside the view.
 
 Each letter is a click. Repeating a letter means a fresh click inside the previous point’s visible snap zone. Hover previews the result. Repeating the start before the guide has any length adds nothing.
 
@@ -80,9 +84,11 @@ Each letter is a click. Repeating a letter means a fresh click inside the previo
 | Continuous | A → B → B, or A → B → C | Adds one straight or curved span and readies the next from its endpoint. Spacing continues through the join. |
 | Continuous, between spans | Aim the next handle, or click the shared endpoint again | Near straight-through alignment, snaps to the previous span’s forward tangent (180° at the join). Moving away makes a corner. A fresh click on the shared endpoint or **Finish chain** finishes the chain. |
 
+- Use a quick right-click or Ctrl+left-click in the viewport to remove the last unfinished point. In Continuous, this stops the chain, discards the unfinished span and keeps completed spans local. Left-click **Undo last point**, **Stop drawing** or **Finish chain** in the Line panel as appropriate. With automatic finalization enabled, **Finish chain** can publish and **Stop drawing** keeps the chain local.
 - **Angle snap** provides the 90° bend and 180° continuation guides. **Snap to lines** independently finds endpoints, junctions, and positions along existing guides. A finish near the last point has priority, then a path snap, then angle assistance.
+- Switching between Straight, Curve, Complex Curve and Continuous preserves compatible pinned controls and the completed spans of an unfinished chain. A basic curve opened for editing can become a Complex Curve with the same path. Switching back before committing a new point or handle edit restores the prior controls. Changing the shape alone sends no placement to the simulator.
 - The last explicitly chosen new-line shape is remembered. Opening a saved row temporarily uses its own shape. The next new guide uses the preferred shape.
-- **Object spacing** has a slider and numeric entry, 0.25–256 m in 0.01 m increments along the path. **Face along line** follows the tangent. **Rotation offset** turns each object about that heading. **Side offset** and **Height offset** move objects relative to their guide. Moving or rotating the whole line in Select also transforms the guide.
+- **Object spacing** has a slider and numeric entry, 0.25–256 m in 0.01 m increments along the path. **Face along line** follows the tangent. **Rotation** turns each object about that heading. **Side offset** and **Offset** move objects relative to their guide. Moving or rotating the whole line in Select also transforms the guide.
 - Change the object, pack, randomization, LI limit, or geometry on a single editable row. Valid changes update it locally. **Finish edit** closes the edit and queues a changed row once when automatic finalization is on. Each member must still be local and unqueued. Existing older guides retain their supported editing behavior.
 - New lines and finished Continuous chains obey **Finalize after edits** at completion. The chain limit is 15 spans, the line limit is 128 objects, and a new independent line is ready immediately after completion.
 
@@ -90,7 +96,15 @@ Each letter is a click. Repeating a letter means a fresh click inside the previo
 
 ## Brush
 
-Paint starts on press, adds dabs by distance traveled, and completes on release as one local Undo step. Radius, minimum spacing, samples per dab, and target surface control the stroke. Right-click toggles Paint/Erase. Erase acts on eligible local brush placements. Interrupting a stroke leaves stamped objects local. Changing folders or using the eyedropper preserves Brush and its current action. [Brush input](../crates/aurora-viewer/src/build/arrange_brush.rs)
+A left click paints one dab. Drag with the left button to paint by distance traveled. A right click erases eligible brush placements and a right drag erases along its path. Releasing ends the operation. Plain right drag in Brush owns the stroke. Alt+left camera gestures remain available. Each local stroke is an Undo step. The eraser retains the existing local/live scope and only targets tracked brush placements.
+
+Hold Shift and move vertically for height offset, Ctrl and move horizontally for minimum spacing, or Ctrl+Shift and move vertically for radius. The brush anchors the measurement gizmo at the contact. **Avoid crowding** starts on and checks nearby placements from earlier strokes, including restored local brush entries. **Prefer stable ground** starts on for Brush and is available with Scene Surface in Place and Line. Use exact Scene picking for deliberate thin or vertical targets. [Brush input](../crates/aurora-viewer/src/build/arrange_brush.rs)
+
+## Preparing an object's appearance
+
+With Arrange open in local mode, choosing a source prioritizes its appearance while idle in Select. Choosing a folder also schedules eligible objects in the background, subject to the nested-folder setting and the resident cache budget. A verified existing world copy can supply a template. An appearance becomes ready after visible geometry reaches high detail, its base textures are available and the observed linkset has settled. Auxiliary material textures can continue streaming. Individual distant previews can use their ordinary display LOD. Changing packs or starting publication gives the new work priority. The browser and the collapsed source row show current cache status. Hover the indicator for details, including a static flexible part.
+
+When a physical sample is needed, the target is directly above the avatar, normally 100 m. The available draw distance, selection reach and altitude headroom can reduce the height. If less than 32 m of separation is available, preparation waits. The overhead request uses a fixed point. A region may refuse a position in open air. To prepare on a physical surface, enable **Prepare previews on terrain**. This retries eligible uncached sources on received terrain beneath your avatar, within reach. A rejected sample releases the queue after a short wait for late replies. Removal requires a verified sample identity. Other residents in range may see it. Ordinary rigid prims and meshes can share one cached linkset. Flexible prims use a static local appearance. An asset with rigged geometry or a mesh missing its authored High LOD shows a warning.
 
 <a id="switching-tools-and-cancelling"></a>
 
@@ -102,12 +116,14 @@ Paint starts on press, adds dabs by distance traveled, and completes on release 
 | Esc while drawing or editing a line | Drops unfinished input and stays in Line. A saved row is deselected and keeps accepted local edits. A Continuous chain keeps its completed spans locally. Esc does not queue them. |
 | Esc in idle Line | Returns to Select, retaining the preferred shape. An active popup or eyedropper takes its own Esc first. |
 | Esc while moving a local selection or dragging a selection box | Cancels the active gesture and retains the selection. |
+| Esc in idle Select after Alt-camming | Returns the camera to the avatar through the viewer’s usual Escape handling. An ordinary scene selection can stay selected. |
+| Delete with the viewport active | Removes the explicitly selected editable line, a removable selected control point, or the selected local objects. Protected control points leave the line intact. One Undo restores a local deletion. A live-only selection uses the viewer’s permission checks and confirmation. |
 | Alt+left-drag, Ctrl+Alt+left-drag, Ctrl+Shift+Alt+left-drag | Uses native camera zoom, orbit, or pan. Ordinary left-click belongs to the active local editing tool. |
-| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z | Undoes or redoes an eligible regional draft edit while publication is idle. The viewport Delete key in Line retains its point-removal behavior. |
+| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z | Undoes or redoes an eligible regional draft edit while publication is idle. |
 
 ## Local drafts, Make Live and Clear
 
-**Finalize after edits** starts off. **Clear** clears local placements in this region as an undoable edit. **Make Live** offers Selection or All when only part of the draft is selected. With automatic finalization off it asks for confirmation. Repeated objects can duplicate a confirmed matching world root after the initial inventory rez. An uncertain acknowledgment pauses the queue for review. **Stop queue** leaves unsent entries local. The draft reopens for the same account, grid, and region. Appearances can reload, including by temporarily rezzing a sample on buildable land while local editing is active. [Publication and recovery](../crates/aurora-viewer/src/build/object_placer/publish.rs)
+**Finalize after edits** starts off. **Clear** clears local placements in this region as an undoable edit. **Make Live** offers Selection or All when only part of the draft is selected. With automatic finalization off it asks for confirmation. Repeated objects can duplicate any of up to eight retained, verified world copies of the same inventory source. Sources can be reused in a later batch in the same regional session. For a first inventory copy, Arrange looks for received terrain or a world surface at the saved horizontal coordinates. It verifies the new root before applying the saved pose. An original-size draft can publish before its appearance finishes loading if it meets the land-impact rules. Publication gets priority over waiting background samples. In a roomy parcel, a repeated original-size duplicate can proceed while a previous identified placement finishes land-impact accounting. An uncertain acknowledgment pauses the queue for review. Open the recovery control beside **Make Live**. A Build 25 submission can also show the initial terrain contact or the vertical range through a targeted object. Inspect the displayed locations before returning a missing copy to the draft. **Stop queue** leaves unsent entries local. The draft reopens for the same account, grid, and region. Appearances can reload, including by temporarily rezzing a sample on buildable land while local editing is active. [Publication and recovery](../crates/aurora-viewer/src/build/object_placer/publish.rs)
 
 ## Open decisions
 

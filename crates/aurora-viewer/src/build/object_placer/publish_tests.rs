@@ -22,7 +22,7 @@ fn saved_entries(h: &mut Harness, count: usize) -> Vec<uuid::Uuid> {
 
 fn draft_frame(h: &mut Harness) {
     h.now += Duration::from_millis(100);
-    h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), h.now);
+    h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
     h.pump(None);
 }
 
@@ -168,7 +168,7 @@ fn arrange_local_draft_no_rez_retry_after_lost_reply() {
     let mut dropped = 0;
     for _ in 0..24 {
         h.now += Duration::from_millis(100);
-        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), h.now);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
         h.tool.out.retain(|cmd| {
             if matches!(cmd, NetCommand::Build(BuildCmd::RezInventory(_))) {
                 dropped += 1;
@@ -224,7 +224,7 @@ fn arrange_local_draft_external_rez_before_parcel_reply_keeps_all_entries_local(
     let mut h = Harness::new();
     saved_entries(&mut h, 2);
     h.tool.publish_region_draft(&h.world);
-    h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), h.now);
+    h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
     assert!(
         h.tool
             .out
@@ -270,7 +270,7 @@ fn arrange_local_gestures_eraser_stays_in_layer_and_skips_direct_unknown_and_wor
     book.begin_publish(published.id).unwrap();
     book.confirm_publish(published.id, Uuid::new_v4()).unwrap();
     h.tool.set_brush_enabled(&h.world, true);
-    assert!(h.tool.toggle_brush_eraser());
+    assert!(h.tool.begin_brush_erase());
     h.tool.arrange_brush.radius = 1.5;
     let mut hit = SurfaceHit {
         point: at,
@@ -335,7 +335,7 @@ fn arrange_local_gestures_eraser_moves_only_confirmed_owned_brush_copies_to_tras
     h.now = Instant::now();
     h.tool.local_mode = false;
     h.tool.set_brush_enabled(&h.world, true);
-    assert!(h.tool.toggle_brush_eraser());
+    assert!(h.tool.begin_brush_erase());
     let point = SurfaceHit {
         point: h.point,
         normal: Vec3::Z,
@@ -461,7 +461,7 @@ fn arrange_local_duplicate_lost_reply_keeps_marker_and_never_resubmits_from_inve
     let mut lost = 0;
     for _ in 0..300 {
         h.now += Duration::from_millis(100);
-        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), h.now);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
         for cmd in std::mem::take(&mut h.tool.out) {
             if let NetCommand::Build(
                 copy @ BuildCmd::Duplicate {
@@ -554,7 +554,7 @@ fn arrange_local_duplicate_rechecks_member_versions_at_dispatch_and_falls_back_o
         let mut declined = 0;
         for _ in 0..300 {
             h.now += Duration::from_millis(100);
-            h.tool.advance_draft_publish(&h.world, &settings, h.now);
+            h.tool.advance_draft_publish(&h.world, &settings, None, h.now);
             for cmd in std::mem::take(&mut h.tool.out) {
                 if let NetCommand::Build(
                     copy @ BuildCmd::Duplicate {
@@ -740,5 +740,425 @@ fn arrange_new_straight_and_continuous_publish_at_their_own_completion_points() 
         assert!(row.members.iter().all(|id| h.tool.entry_queued_for_publish(*id)));
         assert!(h.tool.active_line_id().is_none());
         assert_eq!(h.tool.arrange_line.as_ref().unwrap().mode, mode);
+    }
+}
+
+#[test]
+fn arrange_publish_reuses_the_best_unchanged_donor_across_separate_batches() {
+    use crate::build::local_draft::DraftStatus;
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 9);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let rotation = book.entry(ids[0]).unwrap().rotation;
+    let mut third = book.entry(ids[4]).unwrap().clone();
+    third.rotation = rotation;
+    book.update(third).unwrap();
+    let mut sources = Vec::new();
+    let mut roots = Vec::new();
+    for (batch, id) in [ids[0], ids[2], ids[4], ids[6]].into_iter().enumerate() {
+        if batch == 3 {
+            // Invalidate the two most recent sources. The original remains.
+            for root in &roots[1..] {
+                let i = h.world.objects.index_of_uuid(root).unwrap();
+                h.world.objects.get_mut(i).unwrap().full_update_serial += 1;
+            }
+        }
+        h.tool.publish_local_entries(&h.world, &[id]);
+        for _ in 0..80 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+            sources.extend(h.tool.out.iter().filter_map(|cmd| match cmd {
+                NetCommand::Build(BuildCmd::Duplicate { placement_source, .. }) => *placement_source,
+                _ => None,
+            }));
+            h.pump(None);
+            if !h.tool.draft_publishing() {
+                break;
+            }
+        }
+        let DraftStatus::Published(root) = h.tool.draft_book.as_ref().unwrap().entry(id).unwrap().status else {
+            panic!("batch {batch} did not finish");
+        };
+        roots.push(root);
+    }
+    // Exact rotation beats more recent tree B; original A remains available
+    // even after C and B each receive an unrelated full update.
+    assert_eq!(sources, [roots[0], roots[0], roots[0]]);
+    assert_eq!((h.sends, h.duplicates), (1, 3));
+}
+
+#[test]
+fn arrange_publish_only_overlaps_a_verified_duplicate_with_room_on_the_same_parcel() {
+    for roomy in [true, false] {
+        let mut h = Harness::new();
+        let ids = saved_entries(&mut h, 5);
+        h.tool.publish_local_entries(&h.world, &[ids[0]]);
+        for _ in 0..80 {
+            draft_frame(&mut h);
+        }
+        if !roomy {
+            let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+            parcel.sim_max_prims = parcel.sim_total_prims + UNMEASURED_HEADROOM;
+            h.tool.object_placer.parcel.invalidate();
+        }
+        h.tool.publish_local_entries(&h.world, &[ids[2], ids[4]]);
+        let mut delayed = None;
+        let mut max_flight = 0;
+        for tick in 0..130 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+            if delayed.is_none() && tick < 50 {
+                if let Some(i) = h
+                    .tool
+                    .out
+                    .iter()
+                    .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost"))
+                {
+                    delayed = Some(h.tool.out.remove(i));
+                }
+            }
+            max_flight = max_flight.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
+            if tick == 50 {
+                h.tool.out.push(delayed.take().expect("expected cost request"));
+            }
+            h.pump(None);
+        }
+        let summary = h.tool.draft_book.as_ref().unwrap().summary();
+        assert_eq!(max_flight, if roomy { 2 } else { 1 });
+        assert_eq!((h.sends, h.duplicates, summary.published, summary.in_flight), (1, 2, 3, 0));
+    }
+}
+
+#[test]
+fn arrange_brush_repeated_strokes_respect_saved_spacing_and_right_release_restores_paint() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    let center = (300., 300.);
+    h.tool.set_brush_enabled(&h.world, true);
+    h.tool.arrange_brush.density = 1;
+    let paint = |h: &mut Harness| {
+        h.tool.arrange_down(&h.world, &settings, &scene, center, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), center, Mods::default());
+    };
+    paint(&mut h);
+    paint(&mut h);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+    h.tool.brush_erase_press(&h.world, &settings, &scene, center);
+    assert!(h.tool.arrange_brush.erasing);
+    h.tool.end_brush_erase();
+    assert!(!h.tool.arrange_brush.erasing);
+    assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+    paint(&mut h);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+    h.tool.arrange_brush.avoid_crowding = false;
+    paint(&mut h);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 2);
+}
+
+#[test]
+fn arrange_brush_modifier_anchors_preview_and_honors_cancel() {
+    let (mut h, scene, s) = draft_gesture_fixture();
+    h.tool.set_brush_enabled(&h.world, true);
+    h.tool.arrange_brush.density = 1;
+    h.tool
+        .arrange_hover(&h.world, &s, Some(&scene), (300., 300.), Mods::default(), false);
+    assert!(h.tool.begin_brush_adjustment(PlacementAdjustment::Offset));
+    let anchor = h.tool.brush_adjusting_at().unwrap();
+    h.tool.brush_adjust_by(0., -40.);
+    h.tool
+        .arrange_hover(&h.world, &s, Some(&scene), (415., 300.), Mods::default(), false);
+    assert_eq!(h.tool.brush_adjusting_at(), Some(anchor));
+    assert!((h.tool.arrange_brush.height - 1.).abs() < 0.001);
+    assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+    h.tool.finish_brush_adjustment(true);
+    assert_eq!(h.tool.arrange_brush.height, 0.);
+    for (mode, delta) in [(PlacementAdjustment::Rotation, (40., 0.)), (PlacementAdjustment::Scale, (0., -40.))] {
+        assert!(h.tool.begin_brush_adjustment(mode));
+        h.tool.brush_adjust_by(delta.0, delta.1);
+        h.tool.finish_brush_adjustment(false);
+    }
+    assert_eq!((h.tool.arrange_brush.spacing, h.tool.arrange_brush.radius), (2.5, 4.));
+}
+
+#[test]
+fn arrange_publish_overlap_stop_teleport_and_external_land_use_preserve_in_flight_receipts() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Action {
+        Stop,
+        Teleport,
+        Fill,
+        LostSecondReply,
+    }
+    for action in [Action::Stop, Action::Teleport, Action::Fill, Action::LostSecondReply] {
+        let mut h = Harness::new();
+        let ids = saved_entries(&mut h, 7);
+        h.tool.publish_local_entries(&h.world, &[ids[0]]);
+        for _ in 0..60 {
+            draft_frame(&mut h);
+        }
+        h.tool.publish_local_entries(&h.world, &[ids[2], ids[4], ids[6]]);
+        let mut cost_request = None;
+        let mut acted = false;
+        for _ in 0..220 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+            if !acted
+                && cost_request.is_none()
+                && let Some(i) = h
+                    .tool
+                    .out
+                    .iter()
+                    .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost"))
+            {
+                cost_request = Some(h.tool.out.remove(i));
+                if action == Action::Fill {
+                    let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+                    // Other residents occupy every slot except the two roots
+                    // already in the world (added to this reading by DemoSim).
+                    parcel.sim_total_prims = parcel.sim_max_prims - 2;
+                    h.tool.object_placer.parcel.invalidate();
+                    acted = true;
+                    h.tool.out.push(cost_request.take().unwrap());
+                }
+            }
+            if !acted
+                && action == Action::LostSecondReply
+                && h.duplicates == 1
+                && let Some(i) = h
+                    .tool
+                    .out
+                    .iter()
+                    .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Duplicate { .. })))
+                && let NetCommand::Build(copy) = h.tool.out.remove(i)
+            {
+                // The durable send actually leaves the viewer, but no world
+                // update ever identifies it. The earlier validated copy must
+                // finish, while this entry remains uncertain with no retry.
+                assert!(h.tool.dispatch_draft_copy(&h.world, &BuildSettings::default(), &copy, true));
+                acted = true;
+                h.tool.out.push(cost_request.take().unwrap());
+            }
+            h.pump(None);
+            if !acted && h.duplicates == 2 {
+                assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().in_flight, 2);
+                if action == Action::Teleport {
+                    h.tool.select_draft_region(&h.world, false);
+                } else {
+                    h.tool.stop_draft_queue();
+                }
+                acted = true;
+                h.tool.out.push(cost_request.take().expect("missing first duplicate's deferred LI"));
+                h.pump(None);
+            }
+        }
+        assert!(acted);
+        assert!(!h.tool.draft_publishing());
+        assert!(h.deletes.is_empty());
+        if action == Action::Teleport {
+            assert_eq!((h.sends, h.duplicates), (1, 2));
+            assert!(h.tool.draft_book.is_none());
+        } else if action == Action::LostSecondReply {
+            let summary = h.tool.draft_book.as_ref().unwrap().summary();
+            assert_eq!((summary.published, summary.in_flight, summary.local), (2, 1, 4));
+            assert_eq!((h.sends, h.duplicates), (1, 1));
+        } else {
+            let summary = h.tool.draft_book.as_ref().unwrap().summary();
+            assert_eq!(summary.in_flight, 0);
+            let published = if action == Action::Fill { 2 } else { 3 };
+            assert_eq!(summary.published, published);
+            assert_eq!(summary.local, 7 - published);
+            assert_eq!(h.sends + h.duplicates, published);
+        }
+    }
+}
+
+#[test]
+fn arrange_make_live_elevated_root_uses_received_land_then_moves_the_identified_copy() {
+    use crate::build::local_draft::DraftStatus;
+    let (mut h, scene, _) = batch_fixture();
+    let id = saved_entries(&mut h, 1)[0];
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let mut entry = book.entry(id).unwrap().clone();
+    let target = Vec3::from_array(entry.position) + Vec3::Z * 25.;
+    entry.position = target.to_array();
+    book.update(entry).unwrap();
+    let land = crate::build::placer_surface::terrain(&h.world, target).unwrap().point;
+    h.tool.cam.eye = target + Vec3::X * 3.;
+    h.tool.publish_local_entries(&h.world, &[id]);
+    let mut births = 0;
+    for _ in 0..150 {
+        h.now += Duration::from_millis(100);
+        h.tool
+            .advance_draft_publish(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+        for command in &h.tool.out {
+            if let NetCommand::Build(BuildCmd::RezInventory(rez)) = command {
+                assert!(rez.target.is_nil());
+                assert_eq!(rez.ray_start.truncate(), target.truncate());
+                assert_eq!(rez.ray_end.truncate(), target.truncate());
+                assert!(rez.ray_start.z > land.z && rez.ray_end.z <= land.z);
+                let book = h.tool.draft_book.as_ref().unwrap();
+                assert_eq!(book.entry(id).unwrap().status, DraftStatus::InFlight);
+                assert_eq!(book.birth_contact(id), Some((land.to_array(), None)));
+                births += 1;
+            }
+        }
+        h.pump(None);
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    assert_eq!(births, 1);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.birth_contact(id), None);
+    let DraftStatus::Published(root) = book.entry(id).unwrap().status else {
+        panic!("missing publication: {}", h.tool.draft_session.notice);
+    };
+    let index = h.world.objects.index_of_uuid(&root).unwrap();
+    assert!(h.world.objects.get(index).unwrap().position.abs_diff_eq(target, 0.002));
+}
+
+#[test]
+fn arrange_make_live_no_received_support_keeps_the_entry_local_without_sending() {
+    let mut h = Harness::new();
+    let id = saved_entries(&mut h, 1)[0];
+    let region = h.world.regions.get_mut(&h.world.main_region.unwrap()).unwrap();
+    region.heightmap = crate::world::terrain::Heightmap::new(256, 256);
+    h.tool.publish_local_entries(&h.world, &[id]);
+    for _ in 0..25 {
+        draft_frame(&mut h);
+    }
+    assert_eq!(h.sends, 0);
+    assert!(!h.tool.draft_publishing());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().local, 1);
+    assert_eq!(h.tool.draft_session.notice, aurora_i18n::tr!("arrange-draft-birth-surface"));
+}
+
+#[test]
+fn arrange_make_live_refusal_reports_the_alert_and_requires_inspection_before_retry() {
+    let mut h = Harness::new();
+    let id = saved_entries(&mut h, 1)[0];
+    let alert = "Can't rez object: failed to calculate rez position.";
+    h.tool.publish_local_entries(&h.world, &[id]);
+    let mut births = 0;
+    for _ in 0..40 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+        h.tool.out.retain(|cmd| {
+            if matches!(cmd, NetCommand::Build(BuildCmd::RezInventory(_))) {
+                births += 1;
+                false
+            } else {
+                true
+            }
+        });
+        h.pump(None);
+        if births == 1 {
+            h.world.apply(NetEvent::Alert { message: alert.into() });
+            break;
+        }
+    }
+    draft_frame(&mut h);
+    assert_eq!(births, 1);
+    assert_eq!(h.tool.draft_session.notice, alert);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().in_flight, 1);
+    assert!(!h.tool.can_make_live(&h.world));
+    assert!(!h.tool.draft_publishing());
+    assert_eq!(h.sends + h.duplicates, 0);
+}
+
+#[test]
+fn arrange_make_live_targets_the_mesh_and_accepts_a_birth_at_its_collision_base() {
+    use crate::build::local_draft::DraftStatus;
+    let (mut h, scene, _) = batch_fixture();
+    // The indexed mesh fixture draws one -X face. Rotate that face upwards and
+    // stretch its local X so that the displayed top is 30 m above its physical base.
+    let support = crate::demo::action_id(970);
+    let index = h.world.objects.index_of_uuid(&support).unwrap();
+    let centre = h.point + Vec3::Z * 35.;
+    let object = h.world.objects.get_mut(index).unwrap();
+    object.position = centre;
+    object.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    object.scale = Vec3::new(30., 8., 8.);
+    let target = centre + Vec3::Z * 16.;
+    let base_z = centre.z - 15.;
+    h.point = target;
+    h.tool.cam.eye = target + Vec3::Z * 4.;
+    let id = saved_entries(&mut h, 1)[0];
+    h.tool.publish_local_entries(&h.world, &[id]);
+    let mut births = 0;
+    for _ in 0..150 {
+        h.now += Duration::from_millis(100);
+        h.tool
+            .advance_draft_publish(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+        for command in &mut h.tool.out {
+            if let NetCommand::Build(BuildCmd::RezInventory(rez)) = command {
+                assert_eq!(rez.target, support, "expected named mesh support");
+                assert!(rez.ray_end.z > base_z + 25.);
+                assert!(2. * rez.ray_end.z - rez.ray_start.z < base_z);
+                let (upper, lower) = h.tool.draft_book.as_ref().unwrap().birth_contact(id).unwrap();
+                assert!(upper[2] >= rez.ray_end.z && lower.unwrap() <= base_z);
+                // The offline sim uses ray_end for its birth. Emulate the region
+                // replying from the thin collision surface, well below the drawn top.
+                rez.ray_end.z = base_z;
+                births += 1;
+            }
+        }
+        h.pump(None);
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    assert_eq!(births, 1);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let DraftStatus::Published(id) = book.entry(id).unwrap().status else {
+        panic!("did not confirm mesh-base birth: {}", h.tool.draft_session.notice);
+    };
+    let object = h.world.objects.get(h.world.objects.index_of_uuid(&id).unwrap()).unwrap();
+    assert!(object.position.abs_diff_eq(target, 0.002));
+}
+
+#[test]
+fn arrange_saved_transform_reopens_without_rerolling_members_and_undo_restores_poses() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.begin_arrange_line(&h.world);
+    for px in [(300., 300.), (415., 300.)] {
+        h.tool.arrange_down(&h.world, &settings, &scene, px, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), px, Mods::default());
+    }
+    let id = last_saved_line(&h.tool);
+    h.tool.select_saved_line(&h.world, id);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let original = book.line(id).unwrap().clone();
+    let old_entries: Vec<_> = original.members.iter().map(|id| book.entry(*id).unwrap().clone()).collect();
+    assert!(old_entries.len() >= 2);
+    let model = LayoutTransform {
+        random_rotation: true,
+        ..Default::default()
+    };
+    h.tool.arrange_line.as_mut().unwrap().transform = model;
+    h.tool.line_setting_changed();
+    h.tool.line_refresh(&h.world, &scene);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let edited = book.line(id).unwrap().clone();
+    assert_eq!(edited.transform, Some(model));
+    assert_eq!(edited.members, original.members);
+    for old in &old_entries {
+        let new = book.entry(old.id).unwrap();
+        assert_eq!(new.item, old.item);
+        assert_eq!(new.scale, old.scale);
+        assert_ne!(new.rotation, old.rotation);
+    }
+    let encoded = serde_json::to_vec(&edited).unwrap();
+    let decoded: crate::build::local_draft::SavedLine = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, edited);
+    h.tool.begin_new_line(&h.world);
+    h.tool.select_saved_line(&h.world, id);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().transform, model);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&edited));
+    h.tool.draft_book.as_mut().unwrap().undo().unwrap();
+    h.tool.line_refresh(&h.world, &scene);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.line(id), Some(&original));
+    for old in &old_entries {
+        assert_eq!(book.entry(old.id), Some(old));
     }
 }

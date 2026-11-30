@@ -373,6 +373,7 @@ fn action_key(action: &CtxAction) -> String {
         CtxAction::EditLinkedParts(..) => "EditLinkedParts",
         CtxAction::Build => "Build",
         CtxAction::ArrangeStartHere(..) => "ArrangeStartHere",
+        CtxAction::ArrangeUseSource(..) => "ArrangeUseSource",
         CtxAction::EditTerrain => "EditTerrain",
         CtxAction::DisplayName => "DisplayName",
         CtxAction::HoverHeight => "HoverHeight",

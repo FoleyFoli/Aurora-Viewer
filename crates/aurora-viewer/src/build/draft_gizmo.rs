@@ -424,7 +424,7 @@ impl BuildTool {
             };
             let curve = g.guides.entry(id).or_insert_with(|| {
                 let anchors = row.anchors.iter().copied().map(Vec3::from_array).collect::<Vec<_>>();
-                super::arrange_line_geometry::polyline_for(row.mode, &anchors, row.smooth)
+                super::arrange_line_geometry::Path::with_prefix(row.mode, &anchors, row.smooth, row.leading_spans).points
             });
             let change = change
                 .as_ref()

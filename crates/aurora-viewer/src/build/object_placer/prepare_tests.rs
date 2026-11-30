@@ -72,11 +72,11 @@ fn wait_for_auto_sample(h: &mut Harness, scene: &Scene, item: Uuid) -> (Uuid, u3
             return (root, obj.key.local_id);
         }
     }
-    panic!("No verified automatic sample: {}", h.tool.draft_session.notice);
+    panic!("No verified automatic sample: {}", h.tool.preparation.notice);
 }
 
 #[test]
-fn arrange_prepare_auto_warms_only_the_active_member_and_retires_its_verified_sample() {
+fn arrange_prepare_warms_active_then_pack_sibling_overhead_and_retires_both() {
     let (mut h, mut scene, _) = batch_fixture();
     h.world.agent.position = h.point + Vec3::Z;
     h.tool.use_memory_draft(&h.world);
@@ -95,20 +95,25 @@ fn arrange_prepare_auto_warms_only_the_active_member_and_retires_its_verified_sa
     // GPU completion is injected at this boundary; all rez, ownership, cost
     // and cleanup messages go through the simulator fixture.
     scene.install_test_arrange_template(item);
+    let next = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+    assert_ne!(next, item);
+    let (second_root, second_local) = wait_for_auto_sample(&mut h, &scene, next);
+    let overhead = h
+        .world
+        .objects
+        .get(h.world.objects.index_of_uuid(&second_root).unwrap())
+        .unwrap()
+        .position;
+    assert!(overhead.truncate().distance(h.world.agent.position.truncate()) < 0.1);
+    assert!(overhead.z >= h.world.agent.position.z + 32.);
+    assert!(h.world.objects.index_of_uuid(&root).is_none());
+    scene.install_test_arrange_template(next);
     for _ in 0..48 {
         auto_preparation_frame(&mut h, &scene);
     }
-    assert!(h.world.objects.index_of_uuid(&root).is_none());
-    assert_eq!(h.deletes, [local]);
-    assert_eq!(h.sends, 1, "a ready member or unused pack sibling was sampled again");
+    assert_eq!(h.sends, 2, "a resident pack member was rezzed again");
+    assert_eq!(h.deletes, [local, second_local]);
     assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
-
-    let next = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
-    assert_ne!(next, item);
-    h.tool.object_placer.sources.choose_member(&h.world.inventory, next);
-    let (_, second_local) = wait_for_auto_sample(&mut h, &scene, next);
-    assert_eq!(h.sends, 2);
-    assert_ne!(second_local, local);
 }
 
 #[test]
@@ -117,6 +122,7 @@ fn arrange_prepare_auto_times_out_and_does_not_loop_on_an_unsupported_appearance
     h.world.agent.position = h.point + Vec3::Z;
     h.tool.use_memory_draft(&h.world);
     let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    h.tool.object_placer.sources.select(&h.world.inventory, item);
     let (_, local) = wait_for_auto_sample(&mut h, &scene, item);
     // Never produce a GPU template, as can happen with unsupported content.
     for _ in 0..480 {
@@ -247,4 +253,129 @@ fn arrange_world_markers_identify_only_saved_local_entries() {
     let off = h.world.region_offset(h.world.main_region.unwrap()).unwrap();
     assert_eq!(marked.len(), 1);
     assert_eq!(marked[0].position, Vec3::from_array(local) + off);
+}
+
+// Hold only the outbound rez. Parcel admission and any earlier UUID cleanup
+// continue through the normal path, like a live circuit with a delayed birth.
+fn hold_cache_rez(h: &mut Harness, scene: &Scene, settings: &BuildSettings) -> NetCommand {
+    for _ in 0..180 {
+        h.now += Duration::from_millis(250);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, settings, Some(scene), h.now);
+        let pending = h
+            .tool
+            .out
+            .iter()
+            .position(|c| matches!(c, NetCommand::Build(BuildCmd::RezInventory(_))));
+        let rez = pending.map(|i| h.tool.out.remove(i));
+        h.pump(None);
+        if let Some(command) = rez {
+            return command;
+        }
+    }
+    panic!("No new temporary sample");
+}
+
+#[test]
+fn arrange_cache_position_refusal_releases_queue_and_terrain_opt_in_retries_failed_item() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let selected = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let sibling = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+    let settings = BuildSettings::default();
+    let alert = "Can't rez object: failed to calculate rez position.";
+    h.world.apply(NetEvent::Alert { message: alert.into() });
+    let NetCommand::Build(BuildCmd::RezInventory(overhead)) = hold_cache_rez(&mut h, &scene, &settings) else {
+        unreachable!()
+    };
+    assert_eq!(overhead.item.id, selected);
+    assert!(overhead.target.is_nil());
+    assert_eq!(overhead.ray_start, overhead.ray_end);
+    assert!(overhead.ray_end.z >= h.world.agent.position.z + 32.);
+    for _ in 0..4 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert!(
+        h.tool.auto_preparing_item(selected),
+        "a refusal from before this request was reused"
+    );
+    h.world.apply(NetEvent::Alert { message: alert.into() });
+    let next = hold_cache_rez(&mut h, &scene, &settings);
+    assert!(
+        h.tool
+            .auto_preview_problem(selected)
+            .is_some_and(|reason| reason == aurora_i18n::tr!("arrange-overhead-rez-refused"))
+    );
+    assert!(matches!(&next, NetCommand::Build(BuildCmd::RezInventory(rez)) if rez.item.id == sibling));
+    assert!(h.deletes.is_empty(), "an unidentified object was deleted");
+    h.tool.out.push(next);
+    h.pump(None);
+    let (_, local) = wait_for_auto_sample(&mut h, &scene, sibling);
+    scene.install_test_arrange_template(sibling);
+    for _ in 0..80 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 1, "failed asset resubmitted in the same mode");
+    assert_eq!(h.deletes, [local]);
+    let terrain_settings = BuildSettings {
+        arrange_cache_on_surface: true,
+        ..settings
+    };
+    let NetCommand::Build(BuildCmd::RezInventory(terrain)) = hold_cache_rez(&mut h, &scene, &terrain_settings) else {
+        unreachable!()
+    };
+    assert_eq!(terrain.item.id, selected);
+    assert!(terrain.target.is_nil());
+    assert!(h.tool.auto_preview_problem(selected).is_none());
+    assert_eq!(terrain.ray_start, h.point + Vec3::Z);
+    assert_eq!(terrain.ray_end, h.point - Vec3::Z * 0.5);
+    h.tool.out.push(NetCommand::Build(BuildCmd::RezInventory(terrain)));
+    h.pump(None);
+    let mut terrain_root = None;
+    for _ in 0..32 {
+        h.now += Duration::from_millis(250);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, &terrain_settings, Some(&scene), h.now);
+        h.pump(None);
+        if let Some((item, root, ..)) = h.tool.prepare_sample() {
+            assert_eq!(item, selected);
+            terrain_root = Some(root);
+            scene.install_test_arrange_template(item);
+        }
+    }
+    let root = terrain_root.expect("terrain sample matched its inventory item");
+    assert!(h.world.objects.index_of_uuid(&root).is_none());
+    assert_eq!(h.sends, 2);
+    assert_eq!(h.deletes.len(), 2);
+    assert!(!h.tool.placer_cleanup_pending());
+}
+
+#[test]
+fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cleanup() {
+    for late_birth in [false, true] {
+        let (mut h, scene, _) = batch_fixture();
+        h.world.agent.position = h.point + Vec3::Z;
+        h.tool.use_memory_draft(&h.world);
+        let selected = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+        let sibling = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+        let settings = BuildSettings::default();
+        let delayed = hold_cache_rez(&mut h, &scene, &settings);
+        for _ in 0..72 {
+            auto_preparation_frame(&mut h, &scene);
+        }
+        assert_eq!(
+            h.tool.auto_preview_problem(selected),
+            Some(aurora_i18n::tr!("arrange-auto-rez-timeout"))
+        );
+        assert!(h.tool.placer_cleanup_pending(), "a late birth is still possible");
+        if late_birth {
+            h.tool.out.push(delayed);
+            h.pump(None);
+        }
+        let next = hold_cache_rez(&mut h, &scene, &settings);
+        assert!(matches!(next, NetCommand::Build(BuildCmd::RezInventory(rez)) if rez.item.id == sibling));
+        assert_eq!(h.deletes.len(), usize::from(late_birth));
+        assert_eq!(h.sends, usize::from(late_birth));
+    }
 }

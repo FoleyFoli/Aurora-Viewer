@@ -3,7 +3,8 @@ use super::*;
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ArrangeMenuSelection {
+pub struct ArrangeMenuSelection {
+    local_mode: bool,
     agent: Uuid,
     region: Option<u64>,
     pub(crate) local: Vec<Uuid>,
@@ -34,6 +35,7 @@ impl BuildTool {
 
     fn menu_snapshot(&self, world: &World, source: Option<Uuid>) -> ArrangeMenuSelection {
         ArrangeMenuSelection {
+            local_mode: self.local_mode,
             agent: world.agent_id,
             region: world.main_region,
             local: self.selected_draft_ids(),
@@ -149,9 +151,89 @@ impl BuildTool {
             && self.menu_snapshot(world, scope.source) == *scope
     }
 
+    fn arrange_delete_ready(&self, world: &World) -> bool {
+        self.open
+            && self.tool == Tool::ObjectPlacer
+            && !world.teleporting
+            && !world.rlva_drops_picks()
+            && !world.rlva.has("showinv")
+            && !self.arrange_selection_busy()
+            && !self.arrange_sample_busy()
+            && !self.arrange_brush.drawing
+            && !self.arrange_brush.erasing
+            && self.brush_adjusting_at().is_none()
+            && self.object_placer.draft_input.press.is_none()
+            && !self.object_placer.adjusting()
+            && !self.arrange_batch_active()
+            && !self.replacement_active()
+            && (!self.local_mode || self.draft_context_matches(world))
+    }
+
+    /// A protected handle owns Delete even when the minimum geometry disallows removal.
+    pub(in crate::build) fn delete_arrange_selection(&mut self, world: &World, s: &BuildSettings) {
+        if !self.arrange_delete_ready(world) {
+            return;
+        }
+        let scope = self.menu_snapshot(world, None);
+        if !scope.local.is_empty() && !scope.live.is_empty() {
+            self.status = aurora_i18n::tr!("arrange-menu-split").to_owned();
+            return;
+        }
+        if let Some(line) = &self.arrange_line {
+            if line.drawing && !line.points.is_empty() {
+                return;
+            }
+            if let Some(id) = self.active_line_id()
+                && (self.single_selected_local_line() == Some(id) || (!self.arrange_selecting() && scope.local.is_empty()))
+            {
+                if !scope.live.is_empty()
+                    || line.frozen
+                    || self.active_line_publishing()
+                    || !self.draft_book.as_ref().is_some_and(|book| {
+                        !book.write_failed()
+                            && book.line(id).is_some_and(|row| {
+                                book.line_editable(row) && !row.members.iter().any(|m| self.entry_queued_for_publish(*m))
+                            })
+                    })
+                {
+                    return;
+                }
+                if line.selected.is_some() {
+                    self.delete_line_point();
+                    return;
+                }
+                if !self.arrange_selecting() {
+                    if self.local_mode {
+                        self.delete_saved_line(world);
+                    }
+                    return;
+                }
+            }
+        }
+
+        if self.local_mode && self.local_scope_removable(&scope) {
+            self.remove_local_scope(world, &scope);
+        } else if self.arrange_live_delete_roots(world, s, &scope).is_some() {
+            self.ui.requests.push(crate::build::ui::Request::ArrangeDelete(scope));
+        }
+    }
+
     /// Revalidate every captured root, including reach, when showing and confirming Delete.
     pub(crate) fn arrange_live_delete_roots(&self, world: &World, s: &BuildSettings, scope: &ArrangeMenuSelection) -> Option<Vec<usize>> {
-        if !scope.local.is_empty() || scope.live.len() < 2 || self.replacement_active() || !self.arrange_menu_current(world, scope) {
+        if !self.arrange_delete_ready(world)
+            || self.brush_enabled()
+            || scope.live.is_empty()
+            || !scope.local.is_empty()
+            || !scope.lines.is_empty()
+            || self.menu_snapshot(world, scope.source) != *scope
+        {
+            return None;
+        }
+        if self.local_mode {
+            if !self.arrange_selecting() {
+                return None;
+            }
+        } else if !self.placement_group.enabled || self.arrange_line.is_some() {
             return None;
         }
         let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
@@ -184,8 +266,8 @@ impl BuildTool {
         }
     }
 
-    pub(crate) fn arrange_menu_can_remove(&self, world: &World, scope: &ArrangeMenuSelection) -> bool {
-        self.arrange_menu_current(world, scope)
+    fn local_scope_removable(&self, scope: &ArrangeMenuSelection) -> bool {
+        !scope.local.is_empty()
             && scope.live.is_empty()
             && scope.local.iter().all(|id| !self.entry_queued_for_publish(*id))
             && self
@@ -194,12 +276,29 @@ impl BuildTool {
                 .is_some_and(|book| !book.write_failed() && book.can_remove_selection(&scope.local))
     }
 
+    pub(crate) fn arrange_menu_can_remove(&self, world: &World, scope: &ArrangeMenuSelection) -> bool {
+        self.arrange_menu_current(world, scope) && self.local_scope_removable(scope)
+    }
+
     pub(crate) fn arrange_menu_remove(&mut self, world: &World, scope: &ArrangeMenuSelection) {
         if self.arrange_menu_can_remove(world, scope) {
-            match self.draft_book.as_mut().unwrap().remove_selection(scope.local.clone()) {
-                Ok(()) => self.enter_arrange_select(world),
-                Err(error) => self.draft_session.notice = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string()),
+            self.remove_local_scope(world, scope);
+        }
+    }
+
+    fn remove_local_scope(&mut self, world: &World, scope: &ArrangeMenuSelection) {
+        match self.draft_book.as_mut().unwrap().remove_selection(scope.local.clone()) {
+            Ok(()) if self.arrange_selecting() => self.enter_arrange_select(world),
+            Ok(()) => {
+                self.leave_arrange_select();
+                if self
+                    .active_line_id()
+                    .is_some_and(|id| self.draft_book.as_ref().is_some_and(|book| book.line(id).is_none()))
+                {
+                    self.begin_new_line(world);
+                }
             }
+            Err(error) => self.draft_session.notice = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string()),
         }
     }
 

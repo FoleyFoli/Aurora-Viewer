@@ -13,7 +13,7 @@ pub(super) struct DraftInput {
     pub(super) handle: Option<(Uuid, Uuid)>,
 }
 
-fn bits(seed: u64, index: usize) -> u64 {
+pub(super) fn bits(seed: u64, index: usize) -> u64 {
     let mut v = seed.wrapping_add((index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
     v = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     v = (v ^ (v >> 27)).wrapping_mul(0x94d049bb133111eb);
@@ -28,19 +28,14 @@ pub(in crate::build) struct LayoutInputs {
     filter_revision: u64,
     random_item: bool,
     slope: bool,
-    random_rotation: bool,
-    heading: f32,
-    random_scale: bool,
-    size_range: (u16, u16),
-    scale: u16,
-    offset: f32,
+    transform: LayoutTransform,
     mode: SurfaceMode,
     cap: Option<u32>,
     allow_unmeasured: bool,
 }
 
 impl ObjectPlacer {
-    pub(in crate::build) fn layout_inputs(&self, world: &World, scene: &Scene) -> LayoutInputs {
+    pub(in crate::build) fn layout_inputs(&self, world: &World, scene: &Scene, transform: LayoutTransform) -> LayoutInputs {
         let item = self.sources.current_item(world);
         LayoutInputs {
             item,
@@ -49,12 +44,7 @@ impl ObjectPlacer {
             filter_revision: self.sources.filter_revision,
             random_item: self.sources.random,
             slope: self.follow_slope,
-            random_rotation: self.random_rotation,
-            heading: self.current_heading(),
-            random_scale: self.random_scale,
-            size_range: self.scale_range(),
-            scale: self.current_scale_percent(),
-            offset: item.map_or(0., |id| self.current_offset(id)),
+            transform,
             mode: self.mode,
             cap: self.max_li,
             allow_unmeasured: self.allow_unmeasured,
@@ -69,13 +59,18 @@ impl ObjectPlacer {
             .filter(|s| s.is_finite() && s.min_element() > 0.)
     }
 
+    pub(in crate::build) fn saved_scale_estimate(&self, world: &World, item: Uuid, scale: Vec3) -> Option<u32> {
+        let original = self.draft_original_size(world, item)?;
+        self.samples.get(&item).filter(|sample| sample.fresh_rez)?.quote(original * scale)
+    }
+
     /// Scale uses the original owned inventory row and a verified, modifiable,
     /// single root. The same check is used for gestures and saved-row edits.
     pub(in crate::build) fn draft_scalable(&self, world: &World, item: Uuid) -> bool {
         self.draft_scale_class(world, item) == PlacementScale::Ready
     }
 
-    pub(super) fn draft_scale_class(&self, world: &World, item: Uuid) -> PlacementScale {
+    pub(in crate::build) fn draft_scale_class(&self, world: &World, item: Uuid) -> PlacementScale {
         use PlacementScale::*;
         let Some(sample) = self.samples.get(&item) else { return Waiting };
         let Some(source) = world.inventory.items.get(&item) else {
@@ -270,6 +265,10 @@ impl BuildTool {
         let Some(first) = self.object_placer.sources.current_item(world) else {
             return vec![];
         };
+        let transform = self
+            .arrange_line
+            .as_ref()
+            .map_or(self.arrange_brush.transform, |line| line.transform);
         let p = &mut self.object_placer;
         // Line candidates obey the line's LI policy, including the explicitly
         // selected first slot. Drafts can exceed a parcel's total capacity.
@@ -318,28 +317,11 @@ impl BuildTool {
                 continue;
             }
             let normal = hit.normal.normalize_or(Vec3::Z);
-            let user_offset = p.prepare_offset(item).unwrap_or_else(|| p.current_offset(item));
-            let (heading, percent, axes) = if direct {
-                let heading = p.sample_angle(item);
-                let percent = p.sample_size(item);
-                (
-                    heading,
-                    percent,
-                    p.variation.as_ref().map_or_else(AxisEdits::default, |v| v.edits.axes),
-                )
+            // Line and Brush offset their own picked hits before sampling.
+            let user_offset = if direct {
+                p.prepare_offset(item).unwrap_or_else(|| p.current_offset(item))
             } else {
-                let (min, max) = p.scale_range();
-                let scale = if p.random_scale {
-                    min + (bits(noise, 1) % (1 + u64::from(max - min))) as u16
-                } else {
-                    p.current_scale_percent()
-                };
-                let angle = if p.random_rotation {
-                    ((noise >> 40) as f32 / 16777216.) * std::f32::consts::TAU
-                } else {
-                    p.current_heading().to_radians()
-                };
-                (angle, scale, AxisEdits::default())
+                0.
             };
             let tangent = line_headings.map_or(0., |headings| headings[i]);
             let tilt = if p.follow_slope {
@@ -347,6 +329,11 @@ impl BuildTool {
             } else {
                 Quat::IDENTITY
             };
+            let direct_draw = direct.then(|| {
+                let heading = p.sample_angle(item);
+                let percent = p.sample_size(item);
+                (heading, percent, p.effective_axes(Some(item)))
+            });
             let sample = p
                 .samples
                 .get(&item)
@@ -367,11 +354,12 @@ impl BuildTool {
             // Simulator resizing is supported by the existing placer for
             // modifiable single roots. Unknown and linked objects retain 1:1.
             let scalable = p.draft_scalable(world, item);
-            let size = if scalable {
-                axes.dimensions(authored_size, percent)
+            let (heading, desired) = if let Some((heading, percent, axes)) = direct_draw {
+                (heading, axes.dimensions(authored_size, percent))
             } else {
-                authored_size
+                transform.slot_pose(seed, slot, authored_size)
             };
+            let size = if scalable { desired } else { authored_size };
             let scale = size / authored_size;
             let mut rotation = (tilt * Quat::from_rotation_z(heading + tangent) * authored_rotation).normalize();
             let contact = hit.point + placement_axis(p.follow_slope, normal) * user_offset;
@@ -593,8 +581,8 @@ impl BuildTool {
                 item,
                 turn: Quat::from_array(entry.rotation),
                 rotation: Some(Quat::from_array(entry.rotation)),
-                size: p.current_scale_percent(),
-                axes: AxisEdits::default(),
+                size: p.sample_size(item),
+                axes: p.effective_axes(Some(item)),
             });
             p.last_world = Some((ray, p.sources.selected, item));
         }

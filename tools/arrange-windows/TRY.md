@@ -1,6 +1,42 @@
-# Try Arrange 23
+# Try Arrange 26
 
-Extract the kit, run **Build Release.cmd**, and launch **Viewer-23-Release\aurora-viewer.exe**. In **About**, check that the version ends in **arrange.23**. For a session-only local workshop, run **Build.cmd**, then **Offline Demo.cmd**. Leave **Finalize after edits** off for the editing checks.
+Extract the kit, run **Build Release.cmd**, and launch **Viewer-26-Release\aurora-viewer.exe**. In **About**, check that the version ends in **arrange.26**. For a session-only local workshop, run **Build.cmd**, then **Offline Demo.cmd**. Leave **Finalize after edits** off for the editing checks.
+
+## Try the Build 26 controls
+
+1. Alt-cam to an object while in Place, click **Cancel**, then press **Esc** in the viewport. Check that the camera returns to your avatar. Repeat with an ordinary object selected. Press Esc once during a live line gesture and check that it cancels that input first.
+2. Prepare a copyable, modifiable single-root source. In Place, Line and Brush, compare **Offset**, **Rotation**, **Random rotation**, **Scale**, **Random scale**, and **X/Y/Z**. Lock **Z**, vary Scale, and place several copies. Compare their height in the local preview and after **Make Live**.
+3. Start two lines on empty ground with the same shape. Click the first guide or one of its objects to reopen it. Move the camera away and reopen it with **Find line…**. Press **Delete** on the selected line, then undo. Repeat with an explicitly selected point on a shape that permits its removal. Check that Delete on a protected point leaves the line intact.
+4. Check **Selection options** across all four tools. Use **Pick object from scene** and **Use as placement source** on a world object and a local preview. An empty selection should leave no count or secondary eyedropper.
+5. With the viewport active, delete two selected local objects and undo once. Select an eligible live object you own that has no copy permission and check for the viewer’s usual Delete confirmation. With a text field focused, Delete should edit the text.
+
+## Recheck the Build 24 failure
+
+1. Open the same regional draft and select a copyable inventory object whose local placement still shows a circle. Stand on buildable terrain and enable **Prepare previews on terrain**. Check that the sample appears, is removed after capture, and the existing circle acquires the object's appearance. Try a second object without reopening Arrange. Turning the option off restores overhead sampling.
+2. With **Finalize after edits** off, place one original-size local object a few metres above ground. Use **Make Live** and confirm the selection. Verify one world copy at the saved height and rotation. Repeat with a row of three copies. Verify the world count and the disappearance of their local markers. To exercise a cold source with an unknown land impact, use a parcel with sufficient room and the appropriate unknown-impact setting.
+3. Open an existing draft from Build 24 with a previously unconfirmed placement. Choose **Review unconfirmed** next to **Make Live**. Check the parcel at the indicated position. If the copy exists, use **Found · Clear marker**. If it is absent, use **Missing · Return to draft**, then **Make Live**. A new submission may also show an initial terrain position or a vertical range on a supporting object. Check both the destination and the indicated area.
+4. In **Complex Curve**, left-click A, B and C. Quick right-click to remove C, place a different C and finish the curve. Repeat using Ctrl+left-click and the panel's **Undo last point**. In **Continuous**, finish one span, start the next, then quick right-click. The finished span should remain editable and the unfinished tail should disappear. Check that a right-drag still operates the camera and a right-click in idle Line still opens the usual menu.
+
+## Other Arrange checks
+
+| Check | What to try |
+| --- | --- |
+| Overhead preparation | Stand with a second viewer nearby. Select a cold pack in Arrange, leave the tool in Select and watch both views. Record the first sample’s height, the first Ready indicator and the disappearance of the sample. Try a 64 m selection limit, then a limit below 32 m. Check that the last case leaves the sample deferred. A confirmed existing copy can provide the appearance without a new sample. |
+| Browser state | Select a pack containing duplicate links and a subfolder, change the subfolder option, cycle the active object, then collapse the browser. Check the active object's name, object icon and readiness match. Warmed members should appear immediately on reuse. |
+| Mixed linkset and detail | Try a mesh root with a rotated hollow prim child, then a prim root with a mesh child. After the sample disappears, rotate each local preview and zoom close to its silhouette and cutouts. Try a rigid object with flexible parts and check the static preview badge. Compare the distant and close views of many trees. |
+| Switch line shape | Pin A and B in Curve, choose Complex and click C and D. The original pins and selected asset should survive. Try switching back before the next click. Then switch after pinning a bend in the second span of a Continuous chain. Check the first span's shape and hedge spacing, save, reopen and undo. |
+| Brush | A left click paints once. Left-drag paints and right-drag erases. Neither button latches the next stroke. Make two passes over the same patch with Avoid crowding on. Turn it off for a denser second pass. Check Ctrl spacing, Shift height and Ctrl+Shift radius against their on-screen measurements, then check native Alt+left camera control. Undo a local stroke. A hand-placed cabin and Line hedge should survive an erase sweep. |
+| Surfaces | Move over upright grass cards on terrain, a mesh grass bank, rubble and a raised deck edge. Watch both the cursor and painted objects. Try a bank with grass cards in the same mesh. Compare Prefer stable ground with exact Scene picking on a wall or narrow ledge. |
+| Make Live timing | On the same parcel, compare a manual inventory drop, a single Make Live, a row of 20 identical objects, and two consecutive batches of ten. Record click to first visible object, first to last visible object, and time to final confirmation. Repeat with a cold asset, a warm asset, and close to the parcel LI limit. Check every final transform and exact count. A newly edited or removed copy source must be skipped. |
+
+The viewer log records total Make Live time and the confirmed object count. To capture a failed test, launch from the extracted kit with the commands below. The log includes the failed sampling mode and reason, or the Make Live pause reason. Successful publications include the first network update, verified identity, final pose and land-impact timing.
+
+```powershell
+$env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug'
+& '.\Viewer-26-Release\aurora-viewer.exe'
+```
+
+## Earlier Arrange behavior
 
 | Check | What to try |
 | --- | --- |

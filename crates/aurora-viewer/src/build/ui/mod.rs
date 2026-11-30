@@ -75,7 +75,7 @@ pub struct Env<'a> {
 /// Something the floater asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    ArrangeDelete(Vec<Uuid>),
+    ArrangeDelete(super::object_placer::ArrangeMenuSelection),
     ArrangeFindOriginal(Uuid),
     PlacerEdit(crate::build::object_placer_source::PackEdit),
     PlacerCommand {
@@ -435,6 +435,22 @@ pub(crate) fn pack_picker_foremost(ctx: &egui::Context, tool: &BuildTool) -> boo
     })
 }
 
+/// An idle Arrange selection lets the viewer run its configured Escape binding.
+pub(crate) fn native_shortcut_open(ctx: &egui::Context, tool: &BuildTool, key: &winit::keyboard::Key, scene_menu: bool) -> bool {
+    if !tool.open || !matches!(key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)) || !tool.arrange_escape_idle() {
+        return tool.open;
+    }
+    scene_menu
+        || tool.object_placer.sources.picker.is_some()
+        || tool.ui.color_picker.is_open()
+        || crate::ui::texture_picker::pipette::armed(ctx)
+        || tool.ui.link_error.is_some()
+        || tool.ui.layout.organizing
+        || tool.ui.notecards.open.is_some()
+        || tool.replacement_active()
+        || ctx.memory(|m| m.top_modal_layer()).is_some()
+}
+
 /// Build shortcuts (menu_viewer.xml): Ctrl+B, Ctrl+1..5, delete, duplicate,
 /// link, edit linked parts, grid, undo...
 pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s: &mut BuildSettings) {
@@ -476,11 +492,20 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
     }
     if tool.open
         && tool.tool == Tool::ObjectPlacer
-        && tool.local_mode
-        && pack_tree_focused(ctx)
         && ctx.input(|i| i.key_pressed(egui::Key::Delete))
+        && ((tool.local_mode && pack_tree_focused(ctx))
+            || crate::ui::inventory::list_keeps_chord(
+                ctx,
+                &crate::keybinds::Input::key(winit::keyboard::KeyCode::Delete),
+                false,
+                false,
+                false,
+            )
+            || ctx.text_edit_focused()
+            || tool.ui.color_picker.is_open()
+            || crate::ui::texture_picker::pipette::armed(ctx))
     {
-        // A focused inline folder tree owns Delete even while a world line handle is selected.
+        // The focused field, picker or inventory row receives Delete before the world selection.
         return;
     }
     if typing_before && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -503,7 +528,10 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
     if contents_selection::shortcuts(ctx, tool, world) {
         return;
     }
-    if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+    if ctx.egui_wants_keyboard_input()
+        || egui::Popup::is_any_open(ctx)
+        || (tool.tool == Tool::ObjectPlacer && ctx.memory(|m| m.top_modal_layer()).is_some())
+    {
         return;
     }
     if tool.replacement_active() {
@@ -535,7 +563,9 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
         if let Some(command) = Shortcut::from_key(shortcut_key, mods, tool.open) {
             // The picker owns Escape in stages (pipette, then dialog).
             // Leave its event intact instead of consuming a no-op Close.
-            if command == Shortcut::Close && (tool.ui.color_picker.is_open() || crate::ui::texture_picker::pipette::armed(ctx)) {
+            if command == Shortcut::Close
+                && (tool.arrange_escape_idle() || tool.ui.color_picker.is_open() || crate::ui::texture_picker::pipette::armed(ctx))
+            {
                 continue;
             }
             if !repeat || matches!(command, Shortcut::History(_)) {

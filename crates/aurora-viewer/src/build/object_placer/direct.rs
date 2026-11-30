@@ -445,11 +445,19 @@ impl BuildTool {
             }
             return;
         }
+        if mods.ctrl && !mods.shift && self.begin_line_back_click(cursor) {
+            return;
+        }
         if self.arrange_selection_down(world, s, scene, cursor, mods) {
             return;
         }
         if self.brush_enabled() {
-            if !self.arrange_sample_busy() {
+            if !self.arrange_sample_busy()
+                && !mods.shift
+                && !mods.ctrl
+                && !self.arrange_brush.erasing
+                && self.brush_adjusting_at().is_none()
+            {
                 self.brush_point(world, s, scene, cursor, true);
             }
             return;
@@ -660,7 +668,15 @@ impl BuildTool {
             return;
         }
         if self.brush_enabled() {
+            if self.arrange_brush.erasing {
+                return;
+            }
             if !mods.alt && !self.object_placer.world_menu_paused {
+                if self.arrange_brush.drawing
+                    && let Some(scene) = scene
+                {
+                    self.brush_point(world, s, scene, cursor, false);
+                }
                 let ids = std::mem::take(&mut self.arrange_brush.pending_finalize);
                 self.finalize_local_edit(world, &ids);
             }

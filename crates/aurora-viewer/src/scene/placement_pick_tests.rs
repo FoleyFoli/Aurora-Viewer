@@ -143,3 +143,57 @@ fn wrapped_bilinear_alpha_uses_top_down_decoder_rows_and_texel_centres() {
     assert_eq!(sample(0.5, 0.75), 64.0);
     assert_eq!(sample(0.0, 0.25), 159.5);
 }
+
+#[test]
+fn arrange_stable_ground_skips_a_narrow_top_card_and_finds_bank_in_the_same_mesh() {
+    use crate::scene::picking::SupportPick;
+    let (world, mut scene, front, _) = indexed_scene_with_two_objects();
+    let source = scene.geom_ready(&scene.gpu[front].geom.unwrap()).unwrap();
+    let key = GeomKey::Prim { hash: 7684, lod: 0 };
+    // A horizontal blade is the hard case: its normal alone looks like level ground.
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for (z, half_width) in [(0.35, 0.025), (0.0, 0.5)] {
+        let i = vertices.len() as u16;
+        vertices.extend([
+            [-half_width, -0.5, z],
+            [half_width, -0.5, z],
+            [half_width, 0.5, z],
+            [-half_width, 0.5, z],
+        ]);
+        indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+    }
+    scene.geoms.insert(
+        key,
+        GeomEntry {
+            refs: 1,
+            zero_since: 0,
+            state: GeomState::Ready(Arc::new(GpuGeom {
+                faces: source.faces.clone(),
+                min: -Vec3::splat(0.5),
+                max: Vec3::splat(0.5),
+                joint_bounds: vec![],
+                pick_faces: vec![Some(PickFace::new(vertices, vec![[0., 0.]; 8], indices))],
+            })),
+        },
+    );
+    scene.gpu[front].geom = Some(key);
+    let (model, _) = scene.drawn_geometry(&world, front, Instant::now()).unwrap();
+    let ray = (model.transform_point3(Vec3::Z), Vec3::NEG_Z);
+    for (policy, height) in [(SupportPick::Exact, 0.35), (SupportPick::Stable, 0.)] {
+        let mut picked = None;
+        scene.placer_faces_excluding(
+            &world,
+            ray,
+            4.,
+            policy,
+            &mut Vec::new(),
+            |i| i != front,
+            &mut PlacementMasks::default(),
+            |_, distance, normal| picked = Some((ray.0 + ray.1 * distance, normal)),
+        );
+        let (point, normal) = picked.expect("surface");
+        assert!(point.distance(model.transform_point3(Vec3::Z * height)) < 0.001);
+        assert!(normal.z > 0.999);
+    }
+}

@@ -162,8 +162,11 @@ pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
         let key = egui::Id::unique(("arrange-uncertain", world.agent_id, world.main_region, entry.id));
         let mut editor = ui.data(|d| d.get_temp::<Editor>(key)).unwrap_or_else(|| Editor::new(&entry));
         ui.label(super::model::label(&world.inventory, entry.item));
-        if let Some(Err(error)) = review(ui, p, book, &mut editor) {
-            tool.status = tr!("arrange-draft-edit-error", error = error.to_string());
+        if let Some(result) = review(ui, p, book, &mut editor) {
+            match result {
+                Ok(()) => tool.draft_session.notice.clear(),
+                Err(error) => tool.draft_session.notice = tr!("arrange-draft-edit-error", error = error.to_string()),
+            }
         }
         ui.data_mut(|d| d.insert_temp(key, editor));
     });
@@ -181,8 +184,36 @@ fn coordinates(ui: &mut egui::Ui, pos: [f32; 3]) {
 
 fn review(ui: &mut egui::Ui, p: &Palette, book: &mut DraftBook, editor: &mut Editor) -> Option<std::io::Result<()>> {
     coordinates(ui, editor.original.position);
+    let birth = book.birth_contact(editor.original.id);
+    if let Some(([x, y, z], floor)) = birth {
+        if let Some(low) = floor {
+            ui.label(tr!(
+                "arrange-draft-birth-column",
+                x = format!("{x:.2}"),
+                y = format!("{y:.2}"),
+                low = format!("{low:.2}"),
+                high = format!("{z:.2}")
+            ));
+        } else {
+            ui.label(tr!(
+                "arrange-draft-birth-position",
+                x = format!("{x:.2}"),
+                y = format!("{y:.2}"),
+                z = format!("{z:.2}")
+            ));
+        }
+    }
     ui.weak(tr!("arrange-draft-review-help"));
-    widgets::checkbox(ui, p, &mut editor.inspected, tr!("arrange-draft-inspected"));
+    widgets::checkbox(
+        ui,
+        p,
+        &mut editor.inspected,
+        if birth.is_some() {
+            tr!("arrange-draft-inspected-both")
+        } else {
+            tr!("arrange-draft-inspected")
+        },
+    );
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(editor.inspected, egui::Button::new(tr!("arrange-draft-object-found")))

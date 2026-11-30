@@ -343,6 +343,8 @@ struct RightGesture {
     start: (f32, f32),
     offset: (f32, f32),
     orbit: bool,
+    /// This unmodified press began over a line being drawn in the viewport.
+    line_back: bool,
     /// The button has walked, even if the left button has since been released.
     walked: bool,
 }
@@ -3590,6 +3592,10 @@ impl App {
         !(self.interface.ui_off || self.director_playing() || self.photo_full_frame())
     }
 
+    fn build_shortcut_open(&self, key: &winit::keyboard::Key) -> bool {
+        crate::build::ui::native_shortcut_open(&self.egui_ctx, &self.build, key, self.placement_menu_open())
+    }
+
     /// Whether the build tools run this key press, as the key handler
     /// decides it (`build_keyboard` there; `Shortcut::takes_press`).
     fn build_takes_press(&self, key: &winit::keyboard::Key, code: KeyCode, mods: Mods) -> bool {
@@ -3597,7 +3603,7 @@ impl App {
             && self.windows_drawn()
             && !self.egui_ctx.egui_wants_keyboard_input()
             && !egui::Popup::is_any_open(&self.egui_ctx);
-        crate::build::ui::Shortcut::takes_press(key, code, mods, self.build.open, build_keyboard)
+        crate::build::ui::Shortcut::takes_press(key, code, mods, self.build_shortcut_open(key), build_keyboard)
     }
 
     /// Nearby chat in bubbles above the heads (#673); AURORA_DEMO_CHAT_BUBBLES
@@ -8616,7 +8622,11 @@ impl App {
                 }
             }
             Request::CopyContents { object, items } => self.copy_selected_contents(object, items),
-            Request::ArrangeDelete(ids) => self.ask_delete_objects(ids),
+            Request::ArrangeDelete(scope) => {
+                if self.arrange_deletable_roots(&scope).is_some() {
+                    self.ask_scoped_delete_objects(scope.live.clone(), Some(scope));
+                }
+            }
             Request::ZoomFraction(f) => self.camera.set_zoom_fraction(f),
             Request::ArrangeFindOriginal(row) => {
                 if self.placer_manager_open()
@@ -9248,6 +9258,7 @@ impl App {
             return;
         }
         let was_drag = self.right_drag;
+        let line_back = pressed && self.line_back_target(over_ui);
         if pressed && self.mouse_mode == MouseMode::AvatarKeepOrbit {
             // Legacy Viewer: RMB while holding the kept-camera left drag starts walk/steer
             self.camera.fold_orbit(&mut self.world.agent);
@@ -9265,6 +9276,7 @@ impl App {
             }
             self.right_gesture = RightGesture {
                 start: self.cursor_pos,
+                line_back,
                 ..RightGesture::default()
             };
             self.start_world_mouse_walk();
@@ -9286,8 +9298,11 @@ impl App {
                     self.build.deselect_all(&self.world);
                     self.flush_build();
                 }
+            } else if self.right_gesture.line_back {
+                if self.line_back_target(over_ui) {
+                    self.build.back_out_of_line(&self.world);
+                }
             } else {
-                // a click (no drag): context menu
                 self.open_context_menu();
             }
         }
@@ -13098,7 +13113,7 @@ impl App {
             self.scene.creation_preview.append(&mut self.scene.lists);
             self.scene.draw_arrange_preview(
                 &mut gfx.renderer,
-                &self.world,
+                &mut self.world,
                 &self.build,
                 &cull,
                 !covered && studio_view.is_none(),
@@ -20724,7 +20739,7 @@ impl App {
                                 &self.build,
                             ));
                         }
-                        if !self.inventory_ui.placer_commands_open() {
+                        if !self.inventory_ui.placer_commands_open() && !self.placement_menu_open() {
                             crate::build::ui::shortcuts(&ctx, &mut self.build, &mut self.world, &mut self.settings.build);
                         }
                     }
@@ -27045,7 +27060,7 @@ impl ApplicationHandler for App {
                                 &ke.logical_key,
                                 code,
                                 mods,
-                                self.build.open,
+                                self.build_shortcut_open(&ke.logical_key),
                                 build_keyboard,
                                 &mut self.down,
                             )

@@ -249,6 +249,7 @@ pub(super) struct SyncCtx<'a> {
     tree_lod_factor: f32,
     fov_y: f32,
     mesh_lod_overrides: &'a HashMap<crate::world::objects::ObjKey, u8>,
+    arrange_detail: &'a std::collections::HashSet<Uuid>,
     mesh_lod_resets: &'a HashMap<crate::world::objects::ObjKey, super::mesh_inspection::LodReset>,
     surface_hidden: &'a std::collections::HashSet<usize>,
     mat_gen: u64,
@@ -332,6 +333,7 @@ impl SyncCtx<'_> {
             asked: super::mesh_inspection::effective_lod(
                 self.mesh_lod_overrides,
                 self.mesh_lod_resets,
+                self.arrange_detail,
                 o,
                 false,
                 super::object_lod(o, radius, distance, self.lod_factor, self.tree_lod_factor, self.fov_y),
@@ -483,6 +485,7 @@ impl SyncCtx<'_> {
         let lod = super::mesh_inspection::effective_lod(
             self.mesh_lod_overrides,
             self.mesh_lod_resets,
+            self.arrange_detail,
             o,
             hud,
             super::object_lod(o, radius, distance, self.lod_factor, self.tree_lod_factor, self.fov_y),
@@ -534,6 +537,7 @@ impl SyncCtx<'_> {
         let lod = super::mesh_inspection::effective_lod(
             self.mesh_lod_overrides,
             self.mesh_lod_resets,
+            self.arrange_detail,
             o,
             hud,
             super::object_lod(o, metrics.0, metrics.1, self.lod_factor, self.tree_lod_factor, self.fov_y),
@@ -650,6 +654,7 @@ impl Scene {
             fov_y: self.fov_y,
             mesh_lod_overrides: &self.mesh_lod_overrides,
             mesh_lod_resets: &self.mesh_lod_resets,
+            arrange_detail: &self.arrange_detail,
             surface_hidden: &self.surface_hidden,
             mat_gen: self.materials.generation,
             mat_changes: &self.mat_changes,

@@ -38,6 +38,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let size = egui::vec2(25., 23.);
+            selection_options(ui, p, tool, world);
             if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
                 tool.arrange_sample_cancel();
                 tool.enter_arrange_select(world);
@@ -62,58 +63,45 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
     if !tool.local_mode {
         single_line(ui, &tr!("arrange-source-line", name = source_name.unwrap_or("—")), false, 20.);
     }
-    selection_info(ui, p, tool, world);
+    selection_info(ui, tool, world);
 }
 
-pub(super) fn selection_info(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+pub(super) fn selection_info(ui: &mut egui::Ui, tool: &mut BuildTool, world: &World) {
     tool.arrange_selection_summary(world);
-    let placing = tool.arrange_placing();
-    let editing = tool.placement_group.enabled;
-    let sampling = tool.arrange_sample_busy();
-    let permitted = !world.rlva.has("showinv");
     let roots = tool.placement_group.roots();
     let count = roots.len() + tool.selected_draft_ids().len();
-    let single = (count == 1 && roots.len() == 1).then(|| roots[0]);
-    if !tool.arrange_selecting() && !editing && count == 0 {
+    if count == 0 {
         return;
     }
-    ui.horizontal(|ui| {
-        let caption = single
-            .and_then(|id| tool.props.get(&id))
-            .map(|object| object.name.as_str())
-            .filter(|name| !name.is_empty())
-            .map(|name| tr!("arrange-selection-line", name = name))
-            .unwrap_or_else(|| tr!("inspect-selected-count", count = count));
-        let available = ui.available_width();
-        ui.allocate_ui(egui::vec2((available - 33.).max(1.), 22.), |ui| {
-            single_line(ui, &caption, false, 20.);
-        });
-        if widgets::action_icon(
-            ui,
-            p,
-            "color-picker",
-            tr!("arrange-use-selection"),
-            permitted && !sampling && single.is_some(),
-            egui::vec2(25., 22.),
-        )
-        .clicked()
-            && let Some(id) = single
+    let caption = (count == 1)
+        .then(|| roots.first().and_then(|id| tool.props.get(id)))
+        .flatten()
+        .map(|object| object.name.as_str())
+        .filter(|name| !name.is_empty())
+        .map(|name| tr!("arrange-selection-line", name = name))
+        .unwrap_or_else(|| tr!("inspect-selected-count", count = count));
+    single_line(ui, &caption, false, 20.);
+}
+
+pub(super) fn selection_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+    let button = widgets::action_icon(
+        ui,
+        p,
+        "adjustments-horizontal-filled",
+        tr!("arrange-selection-options"),
+        true,
+        egui::vec2(25., 22.),
+    );
+    egui::Popup::menu(&button).show(|ui| {
+        ui.strong(tr!("arrange-selection-options"));
+        let mut shared = tool.placement_group.shared;
+        if widgets::checkbox(ui, p, &mut shared, tr!("placer-group-shared"))
+            .on_hover_text(tr!("placer-group-ownership"))
+            .changed()
         {
-            tool.arrange_sample_begin(world);
-            tool.arrange_sample_click(world, world.objects.index_of_uuid(&id));
+            tool.placement_group_change_scope(world, shared);
         }
     });
-    let mut shared = tool.placement_group.shared;
-    if ui
-        .add_enabled_ui(!placing && !sampling, |ui| {
-            widgets::checkbox(ui, p, &mut shared, tr!("placer-group-shared"))
-        })
-        .inner
-        .on_hover_text(tr!("placer-group-ownership"))
-        .changed()
-    {
-        tool.placement_group_change_scope(world, shared);
-    }
 }
 
 pub(super) fn chooser(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World) -> bool {

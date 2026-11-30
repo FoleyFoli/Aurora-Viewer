@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 #[derive(Clone, Default)]
 struct History {
-    last: [String; 3],
+    last: [String; 4],
     events: VecDeque<String>,
     open: bool,
 }
@@ -27,9 +27,14 @@ pub(super) fn button(ui: &mut egui::Ui, p: &Palette, tool: &BuildTool, world: &W
     let mut opened = widgets::action_icon(ui, p, "bug-filled", tr!("arrange-debug-history"), true, egui::vec2(23., 22.)).clicked();
     ui.data_mut(|data| {
         let h = data.get_temp_mut_or_default::<History>(id);
-        for (i, msg) in [tool.draft_session.notice.as_str(), tool.status.as_str(), appearance.as_str()]
-            .into_iter()
-            .enumerate()
+        for (i, msg) in [
+            tool.draft_session.notice.as_str(),
+            tool.preparation.notice.as_str(),
+            tool.status.as_str(),
+            appearance.as_str(),
+        ]
+        .into_iter()
+        .enumerate()
         {
             if h.last[i] == msg {
                 continue;

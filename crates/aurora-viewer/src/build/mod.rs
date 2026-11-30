@@ -178,6 +178,8 @@ pub struct BuildSettings {
     pub(crate) placement_examples: std::collections::BTreeMap<Uuid, placement_example::Setup>,
     /// Last shape explicitly chosen for new Arrange lines.
     pub(crate) arrange_line_shape: arrange_line::LineMode,
+    /// Allow visible appearance samples on received terrain beneath the avatar.
+    pub arrange_cache_on_surface: bool,
     /// Personal compact inspector arrangement, independent of edited objects.
     pub layout: layout::Layout,
     pub transform_expanded: bool,
@@ -938,6 +940,7 @@ impl Default for BuildSettings {
             legacy_window: false,
             placement_examples: Default::default(),
             arrange_line_shape: arrange_line::LineMode::Straight,
+            arrange_cache_on_surface: false,
             layout: layout::Layout::default(),
             transform_expanded: true,
             detached: Default::default(),
@@ -2761,7 +2764,7 @@ impl BuildTool {
                 .filter_map(|i| world.objects.get(i).map(|o| o.full_id))
                 .chain(props.iter().map(|p| p.object_id))
                 .chain(self.staged_placer_root())
-                .chain(self.draft_sample_root().map(|(_, root)| root))
+                .chain(self.draft_receipt_roots())
                 .collect()
         } else {
             HashSet::new()
@@ -2794,7 +2797,7 @@ impl BuildTool {
             self.object_placer.sources.refresh(&mut world.inventory);
         }
         self.advance_preparation(world, s, scene, now);
-        self.advance_draft_publish(world, s, now);
+        self.advance_draft_publish(world, s, scene, now);
         self.tick_arrange_batch(world, s, scene, now);
         self.update_replacement(world, now);
         self.advance_bulk_permissions(world, now);

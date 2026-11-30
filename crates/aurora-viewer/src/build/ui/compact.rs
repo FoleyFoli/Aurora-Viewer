@@ -670,7 +670,7 @@ pub fn body(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut Wo
         }
         let panel = egui::Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.right(), controls_bottom.max(top)));
         let mut content = pane(ui, panel.shrink2(egui::vec2(8.0, 5.0)), "construction-asset-placement");
-        super::placer::panel(&mut content, p, tool, world, env);
+        super::placer::panel(&mut content, p, tool, world, s, env);
         return;
     }
     {

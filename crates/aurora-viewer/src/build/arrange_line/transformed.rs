@@ -31,6 +31,9 @@ impl SavedLine {
         }
         row.anchors = anchors.iter().map(|p| (*p - off).to_array()).collect();
         let factor = change.factor();
+        if factor != 1. {
+            row.transform = row.transform.map(|recipe| recipe.rescaled_for_group(factor));
+        }
         row.spacing *= factor;
         row.lateral *= factor;
         if !row.follow_path {
@@ -43,12 +46,12 @@ impl SavedLine {
             }
         }
         row.height = row.height * factor + change.translation().z;
-        let path = Path::new(row.mode, &anchors, row.smooth);
+        let path = Path::with_prefix(row.mode, &anchors, row.smooth, row.leading_spans);
         let (stops, tangents) = repeat_stops(&path, row.members.len(), row.spacing, row.mode);
         if stops.len() != row.members.len() {
             return None;
         }
-        let mode = if row.terrain { SurfaceMode::Terrain } else { SurfaceMode::Scene };
+        let mode = row.surface_mode();
         let excluded = HashSet::new();
         row.slots.clear();
         for ((id, at), tangent) in row.members.iter().zip(stops).zip(tangents) {

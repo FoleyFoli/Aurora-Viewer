@@ -112,6 +112,37 @@ impl BuildTool {
         }
     }
 
+    pub(crate) fn can_use_scene_source(&self, world: &World, id: Uuid) -> bool {
+        if !self.open
+            || self.tool != super::Tool::ObjectPlacer
+            || self.arrange_sample_busy()
+            || world.teleporting
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+        {
+            return false;
+        }
+        let Some(idx) = world.objects.index_of_uuid(&id) else {
+            return false;
+        };
+        let root = root_of(world, idx);
+        menu_selectable(world, root, false)
+            && world
+                .objects
+                .get(root)
+                .is_some_and(|o| o.parent_id == 0 && !o.is_avatar() && !o.full_id.is_nil() && self.staged_placer_root() != Some(o.full_id))
+    }
+
+    pub(crate) fn can_use_draft_source(&self, world: &World, item: Uuid) -> bool {
+        self.open
+            && self.local_mode
+            && self.draft_context_matches(world)
+            && !self.arrange_sample_busy()
+            && !world.rlva.has("showinv")
+            && !world.rlva_drops_picks()
+            && eligible(world, item)
+    }
+
     pub(crate) fn arrange_sample_begin(&mut self, world: &World) {
         if !world.rlva.has("showinv") {
             self.object_placer.sources.sample = Sampler::Armed(Context::current(world));
@@ -274,7 +305,7 @@ mod tests {
 
         tool.leave_arrange_select();
         tool.set_brush_enabled(&world, true);
-        assert!(tool.toggle_brush_eraser());
+        assert!(tool.begin_brush_erase());
         tool.use_sample(&world, item);
         assert!(tool.brush_enabled());
         assert!(tool.arrange_brush.erasing);

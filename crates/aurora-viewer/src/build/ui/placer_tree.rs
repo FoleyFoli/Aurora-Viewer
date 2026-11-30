@@ -221,6 +221,35 @@ struct RowResponse {
     rect: egui::Rect,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CacheBadges<'a> {
+    pub scene: Option<&'a crate::scene::Scene>,
+    pub preparing: Option<Uuid>,
+    pub preparation: &'a crate::build::object_placer::prepare::Preparation,
+}
+impl CacheBadges<'_> {
+    pub(super) fn badge(&self, item: Uuid, p: &Palette) -> Option<(&'static str, egui::Color32, &str)> {
+        let scene = self.scene?;
+        Some(if scene.has_arrange_template(item) {
+            (
+                "circle-check-filled",
+                p.success,
+                if scene.arrange_static_flex(item) {
+                    aurora_i18n::tr!("arrange-cache-static")
+                } else {
+                    aurora_i18n::tr!("arrange-cache-ready")
+                },
+            )
+        } else if self.preparing == Some(item) {
+            ("clock-filled", p.amber, aurora_i18n::tr!("arrange-cache-working"))
+        } else if let Some(why) = self.preparation.item_problem(item) {
+            ("alert-triangle-filled", p.amber, why)
+        } else {
+            ("circle-dashed", p.muted, aurora_i18n::tr!("arrange-cache-cold"))
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     ui: &mut egui::Ui,
@@ -233,6 +262,7 @@ fn tree_row(
     hidden: bool,
     opened: bool,
     icon: (&str, egui::Color32),
+    badge: Option<(&str, egui::Color32, &str)>,
 ) -> RowResponse {
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
@@ -281,6 +311,14 @@ fn tree_row(
         let marker = egui::Rect::from_center_size(egui::pos2(rect.right() - 9., rect.center().y), egui::vec2(15., 15.));
         compact::glyph(ui, marker, "check", p.amber);
     }
+    if let Some((icon, color, tip)) = badge {
+        let badge = egui::Rect::from_center_size(egui::pos2(right.max.x - 9., rect.center().y), egui::Vec2::splat(15.));
+        right.max.x = (right.max.x - 18.).max(right.min.x);
+        compact::glyph(ui, badge, icon, color);
+        if ui.rect_contains_pointer(badge) {
+            row_resp.clone().on_hover_text(tip);
+        }
+    }
     let mut name = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(("pack-label", row.id))
@@ -305,6 +343,41 @@ fn tree_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compact_active(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    inv: &Inventory,
+    sources: &mut PlacerSources,
+    state: &mut State,
+    requests: &mut Vec<Request>,
+    cache: CacheBadges<'_>,
+    id: Uuid,
+) {
+    let Some(original) = model::object(inv, id) else { return };
+    let row = Row {
+        id,
+        depth: 0,
+        folder: false,
+        children: false,
+    };
+    let icon = super::placer::pack_entry_icon(inv, Some(id), false, p);
+    let response = tree_row(
+        ui,
+        p,
+        row,
+        model::label(inv, id),
+        sources.selected == Some(id),
+        sources.eligible_inline_row(inv, id),
+        true,
+        false,
+        false,
+        icon,
+        cache.badge(original, p),
+    );
+    state.row_commands(&response.body, inv, sources, id, requests);
+}
+
 /// Draw at the supplied, bounded rectangle; the footer is a sibling outside the scroll area.
 pub(super) fn show(
     ui: &mut egui::Ui,
@@ -313,6 +386,7 @@ pub(super) fn show(
     s: &mut PlacerSources,
     state: &mut State,
     requests: &mut Vec<Request>,
+    cache: CacheBadges<'_>,
 ) {
     let inline = s.picker.is_none();
     state.refresh(inv, s, inline);
@@ -380,6 +454,7 @@ pub(super) fn show(
                         inline && s.browser.hidden(inv, row.id),
                         opened,
                         icon,
+                        model::object(inv, row.id).and_then(|id| cache.badge(id, p)),
                     );
                     if inline && bg.has_focus() && Some(row.id) == draft && !selected {
                         ui.painter().rect_stroke(

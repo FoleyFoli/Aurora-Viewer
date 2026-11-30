@@ -1,10 +1,10 @@
 //! The preview card and its navigation have stable geometry across inventory updates.
 use super::{Env, Request, compact};
-use crate::build::BuildTool;
-use crate::build::object_placer::{MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, ObjectPlacer, PlacementAdjustment, PlacementScale};
+use crate::build::object_placer::{LayoutTransform, MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, PlacementAdjustment, PlacementScale};
 use crate::build::object_placer_source::{self as model, PackEdit, Picker};
 use crate::build::placement_gizmos::Guide;
 use crate::build::placer_surface::SurfaceMode;
+use crate::build::{BuildSettings, BuildTool};
 use crate::theme::Palette;
 use crate::ui::widgets;
 use crate::world::World;
@@ -224,7 +224,12 @@ fn importer(ui: &mut egui::Ui, p: &Palette, inv: &mut Inventory, s: &mut model::
     });
 }
 
-fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory) {
+fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory, scene: Option<&crate::scene::Scene>) {
+    let cache = super::placer_tree::CacheBadges {
+        scene,
+        preparing: tool.preparing_item(),
+        preparation: &tool.preparation,
+    };
     tool.ui.placer_tree.layer = Some(ui.layer_id());
     let s = &mut tool.object_placer.sources;
     let Some(which) = s.picker else { return };
@@ -244,7 +249,7 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
     );
     view.set_clip_rect(view.clip_rect().intersect(list));
     match which {
-        Picker::Packs(_) => super::placer_tree::show(&mut view, p, inv, s, &mut tool.ui.placer_tree, &mut tool.ui.requests),
+        Picker::Packs(_) => super::placer_tree::show(&mut view, p, inv, s, &mut tool.ui.placer_tree, &mut tool.ui.requests, cache),
         Picker::Inventory { folder, .. } => importer(&mut view, p, inv, s, folder),
     }
     if s.picker != Some(which) {
@@ -338,7 +343,7 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
     }
 }
 
-pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, env: &mut Env) {
+pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, settings: &mut BuildSettings, env: &mut Env) {
     tool.poll_arrange_sample(world);
     if tool.object_placer.sources.picker.is_none() {
         make_live::controls(ui, p, tool, world);
@@ -391,12 +396,12 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
         tool.ui.requests.push(Request::PlacerEdit(edit));
     }
     if engine.sources.picker.is_some() {
-        picker(ui, p, tool, &mut world.inventory);
+        picker(ui, p, tool, &mut world.inventory, Some(env.scene));
         return;
     }
     filter_offers(tool);
     if tool.local_mode {
-        inline_objects(ui, p, tool, &mut world.inventory);
+        inline_objects(ui, p, tool, &mut world.inventory, Some(env.scene));
     }
     // Keep parcel feedback visible while the longer list of controls scrolls.
     let height = parcel_footer_height(ui);
@@ -410,10 +415,15 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
         .show(ui, |ui| {
             ui.set_max_width(width);
             if tool.local_mode {
-                if !tool.draft_publishing() {
-                    draft_entries::recovery(ui, p, tool, world);
+                widgets::checkbox(ui, p, &mut settings.arrange_cache_on_surface, tr!("arrange-cache-terrain"))
+                    .on_hover_text(tr!("arrange-cache-terrain-tip"));
+                if let Some(id) = tool.object_placer.sources.current_item(world)
+                    && !env.scene.has_arrange_template(id)
+                    && let Some(reason) = tool.auto_preview_problem(id)
+                {
+                    ui.colored_label(p.amber, reason);
                 }
-                arrange_source::selection_info(ui, p, tool, world);
+                arrange_source::selection_info(ui, tool, world);
             }
             show(ui, p, tool, world, env);
         });
@@ -439,7 +449,12 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
 
 /// The inline object tree shares the Build floater's width. Only its own rows
 /// scroll, so the source controls below stay reachable in a narrow floater.
-fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory) {
+fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory, scene: Option<&crate::scene::Scene>) {
+    let cache = super::placer_tree::CacheBadges {
+        scene,
+        preparing: tool.preparing_item(),
+        preparation: &tool.preparation,
+    };
     let s = &mut tool.object_placer.sources;
     let state = &mut tool.ui.placer_tree;
     let chosen = s.selected;
@@ -466,7 +481,14 @@ fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mu
             state.collapsed = !state.collapsed;
         }
         if state.collapsed {
-            ui.add(egui::Label::new(name.as_str()).truncate()).on_hover_text(name.as_str());
+            if let Some(row) = s
+                .display_row(inv)
+                .filter(|row| !s.browser.hidden(inv, *row) && model::object(inv, *row).is_some())
+            {
+                super::placer_tree::compact_active(ui, p, inv, s, state, &mut tool.ui.requests, cache, row);
+            } else {
+                ui.label("—");
+            }
             return;
         }
         let search_width = (ui.available_width() - 4. * (size.x + 2.)).max(10.);
@@ -547,7 +569,7 @@ fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mu
         );
         child.set_clip_rect(child.clip_rect().intersect(rect));
         state.layer = Some(ui.layer_id());
-        super::placer_tree::show(&mut child, p, inv, s, state, &mut tool.ui.requests);
+        super::placer_tree::show(&mut child, p, inv, s, state, &mut tool.ui.requests, cache);
         let (bar, grip) = ui.allocate_exact_size(egui::vec2(width, 8.), egui::Sense::drag());
         let grip = grip.on_hover_cursor(egui::CursorIcon::ResizeVertical);
         if grip.dragged() {
@@ -633,22 +655,11 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     if !tool.local_mode
         && tool.draft_book.is_some()
         && let Some(id) = item
-        && env.scene.has_arrange_template(id)
     {
         if env.scene.has_arrange_template(id) {
             ui.weak(tr!("arrange-appearance-ready"));
         } else if tool.passive_preview_item(id) {
             ui.weak(tr!("arrange-appearance-streaming"));
-        } else if let Some(message) = tool.auto_preview_problem(id) {
-            ui.colored_label(p.amber, message);
-        } else if tool.auto_preparing_item(id) {
-            if tool.prepare_sample().is_some() {
-                ui.weak(tr!("arrange-appearance-geometry"));
-            } else {
-                ui.weak(tr!("arrange-appearance-identity"));
-            }
-        } else {
-            ui.weak(tr!("arrange-auto-hint"));
         }
     }
     if !tool.local_mode {
@@ -752,6 +763,10 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     .inner
     .on_hover_text(tr!("placer-allow-tip"));
     widgets::divider(ui, p);
+    if tool.arrange_line.is_some() {
+        // A journal change can freeze or retire the editor between frames.
+        tool.line_refresh(world, env.scene);
+    }
     if tool.arrange_selecting() {
         if !tool.selected_draft_ids().is_empty() {
             draft_entries::selection(ui, p, tool, world, env.scene);
@@ -769,6 +784,16 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
             return;
         }
     }
+    let is_layout = tool.brush_enabled() || tool.arrange_line.is_some();
+    let show_transforms = !tool.arrange_batch_active()
+        && (!is_layout || tool.draft_inventory_input())
+        && !tool.arrange_line.as_ref().is_some_and(|d| d.existing || d.frozen)
+        && !(tool.arrange_line.is_some() && tool.active_line_publishing());
+    let scale = if show_transforms {
+        transform_controls(ui, p, tool, world, tool.object_placer.sources.current_item(world))
+    } else {
+        PlacementScale::Waiting
+    };
     if tool.arrange_line.is_some() {
         arrange_layout::line_panel(ui, p, tool, world, env.scene);
         return;
@@ -780,92 +805,25 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     let engine = &mut tool.object_placer;
     ui.label(tr!("placer-place-on"));
     ui.horizontal_wrapped(|ui| {
-        widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Scene, tr!("placer-scene"));
+        let scene_mode = if engine.mode == SurfaceMode::Stable {
+            SurfaceMode::Stable
+        } else {
+            SurfaceMode::Scene
+        };
+        widgets::radio_value(ui, p, &mut engine.mode, scene_mode, tr!("placer-scene"));
         widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Terrain, tr!("placer-terrain"));
         widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Navmesh, tr!("placer-navmesh"));
     });
+    if engine.mode.scene() {
+        let mut stable = engine.mode == SurfaceMode::Stable;
+        if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
+            engine.mode = if stable { SurfaceMode::Stable } else { SurfaceMode::Scene };
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         widgets::radio_value(ui, p, &mut engine.follow_slope, false, tr!("placer-upright"));
         widgets::radio_value(ui, p, &mut engine.follow_slope, true, tr!("placer-slope"));
     });
-    let before_edit = engine.preview_edit_state();
-    let offset = item.and_then(|id| engine.prepare_offset(id));
-    let field = ui.push_id(("placer-asset-offset", item), |ui| {
-        number_row(
-            ui,
-            tr!("placer-offset-amount"),
-            f64::from(offset.unwrap_or_default()),
-            Unit::Metres,
-            -128.0..=128.0,
-            offset.is_some(),
-            tr!("placer-offset-axis"),
-            None,
-        )
-        .0
-    });
-    if let (Some(id), Some(value)) = (item, field.inner) {
-        engine.set_current_offset(id, value as f32);
-        engine.show_panel_guide(Guide::Offset);
-    }
-    let (value, reset) = number_row(
-        ui,
-        tr!("placer-rotation"),
-        f64::from(engine.current_heading()),
-        Unit::Degrees,
-        -360.0..=360.0,
-        true,
-        "",
-        Some((p, tr!("placer-restore-rotation"), item.is_some() && engine.current_heading() != 0.0)),
-    );
-    if reset {
-        engine.reset_rotation();
-        engine.show_panel_guide(Guide::Rotation);
-    } else if let Some(value) = value {
-        engine.set_current_heading(value as f32);
-        engine.show_panel_guide(Guide::Rotation);
-    }
-    let scale = item.map_or(PlacementScale::Waiting, |item| engine.scale_availability(world, item));
-    let scale_help = match scale {
-        PlacementScale::Ready => tr!("placer-scale-gesture"),
-        PlacementScale::Waiting => tr!("placer-scale-waiting"),
-        PlacementScale::Linked => tr!("placer-scale-linked"),
-        PlacementScale::NativeGrass => tr!("placer-scale-grass"),
-        PlacementScale::Restricted => tr!("placer-scale-restricted"),
-    };
-    let can_scale = scale == PlacementScale::Ready;
-    let (value, reset) = number_row(
-        ui,
-        tr!("placer-held-scale"),
-        f64::from(engine.current_scale_percent()),
-        Unit::Percent,
-        f64::from(MIN_SCALE_PERCENT)..=f64::from(MAX_SCALE_PERCENT),
-        can_scale,
-        scale_help,
-        Some((
-            p,
-            tr!("placer-restore-scale"),
-            can_scale && item.is_some_and(|id| engine.scale_changed(id)),
-        )),
-    );
-    if reset {
-        engine.reset_scale();
-        engine.show_panel_guide(Guide::UniformScale);
-    } else if let Some(value) = value {
-        engine.set_current_scale_percent(value as u16);
-        engine.show_panel_guide(Guide::UniformScale);
-    }
-    axis_fields(ui, engine, world.prim_limits(), item, can_scale, scale_help);
-    // All intermediate values during one held numeric drag are a single undo step.
-    let press = ui.input(|i| i.pointer.press_start_time()).map(f64::to_bits);
-    engine.finish_preview_edit(before_edit, press);
-    if widgets::checkbox(ui, p, &mut engine.random_rotation, tr!("placer-random-rotation")).changed() {
-        engine.show_panel_guide(Guide::Rotation);
-    }
-    let old_range = (engine.random_scale, engine.min_scale_percent, engine.max_scale_percent);
-    random_scale_row(ui, p, engine);
-    if old_range != (engine.random_scale, engine.min_scale_percent, engine.max_scale_percent) && can_scale {
-        engine.show_panel_guide(Guide::UniformScale);
-    }
     // Transient replies and errors share the hint row. Ellipsis and a tooltip
     // preserve the full message without moving the capacity footer.
     let nav_status = (engine.mode == SurfaceMode::Navmesh).then(|| engine.parcel.nav_status()).flatten();
@@ -878,7 +836,7 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     let status = if scaling {
         tr!("placer-scale-active")
     } else if tool.ui.placement_scale_requested && scale != PlacementScale::Ready {
-        scale_help
+        scale_help(scale)
     } else if tool.status.is_empty() {
         if placing {
             nav_status.unwrap_or(&placement_hint)
@@ -892,6 +850,153 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     if !tool.local_mode || scaling || nav_status.is_some() || tool.ui.placement_scale_requested {
         single_line(ui, status, false, row);
     }
+}
+
+fn scale_help(scale: PlacementScale) -> &'static str {
+    match scale {
+        PlacementScale::Ready => tr!("placer-scale-gesture"),
+        PlacementScale::Waiting => tr!("placer-scale-waiting"),
+        PlacementScale::Linked => tr!("placer-scale-linked"),
+        PlacementScale::NativeGrass => tr!("placer-scale-grass"),
+        PlacementScale::Restricted => tr!("placer-scale-restricted"),
+    }
+}
+
+fn transform_controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, item: Option<Uuid>) -> PlacementScale {
+    let brush = tool.brush_enabled();
+    let line = tool.arrange_line.is_some();
+    let layout = brush || line;
+    let engine = &mut tool.object_placer;
+    let before = engine.preview_edit_state();
+    let (mut transform, offset) = if let Some(d) = tool.arrange_line.as_ref() {
+        (
+            LayoutTransform {
+                rotation_deg: d.yaw_deg,
+                ..d.transform
+            },
+            Some(d.height),
+        )
+    } else if brush {
+        (tool.arrange_brush.transform, Some(tool.arrange_brush.height))
+    } else {
+        (engine.panel_transform(item), item.and_then(|id| engine.prepare_offset(id)))
+    };
+    let old = transform;
+    let edited_offset = ui
+        .push_id(("arrange-offset", item), |ui| {
+            number_row(
+                ui,
+                tr!("placer-offset-amount"),
+                f64::from(offset.unwrap_or_default()),
+                Unit::Metres,
+                -128.0..=128.0,
+                offset.is_some(),
+                if line {
+                    tr!("arrange-line-height-help")
+                } else {
+                    tr!("placer-offset-axis")
+                },
+                None,
+            )
+            .0
+        })
+        .inner;
+    let edited_lateral = tool.arrange_line.as_ref().and_then(|d| {
+        number_row(
+            ui,
+            tr!("arrange-line-side"),
+            f64::from(d.lateral),
+            Unit::Metres,
+            -128.0..=128.0,
+            true,
+            tr!("arrange-line-side-help"),
+            None,
+        )
+        .0
+    });
+    let (value, reset) = number_row(
+        ui,
+        tr!("placer-rotation"),
+        f64::from(transform.rotation_deg),
+        Unit::Degrees,
+        -360.0..=360.0,
+        true,
+        if line { tr!("arrange-line-yaw-help") } else { "" },
+        Some((p, tr!("placer-restore-rotation"), transform.rotation_deg != 0.)),
+    );
+    if reset {
+        transform.rotation_deg = 0.;
+    } else if let Some(value) = value {
+        transform.rotation_deg = value as f32;
+    }
+    ui.indent("arrange-angle-variation", |ui| {
+        widgets::checkbox(ui, p, &mut transform.random_rotation, tr!("placer-random-rotation"));
+    });
+    let scale = item.map_or(PlacementScale::Waiting, |id| {
+        if layout {
+            engine.draft_scale_class(world, id)
+        } else {
+            engine.scale_availability(world, id)
+        }
+    });
+    let can_scale = scale == PlacementScale::Ready;
+    let authored = item.and_then(|id| engine.draft_original_size(world, id));
+    let (value, reset) = number_row(
+        ui,
+        tr!("placer-held-scale"),
+        f64::from(transform.scale_percent),
+        Unit::Percent,
+        f64::from(MIN_SCALE_PERCENT)..=f64::from(MAX_SCALE_PERCENT),
+        can_scale,
+        scale_help(scale),
+        Some((
+            p,
+            tr!("placer-restore-scale"),
+            can_scale && (transform.scale_percent != 100 || authored.is_some_and(|size| transform.dimensions(size) != size)),
+        )),
+    );
+    if reset {
+        transform.reset_scale();
+    } else if let Some(value) = value {
+        transform.scale_percent = value as u16;
+    }
+    ui.indent("arrange-size-variation", |ui| random_scale_row(ui, p, &mut transform));
+    let axis = axis_fields(ui, p, &mut transform, world.prim_limits(), authored, can_scale, scale_help(scale));
+    if let Some(d) = tool.arrange_line.as_mut() {
+        if edited_offset.is_some() || edited_lateral.is_some() || old != transform {
+            if let Some(value) = edited_lateral {
+                d.lateral = value as f32;
+            }
+            if let Some(value) = edited_offset {
+                d.height = value as f32;
+            }
+            d.yaw_deg = transform.rotation_deg;
+            transform.rotation_deg = 0.;
+            d.transform = transform;
+            tool.mark_line_dirty();
+        }
+    } else if brush {
+        if let Some(value) = edited_offset {
+            tool.arrange_brush.height = value as f32;
+        }
+        tool.arrange_brush.transform = transform;
+    } else {
+        if let Some((id, value)) = item.zip(edited_offset) {
+            engine.set_current_offset(id, value as f32);
+            engine.show_panel_guide(Guide::Offset);
+        }
+        engine.apply_panel_transform(item, old, transform);
+        if old.rotation_deg != transform.rotation_deg || old.random_rotation != transform.random_rotation {
+            engine.show_panel_guide(Guide::Rotation);
+        } else if let Some(axis) = axis {
+            engine.show_panel_guide(Guide::Dimension(axis));
+        } else if old != transform {
+            engine.show_panel_guide(Guide::UniformScale);
+        }
+        let press = ui.input(|i| i.pointer.press_start_time()).map(f64::to_bits);
+        engine.finish_preview_edit(before, press);
+    }
+    scale
 }
 
 fn parcel_footer_height(ui: &egui::Ui) -> f32 {
@@ -963,7 +1068,7 @@ fn parcel_footer(ui: &mut egui::Ui, p: &Palette, right: BuildRight, lines: &(Str
 }
 
 /// The two right-aligned endpoints share their row with the checkbox at all window widths.
-fn random_scale_row(ui: &mut egui::Ui, p: &Palette, engine: &mut ObjectPlacer) {
+fn random_scale_row(ui: &mut egui::Ui, p: &Palette, engine: &mut LayoutTransform) {
     ui.horizontal(|ui| {
         let width = ui.available_width();
         ui.spacing_mut().item_spacing.x = 2.;
@@ -1025,64 +1130,82 @@ fn random_scale_row(ui: &mut egui::Ui, p: &Palette, engine: &mut ObjectPlacer) {
 
 fn axis_fields(
     ui: &mut egui::Ui,
-    engine: &mut ObjectPlacer,
+    p: &Palette,
+    transform: &mut LayoutTransform,
     limits: crate::build::PrimLimits,
-    item: Option<Uuid>,
+    authored: Option<glam::Vec3>,
     enabled: bool,
     scale_help: &str,
-) {
+) -> Option<usize> {
     let scale = super::common::font_scale(ui);
-    let mut cells = |ui: &mut egui::Ui, axis: usize, width: f32| {
+    let mut changed = None;
+    let width = ui.available_width();
+    let stacked = width < 320. * scale;
+    let mut cell = |ui: &mut egui::Ui, axis: usize, width: f32| {
         let name = ["X", "Y", "Z"][axis];
         let label = ui.label(name).on_hover_text(tr!("placer-local-size"));
-        let value = item.and_then(|id| engine.current_axis_metres(id, axis));
-        let field_space = (width - label.rect.width() - ui.spacing().item_spacing.x).max(1.);
-        if let Some((id, value)) = item.zip(value) {
-            let edit = ui.add_enabled_ui(enabled, |ui| {
+        let value = authored.map(|size| transform.dimensions(size)[axis]);
+        let locked = transform.locked(axis);
+        let side = 18. * scale;
+        let tip = if locked {
+            tr!("arrange-axis-unlock", axis = name)
+        } else {
+            tr!("arrange-axis-lock", axis = name)
+        };
+        let lock = ui.add_enabled_ui(value.is_some() && enabled, |ui| {
+            widgets::icon_toggle_sized(ui, p, if locked { "lock-filled" } else { "lock-open" }, &tip, locked, side)
+        });
+        if lock.inner
+            && let Some(value) = value
+        {
+            transform.toggle_lock(axis, value);
+            changed = Some(axis);
+        }
+        let space = (width - label.rect.width() - side - 2. * ui.spacing().item_spacing.x).max(1.);
+        let field_width = if stacked { space.min(precision::width(ui)) } else { space };
+        if stacked && space - field_width > ui.spacing().item_spacing.x {
+            ui.add_space(space - field_width - ui.spacing().item_spacing.x);
+        }
+        if let Some(value) = value {
+            let field = ui.add_enabled_ui(enabled && !transform.locked(axis), |ui| {
                 precision::field_sized(
                     ui,
-                    field_space,
+                    field_width,
                     f64::from(value),
                     Unit::Dimension,
                     f64::from(limits.min)..=f64::from(limits.max),
                     precision::Caption::Label(label.id),
                 )
             });
-            if !enabled {
-                edit.response.on_hover_text(scale_help);
-            }
-            if let Some(n) = edit.inner {
-                engine.set_axis_metres(id, axis, n as f32);
-                engine.show_panel_guide(Guide::Dimension(axis));
+            field.response.on_disabled_hover_text(if locked { &tip } else { scale_help });
+            if let Some(n) = field.inner {
+                transform.set_axis(axis, n as f32);
+                changed = Some(axis);
             }
         } else {
             ui.add_sized(
-                [field_space, 22. * scale],
+                [field_width, 22. * scale],
                 egui::Label::new(egui::RichText::new("—").weak()).truncate(),
             )
             .on_hover_text(scale_help);
         }
     };
-    // Fixed breakpoint depends on the floater width and fonts, never the asset's dimensions.
-    let width = ui.available_width();
-    if width >= 270. * scale {
+    if !stacked {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             let width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
             for axis in 0..3 {
-                ui.push_id(("placer-axis", axis), |ui| cells(ui, axis, width));
+                ui.push_id(("placer-axis", axis), |ui| cell(ui, axis, width));
             }
         });
     } else {
         for axis in 0..3 {
             ui.horizontal(|ui| {
-                let label = ["X", "Y", "Z"][axis];
-                let space = (ui.available_width() - precision::width(ui) - 20. * scale).max(0.);
-                ui.add_space(space);
-                ui.push_id(("placer-axis", label), |ui| cells(ui, axis, precision::width(ui) + 15. * scale));
+                ui.push_id(("placer-axis", axis), |ui| cell(ui, axis, width));
             });
         }
     }
+    changed
 }
 
 /// Keep the number column stationary as the current asset or scale permission changes.
@@ -1354,12 +1477,12 @@ mod tests {
 
     #[test]
     fn placement_range_stays_inline_and_parcel_feedback_uses_a_single_fixed_footer() {
-        use super::{BuildRight, ObjectPlacer, parcel_footer, random_scale_row};
+        use super::{BuildRight, LayoutTransform, parcel_footer, random_scale_row};
         use egui::{Rect, Shape};
 
         let palette = crate::theme::Theme::default().palette();
         let ctx = egui::Context::default();
-        let mut engine = ObjectPlacer::default();
+        let mut engine = LayoutTransform::default();
         engine.min_scale_percent = 999;
         engine.max_scale_percent = 1000;
         let tally = ("340 (+13)".to_owned(), "353 / 800".to_owned());

@@ -169,7 +169,7 @@ impl Snapshot {
             turn: Quat::IDENTITY,
             support: self.support,
             size: ORIGINAL,
-            axes: AxisEdits(self.dimensions.to_array().map(|size| Some((size, ORIGINAL)))),
+            axes: AxisEdits::exact(self.dimensions),
         }
     }
 }

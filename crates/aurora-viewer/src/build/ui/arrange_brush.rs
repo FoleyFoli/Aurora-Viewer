@@ -15,22 +15,12 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
         }
         return;
     }
-    let erasing = tool.arrange_brush.erasing;
-    if tool.draft_book.is_some() {
-        let mut action = usize::from(erasing);
-        if widgets::segmented(
-            ui,
-            p,
-            &mut action,
-            &[(tr!("arrange-brush-paint"), true), (tr!("arrange-brush-erase"), true)],
-        ) {
-            tool.toggle_brush_eraser();
-        }
-    }
-    let erasing = tool.arrange_brush.erasing;
     ui.horizontal_wrapped(|ui| {
         let mode = &mut tool.object_placer.mode;
-        widgets::radio_value(ui, p, mode, SurfaceMode::Scene, tr!("placer-scene"));
+        let mut source = if *mode == SurfaceMode::Stable { SurfaceMode::Scene } else { *mode };
+        if widgets::radio_value(ui, p, &mut source, SurfaceMode::Scene, tr!("placer-scene")).clicked() {
+            *mode = SurfaceMode::Scene;
+        }
         widgets::radio_value(ui, p, mode, SurfaceMode::Terrain, tr!("placer-terrain"));
     });
     ui.horizontal_wrapped(|ui| {
@@ -41,9 +31,7 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 .speed(0.05)
                 .suffix(" m"),
         );
-        if erasing {
-            return;
-        }
+
         ui.label(tr!("arrange-brush-spacing"));
         ui.add(
             egui::DragValue::new(&mut tool.arrange_brush.spacing)
@@ -52,25 +40,20 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 .suffix(" m"),
         );
     });
-    if erasing {
-        if tool.local_mode {
-            ui.weak(tr!("arrange-brush-erase-local"));
-        } else {
-            ui.colored_label(p.amber, tr!("arrange-brush-erase-live"));
-        }
-        if !tool.status.is_empty() {
-            ui.weak(&tool.status);
-        }
-        return;
+    if tool.object_placer.mode != SurfaceMode::Terrain {
+        widgets::checkbox(ui, p, &mut tool.arrange_brush.stable_ground, tr!("arrange-stable-ground"));
     }
+    widgets::checkbox(ui, p, &mut tool.arrange_brush.avoid_crowding, tr!("arrange-avoid-crowding"));
     ui.horizontal(|ui| {
         ui.label(tr!("arrange-brush-density"));
         ui.add(egui::DragValue::new(&mut tool.arrange_brush.density).range(1..=16));
     });
     ui.weak(if tool.object_placer.mode == SurfaceMode::Navmesh {
         tr!("arrange-batch-unavailable")
-    } else if tool.draft_book.is_some() || tool.local_mode {
-        tr!("arrange-draft-brush-hint")
+    } else if tool.local_mode {
+        tr!("arrange-brush-buttons")
+    } else if tool.draft_book.is_some() {
+        tr!("arrange-brush-live-buttons")
     } else {
         tr!("arrange-brush-hint")
     });

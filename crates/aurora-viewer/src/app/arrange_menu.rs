@@ -63,6 +63,15 @@ impl App {
                 }
             }
             if let Some(item) = scope.source
+                && local
+                && !live
+                && self.build.can_use_draft_source(&self.world, item)
+                && menu::item(ui, palette, "color-picker", tr!("arrange-use-selection"))
+            {
+                self.build.use_sample(&self.world, item);
+                return;
+            }
+            if let Some(item) = scope.source
                 && self.world.inventory.items.contains_key(&item)
                 && !self.world.rlva.has("showinv")
                 && menu::item(ui, palette, "folder-open-filled", tr!("arrange-menu-original"))

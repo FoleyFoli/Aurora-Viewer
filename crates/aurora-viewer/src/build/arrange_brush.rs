@@ -14,6 +14,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod adjust;
+mod crowding;
+
 pub(super) const LIMIT: usize = 32;
 
 pub(super) struct Brush {
@@ -24,15 +27,32 @@ pub(super) struct Brush {
     pub(super) radius: f32,
     pub(super) spacing: f32,
     pub(super) density: u32,
+    pub(super) avoid_crowding: bool,
+    pub(super) stable_ground: bool,
+    pub(super) height: f32,
+    pub(super) transform: super::object_placer::LayoutTransform,
+    adjustment: Option<adjust::Adjustment>,
+    crowding: crowding::Crowding,
     pub(super) dots: Vec<Vec3>,
     cursor: Option<SurfaceHit>,
     last: Option<Vec3>,
-    drawing: bool,
+    pub(super) drawing: bool,
     seed: u64,
     group: Uuid,
     painted: usize,
     pub(in crate::build) pending_finalize: Vec<Uuid>,
-    hover: Option<(Vec3, Vec3, u64, f32, f32, u32, super::object_placer::LayoutInputs)>,
+    hover: Option<(
+        Vec3,
+        Vec3,
+        u64,
+        f32,
+        f32,
+        u32,
+        f32,
+        bool,
+        SurfaceMode,
+        super::object_placer::LayoutInputs,
+    )>,
     surfaces: GroupSurfaces,
     excluded: HashSet<usize>,
     region: Option<u64>,
@@ -94,6 +114,12 @@ impl Default for Brush {
             radius: 3.,
             spacing: 1.5,
             density: 4,
+            avoid_crowding: true,
+            stable_ground: true,
+            height: 0.,
+            transform: Default::default(),
+            adjustment: None,
+            crowding: Default::default(),
             dots: Vec::new(),
             cursor: None,
             last: None,
@@ -121,6 +147,8 @@ impl Brush {
         self.dots.clear();
         self.seen.clear();
         self.removals.clear();
+        self.adjustment = None;
+        self.erasing = false;
         self.group = Uuid::nil();
         self.painted = 0;
         self.pending_finalize.clear();
@@ -173,17 +201,39 @@ impl BuildTool {
         }
         self.arrange_ready(world);
         self.arrange_brush.enabled = on;
-        self.arrange_brush.erasing = on && self.object_placer.sources.current_item(world).is_none() && self.draft_book.is_some();
+        self.arrange_brush.erasing = false;
     }
 
-    pub(crate) fn toggle_brush_eraser(&mut self) -> bool {
-        if !self.brush_enabled() || self.draft_book.is_none() {
+    pub(crate) fn begin_brush_erase(&mut self) -> bool {
+        if !self.brush_enabled()
+            || self.arrange_sample_busy()
+            || self.arrange_brush.drawing
+            || self.arrange_brush.adjustment.is_some()
+            || self.draft_book.is_none()
+        {
             return false;
         }
-        self.arrange_brush.clear();
-        self.arrange_brush.erasing = !self.arrange_brush.erasing;
         self.clear_draft_aims();
+        self.arrange_brush.erasing = true;
         true
+    }
+
+    pub(crate) fn end_brush_erase(&mut self) {
+        if self.arrange_brush.erasing {
+            self.brush_blocked();
+            self.arrange_brush.erasing = false;
+        }
+    }
+    pub(crate) fn brush_erase_press(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, cursor: (f32, f32)) {
+        if self.begin_brush_erase() {
+            self.brush_point(world, settings, scene, cursor, true);
+        }
+    }
+
+    pub(crate) fn brush_erase_last_point(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, cursor: (f32, f32)) {
+        if self.brush_enabled() && self.arrange_brush.erasing && self.arrange_brush.drawing {
+            self.brush_point(world, settings, scene, cursor, false);
+        }
     }
 
     pub(super) fn cancel_arrange_brush(&mut self) {
@@ -207,6 +257,7 @@ impl BuildTool {
             self.clear_draft_aims();
         }
         self.arrange_brush.cursor = None;
+        self.arrange_brush.erasing = false;
         self.arrange_brush.drawing = false;
         self.arrange_brush.last = None;
     }
@@ -214,26 +265,28 @@ impl BuildTool {
     pub(super) fn brush_point(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: (f32, f32), down: bool) {
         let ray = self.placement_aim_ray(cursor);
         let far = s.select_limit().map_or(512., |limit| ray.0.distance(world.agent.position) + limit);
-        let mode = self.object_placer.mode;
+        let mode = match self.object_placer.mode {
+            SurfaceMode::Scene | SurfaceMode::Stable if self.arrange_brush.stable_ground => SurfaceMode::Stable,
+            SurfaceMode::Stable => SurfaceMode::Scene,
+            mode => mode,
+        };
         let drafts = self.draft_inventory_input();
+        let has_source = self.object_placer.sources.current_item(world).is_some();
         let sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
         let brush = &mut self.arrange_brush;
         brush.surfaces.sample_root = sample_root;
         if brush.mode.is_some_and(|m| m != mode) {
             brush.clear();
         }
-        if mode == SurfaceMode::Navmesh
-            || world.rlva_drops_picks()
-            || world.rlva.has("showinv")
-            || (!brush.erasing && self.object_placer.sources.current_item(world).is_none())
-        {
+        if mode == SurfaceMode::Navmesh || world.rlva_drops_picks() || world.rlva.has("showinv") {
             self.brush_blocked();
             return;
         }
-        brush.cursor = brush
-            .surfaces
-            .aim(world, scene, ray, far, mode, &brush.excluded)
-            .filter(|h| world.rlva_can_place_at(h.point) && s.select_limit().is_none_or(|d| h.point.distance(world.agent.position) <= d));
+        brush.cursor = brush.anchor().or_else(|| {
+            brush.surfaces.aim(world, scene, ray, far, mode, &brush.excluded).filter(|h| {
+                world.rlva_can_place_at(h.point) && s.select_limit().is_none_or(|d| h.point.distance(world.agent.position) <= d)
+            })
+        });
         let Some(hit) = brush.cursor else {
             brush.last = None;
             brush.hover = None;
@@ -242,6 +295,10 @@ impl BuildTool {
         };
         if brush.erasing {
             self.erase_brush_point(world, s, scene, hit, down);
+            return;
+        }
+        if !has_source {
+            self.clear_draft_aims();
             return;
         }
         if drafts {
@@ -389,7 +446,6 @@ impl BuildTool {
         if self.local_mode
             || !self.open
             || self.tool != super::Tool::ObjectPlacer
-            || !self.arrange_brush.erasing
             || !self.brush_enabled()
             || !self.draft_context_matches(world)
             || world.rlva_drops_picks()
@@ -458,6 +514,13 @@ impl BuildTool {
         }
         let brush = &mut self.arrange_brush;
         let stamp_step = brush.spacing.max(0.15);
+        if brush.avoid_crowding
+            && brush
+                .crowding
+                .sync(world, scene, self.draft_book.as_ref().unwrap(), brush.spacing, down)
+        {
+            brush.hover = None;
+        }
         if down {
             brush.group = Uuid::new_v4();
             brush.painted = 0;
@@ -488,7 +551,10 @@ impl BuildTool {
                 brush.radius,
                 brush.spacing,
                 brush.density,
-                self.object_placer.layout_inputs(world, scene),
+                brush.height,
+                brush.avoid_crowding,
+                mode,
+                self.object_placer.layout_inputs(world, scene, brush.transform),
             );
             if brush.hover == Some(key) {
                 return;
@@ -529,11 +595,31 @@ impl BuildTool {
         let group = brush.group;
         let start = brush.painted;
         let drawing = brush.drawing;
-        let entries = self.draft_at_hits(world, scene, &hits, draw_seed, start, None, false);
+        let height = brush.height;
+        let follow = self.object_placer.follow_slope;
+        let shifted: Vec<_> = hits
+            .iter()
+            .map(|h| SurfaceHit {
+                point: h.point + if follow { h.normal.normalize_or(Vec3::Z) } else { Vec3::Z } * height,
+                ..*h
+            })
+            .collect();
+        let mut entries = self.draft_at_hits(world, scene, &shifted, draw_seed, start, None, false);
+        let b = &self.arrange_brush;
+        let mut added = Vec::new();
+        if b.avoid_crowding {
+            entries.retain(|e| b.crowding.permit(world, scene, e));
+            if drawing {
+                added = crowding::Crowding::positions(world, scene, &entries);
+            }
+        }
         let count = entries.len();
         self.set_draft_aims(world, entries);
         if drawing && self.save_draft_aims(world, Some(group)) {
             let b = &mut self.arrange_brush;
+            if b.avoid_crowding {
+                b.crowding.extend(self.draft_book.as_ref().unwrap(), &added);
+            }
             b.seed = scatter_seed;
             b.painted += count;
             b.dots.extend(hits.into_iter().map(|h| h.point));
@@ -557,6 +643,7 @@ impl BuildTool {
                 last = next;
             }
         }
+        b.draw_adjustment(p, self.object_placer.follow_slope);
         if self.draft_inventory_input() {
             return;
         }

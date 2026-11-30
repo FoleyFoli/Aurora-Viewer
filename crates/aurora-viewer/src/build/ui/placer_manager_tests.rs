@@ -41,9 +41,9 @@ impl Manager {
                     self.tool.object_placer.sources.refresh(&mut self.inv);
                     let s = &mut self.tool.object_placer.sources;
                     s.apply_filter(s.candidates.clone());
-                    inline_objects(ui, &p, &mut self.tool, &mut self.inv);
+                    inline_objects(ui, &p, &mut self.tool, &mut self.inv, None);
                 } else {
-                    picker(ui, &p, &mut self.tool, &mut self.inv);
+                    picker(ui, &p, &mut self.tool, &mut self.inv, None);
                 }
             },
         );

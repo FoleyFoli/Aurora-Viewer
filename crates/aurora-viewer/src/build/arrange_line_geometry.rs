@@ -50,7 +50,7 @@ pub(super) fn legacy_polyline(points: &[Vec3], smooth: bool) -> Vec<Vec3> {
 
 /// Circular-arc cubic stretched along its two guide legs. A right angle
 /// produces a quarter ellipse; an exact reversal collapses both end handles.
-fn basic_controls(start: Vec3, guide: Vec3, end: Vec3) -> [Vec3; 4] {
+pub(super) fn basic_controls(start: Vec3, guide: Vec3, end: Vec3) -> [Vec3; 4] {
     let incoming = guide - start;
     let outgoing = end - guide;
     let dot = incoming.normalize_or_zero().dot(outgoing.normalize_or_zero()).clamp(-1., 1.);
@@ -107,12 +107,25 @@ impl Path {
         self.cubic([mid, bcd, cd, d], depth + 1);
     }
 
+    #[cfg(test)]
     pub fn new(mode: LineMode, controls: &[Vec3], smooth: bool) -> Self {
+        Self::with_prefix(mode, controls, smooth, 0)
+    }
+
+    /// A chain can finish its last span with a different construction method.
+    /// Earlier continuous spans share their endpoints with the next span.
+    pub fn with_prefix(mode: LineMode, controls: &[Vec3], smooth: bool, leading_spans: u8) -> Self {
         let Some(first) = controls.first() else { return Self::default() };
         let mut path = Self {
             points: vec![*first],
             directions: vec![],
         };
+        let mut controls = controls;
+        for _ in 0..leading_spans {
+            let Some(span) = controls.get(..3) else { return path };
+            path.segment(span);
+            controls = &controls[2..];
+        }
         match mode {
             LineMode::Legacy => {
                 let poly = legacy_polyline(controls, smooth);
@@ -166,6 +179,7 @@ impl Path {
     }
 }
 
+#[cfg(test)]
 pub(super) fn polyline_for(mode: LineMode, controls: &[Vec3], legacy_smooth: bool) -> Vec<Vec3> {
     Path::new(mode, controls, legacy_smooth).points
 }

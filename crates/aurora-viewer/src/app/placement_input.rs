@@ -13,6 +13,7 @@ pub(super) struct PlacementInput {
     offset_key: Option<KeyCode>,
     brush_right_down: bool,
     group_edit: bool,
+    brush_edit: bool,
     /// The scale chord began in the world before the simulator supplied the copy.
     scale_pending: bool,
     wait_for_neutral: bool,
@@ -139,6 +140,7 @@ impl App {
             && !self.ui_takes_pointer()
             && !self.cursor_hold.hidden()
             && !self.left_down
+            && !self.placement_input.brush_right_down
             && !self.right_drag
             && self.mouse_mode == MouseMode::None
             && !self.numeric_drag.active()
@@ -148,6 +150,10 @@ impl App {
     }
 
     fn start_placement_adjustment(&mut self, mode: PlacementAdjustment) -> bool {
+        if self.build.brush_enabled() && !self.build.arrange_sample_busy() {
+            self.placement_input.brush_edit = self.build.begin_brush_adjustment(mode);
+            return self.placement_input.brush_edit;
+        }
         if self.build.arrange_selecting()
             || self.build.arrange_sample_busy()
             || (!self.build.placement_group.enabled && !(self.build.arrange_placing() || self.build.has_direct_draft()))
@@ -163,7 +169,9 @@ impl App {
     }
 
     fn finish_placement_adjustment(&mut self, cancel: bool) {
-        if self.placement_input.group_edit {
+        if self.placement_input.brush_edit {
+            self.build.finish_brush_adjustment(cancel);
+        } else if self.placement_input.group_edit {
             self.build.group_finish_adjustment(cancel);
         } else {
             self.build.object_placer.finish_adjustment(cancel);
@@ -174,7 +182,9 @@ impl App {
         if self.placement_input.mode.take().is_none() {
             return;
         }
-        let contact = if self.placement_input.group_edit {
+        let contact = if self.placement_input.brush_edit {
+            self.build.brush_adjusting_at()
+        } else if self.placement_input.group_edit {
             self.build.placement_aim.contact
         } else {
             self.build.object_placer.adjustment_contact()
@@ -187,6 +197,7 @@ impl App {
         }
         self.finish_placement_adjustment(cancel);
         self.placement_input.group_edit = false;
+        self.placement_input.brush_edit = false;
         self.build.set_selection_offset_key(false);
         self.placement_input.offset_key = None;
         self.placement_input.wait_for_neutral = self.ctrl || self.shift;
@@ -239,7 +250,8 @@ impl App {
         // Keep the pointer free for Shift-clicking a saved line. A Shift
         // gesture elsewhere still adjusts the active placement as before.
         if self.build.arrange_selecting()
-            || (self.shift
+            || (!self.build.brush_enabled()
+                && self.shift
                 && self
                     .build
                     .arrange_over_line_member(&self.world, &self.settings.build, &self.scene, self.cursor_pos))
@@ -269,7 +281,7 @@ impl App {
             self.placement_input.last_hidden = None;
             self.hold_drag_cursor(self.cursor_pos);
             self.egui_ctx.request_repaint();
-        } else if mode == PlacementAdjustment::Scale && !self.build.placement_group.enabled {
+        } else if mode == PlacementAdjustment::Scale && !self.build.placement_group.enabled && !self.build.brush_enabled() {
             self.placement_input.scale_pending = true;
         }
     }
@@ -299,7 +311,9 @@ impl App {
         if dx != 0.0 || dy != 0.0 {
             let ppp = self.egui_ctx.pixels_per_point().max(0.1);
             let (dx, dy) = (dx as f32 / ppp, dy as f32 / ppp);
-            if self.placement_input.group_edit {
+            if self.placement_input.brush_edit {
+                self.build.brush_adjust_by(dx, dy);
+            } else if self.placement_input.group_edit {
                 self.build.group_adjust_by(mode, dx, dy);
             } else {
                 self.build.object_placer.adjust_by(&self.world, mode, dx, dy);
@@ -309,11 +323,34 @@ impl App {
         true
     }
 
-    /// A brush toggle owns its release even if the pointer crosses the panel
+    /// Sample both ends of a plain viewport click. The native RMB recognizer
+    /// still owns camera drags, and HUDs and menus retain their own clicks.
+    pub(super) fn line_back_target(&self, over_ui: bool) -> bool {
+        !over_ui
+            && self.build.arrange_line.as_ref().is_some_and(|line| line.can_back_out())
+            && !self.placement_pointer_blocked()
+            && self.placement_world_active()
+            && !self.placer_camera_owns_pointer()
+            && !self.left_down
+            && !self.ctrl
+            && !self.shift
+            && !self.super_held
+            && !(self.huds_shown() && self.scene.hud_edit_pick(&self.world, self.cursor_pos).is_some())
+    }
+
+    /// A brush erase stroke owns its release even if the pointer crosses the panel
     /// or a modifier changes in the meantime.
     pub(super) fn brush_right_button(&mut self, pressed: bool, over_ui: bool) -> bool {
         if !pressed {
-            return std::mem::take(&mut self.placement_input.brush_right_down);
+            let held = std::mem::take(&mut self.placement_input.brush_right_down);
+            if held {
+                if !over_ui && self.placement_world_active() && !self.placer_camera_owns_pointer() && !self.placement_pointer_blocked() {
+                    self.build
+                        .brush_erase_last_point(&self.world, &self.settings.build, &self.scene, self.cursor_pos);
+                }
+                self.build.end_brush_erase();
+            }
+            return held;
         }
         if self.placement_input.brush_right_down {
             return true;
@@ -328,11 +365,13 @@ impl App {
             && !self.ctrl
             && !self.shift
             && !self.super_held
-            && !self.left_down
             && !(self.huds_shown() && self.scene.hud_click_pick(&self.world, self.cursor_pos).is_some())
-            && self.build.toggle_brush_eraser()
         {
             self.placement_input.brush_right_down = true;
+            if !self.left_down {
+                self.build
+                    .brush_erase_press(&self.world, &self.settings.build, &self.scene, self.cursor_pos);
+            }
             self.egui_ctx.request_repaint();
             return true;
         }
@@ -368,6 +407,7 @@ impl App {
         }
         if !outside
             && self.placement_input.mode.is_some()
+            && !self.placement_input.brush_edit
             && matches!(
                 event,
                 WindowEvent::MouseInput {
@@ -380,6 +420,18 @@ impl App {
             // RMB takes over from a precision drag just as Alt camera does.
             // Deliver its press and release as one normal camera gesture.
             self.end_placement_gesture(false, false);
+        }
+        if self.placement_input.brush_right_down
+            && !self.left_down
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    button: winit::event::MouseButton::Left,
+                    ..
+                }
+            )
+        {
+            return true;
         }
         if outside || self.exit_prompt.open {
             return false;
@@ -420,7 +472,11 @@ impl App {
                     }
                     if code == KeyCode::Escape {
                         self.placement_input.ate_escape = true;
+                        let brush = self.placement_input.brush_edit;
                         self.end_placement_gesture(true, false);
+                        if brush {
+                            return true;
+                        }
                         if self.build.local_mode {
                             self.build.enter_arrange_select(&self.world);
                         } else {
@@ -493,6 +549,7 @@ impl App {
     }
 
     pub(super) fn blur_placement_input(&mut self) {
+        self.build.end_brush_erase();
         self.end_placement_gesture(true, true);
         self.placement_input = PlacementInput::default();
         self.build.placement_aim = Default::default();
@@ -519,7 +576,9 @@ impl App {
             }
         }
         if self.placement_input.mode.is_some() {
-            let adjusting = if self.placement_input.group_edit {
+            let adjusting = if self.placement_input.brush_edit {
+                self.build.brush_enabled() && self.build.brush_adjusting_at().is_some()
+            } else if self.placement_input.group_edit {
                 self.build.placement_group.enabled && self.build.group_adjusting()
             } else {
                 !self.build.placement_group.enabled && self.build.object_placer.adjusting()

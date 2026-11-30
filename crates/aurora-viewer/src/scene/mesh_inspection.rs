@@ -14,11 +14,14 @@ pub(super) struct LodReset {
 pub(super) fn effective_lod(
     overrides: &HashMap<ObjKey, u8>,
     resets: &HashMap<ObjKey, LodReset>,
+    arrange_detail: &HashSet<Uuid>,
     object: &Object,
     hud: bool,
     automatic: u8,
 ) -> u8 {
-    if object.visual_volume().is_mesh() && resets.get(&object.key).is_some_and(|reset| reset.id == object.full_id) {
+    if (!arrange_detail.is_empty() && arrange_detail.contains(&object.full_id))
+        || object.visual_volume().is_mesh() && resets.get(&object.key).is_some_and(|reset| reset.id == object.full_id)
+    {
         3
     } else {
         display_lod(overrides, object, hud, automatic)
@@ -360,6 +363,7 @@ mod tests {
             effective_lod(
                 &scene.mesh_lod_overrides,
                 &scene.mesh_lod_resets,
+                &scene.arrange_detail,
                 world.objects.get(idx).unwrap(),
                 false,
                 1
@@ -383,6 +387,7 @@ mod tests {
             effective_lod(
                 &scene.mesh_lod_overrides,
                 &scene.mesh_lod_resets,
+                &scene.arrange_detail,
                 world.objects.get(idx).unwrap(),
                 false,
                 1
@@ -407,6 +412,7 @@ mod tests {
             effective_lod(
                 &scene.mesh_lod_overrides,
                 &scene.mesh_lod_resets,
+                &scene.arrange_detail,
                 world.objects.get(idx).unwrap(),
                 false,
                 1

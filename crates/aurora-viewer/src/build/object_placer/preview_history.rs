@@ -7,6 +7,7 @@ use std::time::Instant;
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct State {
     pub(super) edits: PreviewEdits,
+    pub(super) locked_axes: [Option<f32>; 3],
     pub(super) offset: f32,
 }
 
@@ -66,6 +67,7 @@ impl ObjectPlacer {
         let v = self.variation.as_ref()?;
         Some(State {
             edits: v.edits,
+            locked_axes: self.locked_axes,
             offset: self.offsets.get(v.item),
         })
     }
@@ -115,6 +117,7 @@ impl ObjectPlacer {
             return false;
         };
         v.edits = state.edits;
+        self.locked_axes = state.locked_axes;
         if self.offsets.get(v.item) != state.offset {
             self.offsets.set(v.item, state.offset);
             self.offsets.flush();
@@ -131,6 +134,7 @@ mod tests {
     fn state(offset: f32) -> State {
         State {
             edits: Default::default(),
+            locked_axes: Default::default(),
             offset,
         }
     }
@@ -193,11 +197,11 @@ mod tests {
         assert_eq!(p.current_offset(item), 0.);
         assert_eq!(p.current_heading(), 0.);
         assert_eq!(p.current_scale_percent(), 100);
-        assert!(p.variation.as_ref().unwrap().edits.axes.0[0].is_none());
+        assert!(p.variation.as_ref().unwrap().edits.axes.dimensions_at_percent[0].is_none());
         assert!(p.undo_preview_edit(true));
         assert_eq!(p.current_offset(item), -0.12);
         assert_eq!(p.current_heading(), 23.);
-        assert_eq!(p.variation.as_ref().unwrap().edits.axes.0[0], Some((12., 130)));
+        assert_eq!(p.variation.as_ref().unwrap().edits.axes.dimensions_at_percent[0], Some((12., 130)));
         p.sample_angle(uuid::Uuid::new_v4());
         assert!(!p.undo_preview_edit(false), "preview undo stays with the original variation");
     }

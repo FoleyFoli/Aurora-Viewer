@@ -2,6 +2,7 @@
 //! cursor on every frame. A bounded stream of independent bridge samples
 //! confirms which candidate belongs to the region's baked navigation mesh.
 use super::BuildTool;
+use crate::scene::picking::SupportPick;
 use crate::{scene::Scene, world::World};
 use aurora_net::{ParcelInfo, RegionHandle, build::BuildCmd};
 use glam::Vec3;
@@ -19,6 +20,20 @@ pub enum SurfaceMode {
     #[default]
     Scene,
     Terrain,
+    Stable,
+}
+
+impl SurfaceMode {
+    pub(super) fn scene(self) -> bool {
+        matches!(self, Self::Scene | Self::Stable)
+    }
+    fn pick_policy(self) -> SupportPick {
+        if self == Self::Stable {
+            SupportPick::Stable
+        } else {
+            SupportPick::Exact
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,7 +54,7 @@ const NAV_HISTORY: usize = 32;
 const NAV_TTL: Duration = Duration::from_secs(5);
 const NAV_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn terrain(world: &World, at: Vec3) -> Option<SurfaceHit> {
+pub(super) fn terrain(world: &World, at: Vec3) -> Option<SurfaceHit> {
     let (region, off) = BuildTool::region_at(world, at)?;
     let map = &world.regions.get(&region)?.heightmap;
     if map.size_x < 2 || map.size_y < 2 {
@@ -121,12 +136,12 @@ impl GroupSurfaces {
         let ray = (ray.0, ray.1.try_normalize()?);
         let mut nearest = far.min(512.);
         let mut front = None;
-        if mode == SurfaceMode::Scene {
+        if mode.scene() {
             scene.placer_faces_excluding(
                 world,
                 ray,
                 nearest,
-                false,
+                mode.pick_policy(),
                 &mut self.candidates,
                 |idx| excluded.contains(&idx) || self.sample_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
                 &mut self.masks,
@@ -159,7 +174,7 @@ impl GroupSurfaces {
         if mode == SurfaceMode::Terrain {
             return ground;
         }
-        if mode != SurfaceMode::Scene {
+        if !mode.scene() {
             return None;
         }
         // Choose the level nearest the predicted feet. A ceiling above an
@@ -173,7 +188,7 @@ impl GroupSurfaces {
                 world,
                 (top, Vec3::NEG_Z),
                 512.,
-                false,
+                mode.pick_policy(),
                 &mut self.candidates,
                 |idx| excluded.contains(&idx) || self.sample_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
                 &mut self.masks,
@@ -216,7 +231,7 @@ fn layers(
     far: f32,
     candidates: &mut Vec<usize>,
     hits: &mut Vec<SurfaceHit>,
-    stacked: bool,
+    mode: SurfaceMode,
     excluded_root: Option<usize>,
     masks: &mut crate::scene::picking::PlacementMasks,
 ) {
@@ -226,20 +241,29 @@ fn layers(
     // the asset it is already moving.
     let mut nearest = far;
     let mut anchor = None;
-    scene.placer_faces(world, ray, far, false, candidates, excluded_root, masks, |idx, t, normal| {
-        if t < nearest || (t == nearest && anchor.is_none_or(|hit: SurfaceHit| Some(idx) < hit.target)) {
-            nearest = t;
-            anchor = Some(SurfaceHit {
-                point: ray.0 + ray.1 * t,
-                normal,
-                target: Some(idx),
-            });
-        }
-    });
+    scene.placer_faces_excluding(
+        world,
+        ray,
+        far,
+        mode.pick_policy(),
+        candidates,
+        |idx| excluded_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
+        masks,
+        |idx, t, normal| {
+            if t < nearest || (t == nearest && anchor.is_none_or(|hit: SurfaceHit| Some(idx) < hit.target)) {
+                nearest = t;
+                anchor = Some(SurfaceHit {
+                    point: ray.0 + ray.1 * t,
+                    normal,
+                    target: Some(idx),
+                });
+            }
+        },
+    );
     let Some(aimed) = ground_ray(world, ray, nearest).or(anchor) else {
         return;
     };
-    if !stacked {
+    if mode != SurfaceMode::Navmesh {
         hits.push(aimed);
         return;
     }
@@ -249,7 +273,7 @@ fn layers(
         world,
         (start, Vec3::NEG_Z),
         LAYER_RANGE * 2.,
-        stacked,
+        true,
         candidates,
         excluded_root,
         masks,
@@ -480,7 +504,7 @@ impl ParcelBudget {
             far,
             candidates,
             &mut self.probe_layers,
-            mode == SurfaceMode::Navmesh,
+            mode,
             excluded_root.and_then(|id| world.objects.index_of_uuid(&id)),
             &mut self.placement_masks,
         );
@@ -488,7 +512,7 @@ impl ParcelBudget {
             self.leave_surface();
             return None;
         };
-        if mode == SurfaceMode::Scene {
+        if mode.scene() {
             return Some(highest);
         }
         let (region, origin) = BuildTool::region_at(world, highest.point)?;

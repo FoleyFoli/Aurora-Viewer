@@ -109,6 +109,7 @@ pub struct ObjectFacts {
     /// RLVa `@showinv`: "Show in inventory" is greyed out
     /// (enable_object_show_original, llviewermenu.cpp).
     pub inventory_hidden: bool,
+    pub(crate) arrange_source: bool,
     pub local_hud_scale: Option<f32>,
     pub saved_hud_scale: bool,
     pub hud_move_locked: bool,
@@ -323,6 +324,7 @@ pub enum CtxAction {
     /// Reopen this menu in the shared arrangement editor.
     CustomizeMenu(Box<ContextMenu>),
     ArrangeStartHere(Vec3, aurora_net::RegionHandle),
+    ArrangeUseSource(Uuid),
     SitAt(Vec3),
     SitStand,
     LookAtAvatar(Uuid),

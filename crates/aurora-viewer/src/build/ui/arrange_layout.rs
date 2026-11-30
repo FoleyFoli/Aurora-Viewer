@@ -56,7 +56,7 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
             tool.enter_arrange_select(world);
             return;
         }
-        let editing_line = tool.arrange_selecting() && tool.active_line_id().is_some();
+        let selected_line = tool.arrange_selecting().then(|| tool.active_line_id()).flatten();
         tool.leave_arrange_select();
         if tool.draft_inventory_input() && tool.arrange_placing() {
             tool.arrange_ready(world);
@@ -68,55 +68,82 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
             tool.set_brush_enabled(world, false);
         }
         match chosen {
-            2 if !editing_line => tool.begin_arrange_line(world),
+            2 => match selected_line {
+                Some(id) => tool.set_line_tool_selection(Some(id)),
+                None => tool.begin_arrange_line(world),
+            },
             3 => tool.set_brush_enabled(world, true),
             _ => {}
         }
     }
 }
 
-fn mode_picker(ui: &mut egui::Ui, tool: &mut BuildTool, world: &World, inventory: bool) {
+fn mode_picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, inventory: bool) {
     let current = tool.arrange_line.as_ref().unwrap().mode;
-    ui.add_enabled_ui(inventory, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (mode, name) in [
-                (LineMode::Straight, tr!("arrange-line-straight")),
-                (LineMode::Curve, tr!("arrange-line-curve")),
-                (LineMode::Complex, tr!("arrange-line-complex")),
-                (LineMode::Continuous, tr!("arrange-line-continuous")),
-            ] {
-                if ui
-                    .selectable_label(current == mode, name)
-                    .on_hover_ui(|ui| {
-                        ui.label(tr!("arrange-line-mode-help"));
-                        ui.label(tr!("arrange-line-camera-hint"));
-                    })
-                    .clicked()
-                    && current != mode
-                {
-                    tool.set_line_mode(world, mode);
-                }
+    ui.horizontal_wrapped(|ui| {
+        for (mode, name) in [
+            (LineMode::Straight, tr!("arrange-line-straight")),
+            (LineMode::Curve, tr!("arrange-line-curve")),
+            (LineMode::Complex, tr!("arrange-line-complex")),
+            (LineMode::Continuous, tr!("arrange-line-continuous")),
+        ] {
+            if ui
+                .add_enabled(inventory, egui::Button::selectable(current == mode, name))
+                .on_hover_ui(|ui| {
+                    ui.label(tr!("arrange-line-viewport-help"));
+                    ui.label(tr!("arrange-line-continue-shape-help"));
+                    ui.label(tr!("arrange-line-back-help"));
+                    ui.label(tr!("arrange-line-camera-hint"));
+                })
+                .clicked()
+                && current != mode
+            {
+                tool.set_line_mode(world, mode);
             }
+        }
+        let idle = tool
+            .arrange_line
+            .as_ref()
+            .is_some_and(|line| !line.drawing || line.points.is_empty());
+        let saved = tool.draft_book.as_ref().is_some_and(|book| book.lines().next().is_some());
+        let find = tr!("arrange-line-find");
+        let button = widgets::action_icon(ui, p, "dots-filled", find, saved && idle, egui::Vec2::splat(22.));
+        egui::Popup::menu(&button).show(|ui| {
+            ui.label(find);
+            let Some(book) = tool.draft_book.as_ref() else { return };
+            let mut lines: Vec<_> = book
+                .lines()
+                .map(|line| {
+                    (
+                        line.number,
+                        line.id,
+                        book.line_editable(line) && !line.members.iter().any(|id| tool.entry_queued_for_publish(*id)),
+                    )
+                })
+                .collect();
+            lines.sort_unstable();
+            let active = tool.active_line_id();
+            egui::ScrollArea::vertical().max_height(250.).show(ui, |ui| {
+                for (number, id, editable) in lines {
+                    if ui
+                        .add_enabled(
+                            editable,
+                            egui::Button::selectable(active == Some(id), tr!("arrange-line-number", number = number.to_string())),
+                        )
+                        .clicked()
+                    {
+                        tool.focus_line_from_tool(world, id, None);
+                        ui.close();
+                    }
+                }
+            });
         });
     });
 }
 
-fn pose_field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut f32, unit: Unit, range: std::ops::RangeInclusive<f64>) -> bool {
-    ui.horizontal(|ui| {
-        let r = ui.label(label).on_hover_text(hint);
-        if let Some(next) = precision::field(ui, (*value).into(), unit, range, r.id) {
-            *value = next as f32;
-            return true;
-        }
-        false
-    })
-    .inner
-}
-
 pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, scene: &Scene) {
-    tool.line_refresh(world, scene);
     let selection = tool.arrange_selecting();
-    if tool.draft_book.is_some() && tool.arrange_line.is_some() {
+    if !tool.local_mode && tool.draft_book.is_some() && tool.arrange_line.is_some() {
         let mut lines: Vec<_> = tool
             .draft_book
             .iter()
@@ -165,14 +192,14 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
                 tool.delete_saved_line(world);
             }
         });
-        if tool
-            .arrange_line
-            .as_ref()
-            .is_some_and(|d| !d.existing && (d.frozen || tool.active_line_publishing()))
-        {
-            ui.weak(tr!("arrange-line-publishing"));
-            return;
-        }
+    }
+    if tool
+        .arrange_line
+        .as_ref()
+        .is_some_and(|d| !d.existing && (d.frozen || tool.active_line_publishing()))
+    {
+        ui.weak(tr!("arrange-line-publishing"));
+        return;
     }
     let Some(line) = tool.arrange_line.as_ref() else { return };
     let mut source = usize::from(line.existing);
@@ -196,7 +223,7 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     let (mut smooth, existing, spacing) = (line.smooth, line.existing, line.spacing);
     let draft_input = tool.draft_inventory_input();
     if !selection && !existing && tool.local_mode {
-        mode_picker(ui, tool, world, inventory);
+        mode_picker(ui, p, tool, world, inventory);
     }
     let d = tool.arrange_line.as_mut().unwrap();
     if d.mode == LineMode::Legacy {
@@ -243,36 +270,6 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
                 tool.set_line_spacing(val as f32);
             }
         });
-        if draft_input {
-            let d = tool.arrange_line.as_mut().unwrap();
-            let yaw = pose_field(
-                ui,
-                tr!("arrange-line-yaw"),
-                tr!("arrange-line-yaw-help"),
-                &mut d.yaw_deg,
-                Unit::Degrees,
-                -180.0..=180.0,
-            );
-            let lateral = pose_field(
-                ui,
-                tr!("arrange-line-side"),
-                tr!("arrange-line-side-help"),
-                &mut d.lateral,
-                Unit::Metres,
-                -128.0..=128.0,
-            );
-            let height = pose_field(
-                ui,
-                tr!("arrange-line-height"),
-                tr!("arrange-line-height-help"),
-                &mut d.height,
-                Unit::Metres,
-                -128.0..=128.0,
-            );
-            if yaw || lateral || height {
-                tool.mark_line_dirty();
-            }
-        }
     }
     let mut mode = if existing {
         tool.placement_group_input.surface
@@ -284,9 +281,20 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         if existing {
             widgets::radio_value(ui, p, &mut mode, None, tr!("placer-group-free"));
         }
-        widgets::radio_value(ui, p, &mut mode, Some(SurfaceMode::Scene), tr!("placer-scene"));
+        let scene_mode = if mode == Some(SurfaceMode::Stable) {
+            SurfaceMode::Stable
+        } else {
+            SurfaceMode::Scene
+        };
+        widgets::radio_value(ui, p, &mut mode, Some(scene_mode), tr!("placer-scene"));
         widgets::radio_value(ui, p, &mut mode, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
     });
+    if mode.is_some_and(SurfaceMode::scene) {
+        let mut stable = mode == Some(SurfaceMode::Stable);
+        if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
+            mode = Some(if stable { SurfaceMode::Stable } else { SurfaceMode::Scene });
+        }
+    }
     if mode != prior {
         if existing {
             tool.placement_group_input.surface = mode;
@@ -336,6 +344,8 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     }
     let continuous = line.mode == LineMode::Continuous && line.drawing;
     let continuous_saved = tool.active_line_id().is_some();
+    let back = !selection && line.can_back_out();
+    let auto_finalize = tool.draft_session.finalize_after_edits;
     let edit = tool.local_mode && continuous_saved && !line.drawing;
     let show_apply = !edit && (existing || !tool.local_mode || line.mode == LineMode::Legacy || (!line.drawing && !continuous_saved));
     let valid = valid && (line.mode == LineMode::Legacy || !line.drawing || line.can_save_geometry());
@@ -350,7 +360,16 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         }
     }
     ui.horizontal_wrapped(|ui| {
-        if remove && ui.button(tr!("arrange-remove-point")).clicked() {
+        if back && !(continuous && continuous_saved && !auto_finalize) {
+            let label = if continuous {
+                tr!("arrange-line-stop-drawing")
+            } else {
+                tr!("arrange-line-undo-point")
+            };
+            if ui.button(label).on_hover_text(tr!("arrange-line-back-help")).clicked() {
+                tool.back_out_of_line(world);
+            }
+        } else if !back && remove && ui.button(tr!("arrange-remove-point")).clicked() {
             tool.delete_line_point();
         }
         let verb = if existing {
@@ -360,11 +379,7 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         } else {
             tr!("arrange-place-line")
         };
-        if continuous
-            && ui
-                .add_enabled(continuous_saved, egui::Button::new(tr!("arrange-line-finish-chain")))
-                .clicked()
-        {
+        if continuous && continuous_saved && ui.button(tr!("arrange-line-finish-chain")).clicked() {
             tool.finish_continuous_line(world);
         }
         if edit && ui.add_enabled(valid, egui::Button::new(tr!("arrange-line-finish-edit"))).clicked() {

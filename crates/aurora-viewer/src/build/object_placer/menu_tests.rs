@@ -176,3 +176,294 @@ fn arrange_native_live_menu_deletes_exact_captured_roots_and_rejects_a_changed_m
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(deleted, expected);
 }
+
+/// Dispatch through the build frame so repeat handling and egui ownership are exercised.
+fn press_arrange_key(tool: &mut BuildTool, world: &mut World, settings: &mut BuildSettings, key: egui::Key, repeat: bool) -> bool {
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        focused: true,
+        ..Default::default()
+    };
+    if repeat {
+        // egui derives repeat from the previous frame's physical key state.
+        let _ = ctx.run_ui(input.clone(), |_| {});
+    }
+    let mut consumed = false;
+    let _ = ctx.run_ui(input, |ui| {
+        crate::build::ui::shortcuts(ui.ctx(), tool, world, settings);
+        consumed = !ui.input(|i| i.key_pressed(key));
+    });
+    consumed
+}
+
+#[test]
+fn arrange_escape_cancels_then_yields_the_next_press_to_the_viewer_and_preserves_selection() {
+    use crate::keybinds::{Action, Input, KeyBindings};
+    use winit::keyboard::{Key as NativeKey, KeyCode, NamedKey};
+    let (mut h, mut scene, mut settings) = draft_gesture_fixture();
+    let at = (280., 330.);
+    click_line_guide(&mut h, &scene, &settings, at);
+    let native = NativeKey::Named(NamedKey::Escape);
+    let ctx = egui::Context::default();
+    assert!(crate::build::ui::native_shortcut_open(&ctx, &h.tool, &native, false));
+    assert!(press_arrange_key(
+        &mut h.tool,
+        &mut h.world,
+        &mut settings,
+        egui::Key::Escape,
+        false
+    ));
+    assert!(h.tool.arrange_selecting());
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    click_line_guide(&mut h, &scene, &settings, at);
+    let ids = h.tool.selected_draft_ids();
+    assert_eq!(ids.len(), 1);
+    assert!(!crate::build::ui::native_shortcut_open(&ctx, &h.tool, &native, false));
+    assert!(crate::build::ui::native_shortcut_open(&ctx, &h.tool, &native, true));
+    assert_eq!(
+        KeyBindings::default().triggered(&Input::key(KeyCode::Escape), Default::default()),
+        Some(Action::ResetCamera)
+    );
+    assert!(!press_arrange_key(
+        &mut h.tool,
+        &mut h.world,
+        &mut settings,
+        egui::Key::Escape,
+        false
+    ));
+    assert_eq!(h.tool.selected_draft_ids(), ids);
+    assert!(h.tool.open);
+
+    assert!(h.tool.arm_arrange_local_move());
+    assert!(crate::build::ui::native_shortcut_open(&ctx, &h.tool, &native, false));
+    assert!(press_arrange_key(
+        &mut h.tool,
+        &mut h.world,
+        &mut settings,
+        egui::Key::Escape,
+        false
+    ));
+    assert_eq!(h.tool.selected_draft_ids(), ids);
+    assert!(h.tool.arrange_escape_idle());
+}
+
+#[test]
+fn arrange_delete_distinguishes_saved_line_from_protected_handle_and_undo_restores_the_row() {
+    let (mut h, scene, mut s) = draft_gesture_fixture();
+    h.tool.begin_new_line(&h.world);
+    let start = (280., 300.);
+    let end = (410., 300.);
+    click_line_guide(&mut h, &scene, &s, start);
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points.len(), 1);
+    click_line_guide(&mut h, &scene, &s, end);
+    let id = last_saved_line(&h.tool);
+    let original = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    h.tool.select_saved_line(&h.world, id);
+    click_line_guide(&mut h, &scene, &s, start);
+    assert!(h.tool.arrange_line.as_ref().unwrap().selected.is_some());
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&original));
+    h.tool.select_saved_line(&h.world, id);
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, true);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&original));
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert!(book.line(id).is_none());
+    assert!(original.members.iter().all(|id| book.entry(*id).is_none()));
+    book.undo().unwrap();
+    assert_eq!(book.line(id), Some(&original));
+    assert!(original.members.iter().all(|id| book.entry(*id).is_some()));
+    assert!(!h.tool.draft_publishing());
+}
+
+#[test]
+fn arrange_delete_uses_selected_local_objects_and_ignores_the_hover_and_place_preview() {
+    let (mut h, mut scene, mut s) = draft_gesture_fixture();
+    let first = (280., 366.);
+    let second = (380., 305.);
+    for at in [first, second] {
+        click_line_guide(&mut h, &scene, &s, at);
+    }
+    let original = h.tool.draft_book.as_ref().unwrap().entries().to_vec();
+    assert_eq!(original.len(), 2);
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), original);
+    h.tool.enter_arrange_select(&h.world);
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    h.tool.arrange_hover(&h.world, &s, Some(&scene), first, Default::default(), false);
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), original);
+    click_line_guide(&mut h, &scene, &s, first);
+    let selected = h.tool.selected_draft_ids();
+    assert_eq!(selected.len(), 1);
+    h.tool.arrange_hover(&h.world, &s, Some(&scene), second, Default::default(), false);
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert!(book.entry(selected[0]).is_none());
+    assert_eq!(book.entries().len(), 1);
+    book.undo().unwrap();
+    assert!(original.iter().all(|entry| book.entry(entry.id) == Some(entry)));
+
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    click_line_guide(&mut h, &scene, &s, first);
+    let extend = Mods {
+        shift: true,
+        ..Default::default()
+    };
+    h.tool.arrange_down(&h.world, &s, &scene, second, extend);
+    h.tool.arrange_up(&h.world, &s, Some(&scene), second, extend);
+    assert_eq!(h.tool.selected_draft_ids().len(), 2);
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert!(book.entries().is_empty());
+    book.undo().unwrap();
+    assert!(original.iter().all(|entry| book.entry(entry.id) == Some(entry)));
+}
+
+#[test]
+fn arrange_delete_single_live_root_uses_confirmation_scope_and_rechecks_selection() {
+    use crate::build::ui::Request;
+    use crate::ui::context::flags::{OBJECT_MOVE, OBJECT_YOU_OWNER};
+    let (mut world, _, a, b) = crate::scene::picking::tests::scene_with_two_objects();
+    let mut tool = BuildTool::default();
+    tool.open_build(Tool::ObjectPlacer);
+    tool.use_memory_draft(&world);
+    tool.enter_arrange_select(&world);
+    let mut s = BuildSettings::default();
+    for idx in [a, b] {
+        world.objects.get_mut(idx).unwrap().update_flags = OBJECT_YOU_OWNER | OBJECT_MOVE;
+    }
+    world.agent.position = world.objects.get(a).unwrap().position;
+    assert!(tool.placement_group.select(&world, Some(a), false));
+    tool.placement_group.enabled = true;
+    assert!(tool.arrange_escape_idle());
+    assert!(!press_arrange_key(&mut tool, &mut world, &mut s, egui::Key::Escape, false));
+    press_arrange_key(&mut tool, &mut world, &mut s, egui::Key::Delete, false);
+    let Some(Request::ArrangeDelete(scope)) = tool.ui.requests.pop() else {
+        panic!("expected a scoped live Delete request")
+    };
+    assert_eq!(tool.arrange_live_delete_roots(&world, &s, &scope), Some(vec![a]));
+    assert!(tool.placement_group.select(&world, Some(b), true));
+    assert!(tool.arrange_live_delete_roots(&world, &s, &scope).is_none());
+}
+
+#[test]
+fn arrange_delete_removes_only_the_selected_continuous_junction_and_undo_restores_it() {
+    use crate::build::arrange_line::LineMode;
+    let (mut h, scene, mut s) = draft_gesture_fixture();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_new_line(&h.world);
+    h.tool.set_line_mode(&h.world, LineMode::Continuous);
+    let d = h.tool.arrange_line.as_mut().unwrap();
+    d.snap_lines = false;
+    d.snap_right_angle = false;
+    for point in [(265., 320.), (350., 320.), (350., 250.), (349., 190.), (414., 190.)] {
+        click_line_guide(&mut h, &scene, &s, point);
+    }
+    let id = h.tool.active_line_id().unwrap();
+    let before = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    assert_eq!(before.anchors.len(), 5);
+    h.tool.finish_continuous_line(&h.world);
+    h.tool.select_saved_line(&h.world, id);
+    let junction = h.tool.cam.project_px(h.tool.arrange_line.as_ref().unwrap().points[2]).unwrap();
+    click_line_guide(&mut h, &scene, &s, junction);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().selected, Some(2));
+    press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+    h.tool.line_refresh(&h.world, &scene);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert_eq!(
+        book.line(id).unwrap().anchors,
+        vec![before.anchors[0], before.anchors[3], before.anchors[4]]
+    );
+    book.undo().unwrap();
+    assert_eq!(book.line(id), Some(&before));
+}
+
+#[test]
+fn arrange_delete_uses_an_explicit_shift_marquee_in_idle_place_brush_and_line() {
+    for mode in ["Place", "Brush", "Line"] {
+        let (mut h, mut scene, mut s) = draft_gesture_fixture();
+        // The demo also has movable simulator roots under this rectangle.
+        // Local drafts still participate when only locked world roots pass the selection filter.
+        s.select_locked_only = true;
+        let bench = (385., 365.);
+        click_line_guide(&mut h, &scene, &s, bench);
+        h.tool.begin_new_line(&h.world);
+        for cursor in [(260., 275.), (395., 335.)] {
+            click_line_guide(&mut h, &scene, &s, cursor);
+        }
+        let book = h.tool.draft_book.as_ref().unwrap();
+        let row = book.lines().next().unwrap().clone();
+        let entries = book.entries().to_vec();
+        let offset = h.world.region_offset(h.world.main_region.unwrap()).unwrap();
+        let first = h
+            .tool
+            .cam
+            .project_px(offset + Vec3::from_array(book.entry(row.members[0]).unwrap().position))
+            .unwrap();
+
+        // These are the transitions used by the mode buttons. No carried or injected selection.
+        h.tool.enter_arrange_select(&h.world);
+        h.tool.leave_arrange_select();
+        match mode {
+            "Brush" => h.tool.set_brush_enabled(&h.world, true),
+            "Line" => h.tool.begin_new_line(&h.world),
+            _ => {}
+        }
+        scene.load_test_arrange_instances(&h.world, &h.tool);
+        let extend = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        h.tool.arrange_down(&h.world, &s, &scene, first, extend);
+        let end = (440., 402.);
+        h.tool.arrange_hover(&h.world, &s, Some(&scene), end, extend, false);
+        press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+        assert_eq!(
+            h.tool.draft_book.as_ref().unwrap().entries(),
+            entries,
+            "{mode}: marquee in progress"
+        );
+        h.tool.arrange_up(&h.world, &s, Some(&scene), end, extend);
+        // In a placement tool a marquee selects individual objects. The default
+        // enclosure rule misses the first member beneath the opening corner.
+        let partial = h.tool.selected_draft_ids();
+        assert!(partial.len() > 1 && partial.len() < entries.len(), "{mode}: partially enclosed row");
+        press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
+        assert_eq!(
+            h.tool.draft_book.as_ref().unwrap().entries(),
+            entries,
+            "{mode}: protect partial row"
+        );
+        s.select_surrounding = false;
+        h.tool.arrange_down(&h.world, &s, &scene, first, extend);
+        h.tool.arrange_hover(&h.world, &s, Some(&scene), end, extend, false);
+        h.tool.arrange_up(&h.world, &s, Some(&scene), end, extend);
+        assert_eq!(
+            h.tool.selected_draft_ids().len(),
+            entries.len(),
+            "{mode}: explicit intersection selection"
+        );
+        assert!(!h.tool.arrange_selecting());
+        assert!(h.tool.placement_group.roots().is_empty(), "{mode}: expected only local drafts");
+        let ids = h.tool.selected_draft_ids();
+        assert!(h.tool.draft_book.as_ref().unwrap().can_remove_selection(&ids));
+        assert!(press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false));
+        assert_eq!(h.tool.brush_enabled(), mode == "Brush");
+        assert_eq!(h.tool.arrange_line.is_some(), mode == "Line");
+        assert!(!h.tool.arrange_selecting());
+        let book = h.tool.draft_book.as_mut().unwrap();
+        assert!(book.entries().is_empty(), "{mode}: remove complete local selection");
+        book.undo().unwrap();
+        assert_eq!(book.line(row.id), Some(&row));
+        assert!(entries.iter().all(|entry| book.entry(entry.id) == Some(entry)));
+    }
+}

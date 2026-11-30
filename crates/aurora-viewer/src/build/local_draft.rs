@@ -99,10 +99,15 @@ pub(crate) struct SavedLine {
     pub number: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LineSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<super::object_placer::LayoutTransform>,
     pub anchors: Vec<[f32; 3]>, // relative to the journal's region
     pub spacing: f32,
     #[serde(default)]
     pub mode: LineMode,
+    /// Completed quadratic spans ahead of the final, independently shaped span.
+    #[serde(default)]
+    pub leading_spans: u8,
     #[serde(default)]
     pub yaw_deg: f32,
     #[serde(default)]
@@ -113,18 +118,36 @@ pub(crate) struct SavedLine {
     pub follow_path: bool,
     pub follow_slope: bool,
     pub terrain: bool,
+    #[serde(default)]
+    pub stable_ground: bool,
     pub slots: Vec<LineSlot>,
     pub members: Vec<Uuid>,
 }
 
 impl SavedLine {
+    pub(in crate::build) fn surface_mode(&self) -> super::placer_surface::SurfaceMode {
+        use super::placer_surface::SurfaceMode;
+        if self.terrain {
+            SurfaceMode::Terrain
+        } else if self.stable_ground {
+            SurfaceMode::Stable
+        } else {
+            SurfaceMode::Scene
+        }
+    }
+
     fn valid(&self) -> bool {
         !self.id.is_nil()
             && self.number > 0
             && self
                 .source
                 .is_none_or(|s| !s.row.is_nil() && !s.item.is_nil() && s.max_li != Some(0))
-            && self.mode.valid_count(self.anchors.len())
+            && self.transform.is_none_or(|transform| transform.valid())
+            && self.anchors.len() <= super::arrange_line_geometry::MAX_CONTROLS
+            && (self.leading_spans == 0 || self.mode != LineMode::Legacy)
+            && self
+                .mode
+                .valid_count(self.anchors.len().saturating_sub(2 * usize::from(self.leading_spans)))
             && [self.yaw_deg, self.lateral, self.height].into_iter().all(f32::is_finite)
             && self.anchors.iter().flatten().all(|v| v.is_finite())
             && (0.25..=256.).contains(&self.spacing)
@@ -182,6 +205,11 @@ enum Event {
     Undo,
     Redo,
     Submit(Uuid),
+    SubmitAt {
+        id: Uuid,
+        contact: [f32; 3],
+        floor: Option<f32>,
+    },
     Confirm {
         id: Uuid,
         world: Uuid,
@@ -215,6 +243,8 @@ struct Edit {
 pub(crate) struct DraftBook {
     entries: Vec<DraftEntry>,
     index: HashMap<Uuid, usize>,
+    // Only uncertain inventory births can have a distinct initial location.
+    birth_contacts: HashMap<Uuid, ([f32; 3], Option<f32>)>,
     // Grouped Add records in existing journals are brush stamps. The optional
     // snapshot records the children of each confirmed simulator root.
     brush: HashMap<Uuid, Option<Vec<Uuid>>>,
@@ -439,6 +469,15 @@ impl DraftBook {
     pub(crate) fn begin_publish(&mut self, id: Uuid) -> io::Result<()> {
         self.record(Event::Submit(id))
     }
+    pub(crate) fn begin_publish_at(&mut self, id: Uuid, contact: [f32; 3], floor: Option<f32>) -> io::Result<()> {
+        if floor.is_none() && self.entry(id).is_some_and(|e| e.position == contact) {
+            return self.begin_publish(id);
+        }
+        self.record(Event::SubmitAt { id, contact, floor })
+    }
+    pub(crate) fn birth_contact(&self, id: Uuid) -> Option<([f32; 3], Option<f32>)> {
+        self.birth_contacts.get(&id).copied()
+    }
     pub(crate) fn confirm_publish(&mut self, id: Uuid, world: Uuid) -> io::Result<()> {
         self.record(Event::Confirm { id, world, children: None })
     }
@@ -592,6 +631,11 @@ impl DraftBook {
                     && ids
                         .iter()
                         .all(|&id| self.is_brush(id) && status(id) == Some(DraftStatus::Local) && unique.insert(id))
+            }
+            Event::SubmitAt { id, contact, floor } => {
+                status(*id) == Some(DraftStatus::Local)
+                    && contact.iter().all(|v| v.is_finite())
+                    && floor.is_none_or(|z| z.is_finite() && z <= contact[2])
             }
             Event::Remove(id) | Event::Submit(id) => status(*id) == Some(DraftStatus::Local),
             Event::Undo => self.can_undo(),
@@ -758,6 +802,10 @@ impl DraftBook {
                 self.undo.push_back(edit);
             }
             Event::Submit(id) => self.set_status(id, DraftStatus::InFlight),
+            Event::SubmitAt { id, contact, floor } => {
+                self.set_status(id, DraftStatus::InFlight);
+                self.birth_contacts.insert(id, (contact, floor));
+            }
             Event::ResetUnsubmitted(id) => self.set_status(id, DraftStatus::Local),
             Event::Confirm { id, world, children } => {
                 if let Some(recorded) = self.brush.get_mut(&id) {
@@ -767,6 +815,7 @@ impl DraftBook {
                 self.forget(id);
             }
             Event::DiscardUncertain(id) => {
+                self.birth_contacts.remove(&id);
                 self.replace(id, self.index[&id], None);
                 self.forget(id);
             }
@@ -905,6 +954,7 @@ impl DraftBook {
     }
 
     fn set_status(&mut self, id: Uuid, status: DraftStatus) {
+        self.birth_contacts.remove(&id);
         let index = self.index[&id];
         let mut entry = self.entries[index].clone();
         entry.status = status;
@@ -1039,12 +1089,14 @@ mod tests {
 
     fn line(number: u64, entries: &[DraftEntry]) -> SavedLine {
         SavedLine {
+            transform: None,
             id: Uuid::new_v4(),
             number,
             source: None,
             anchors: vec![[1., 2., 3.], [4., 5., 6.]],
             spacing: 1.,
             mode: LineMode::Legacy,
+            leading_spans: 0,
             yaw_deg: 0.,
             lateral: 0.,
             height: 0.,
@@ -1052,6 +1104,7 @@ mod tests {
             follow_path: true,
             follow_slope: false,
             terrain: true,
+            stable_ground: false,
             slots: entries
                 .iter()
                 .map(|e| LineSlot {
@@ -1472,6 +1525,27 @@ mod tests {
         book.begin_publish(first.id).unwrap();
         drop(book);
         assert_eq!(dir.open().entry(first.id).unwrap().status, DraftStatus::InFlight);
+    }
+
+    #[test]
+    fn local_draft_recovery_retains_the_first_rez_site_after_restart() {
+        let dir = Directory::new();
+        let mut book = dir.open();
+        let entry = entry(None);
+        let id = entry.id;
+        let contact = [30., 20., 1.];
+        book.add(vec![entry]).unwrap();
+        book.begin_publish_at(id, contact, Some(0.)).unwrap();
+        drop(book);
+        let mut book = dir.open();
+        assert_eq!(book.entry(id).unwrap().status, DraftStatus::InFlight);
+        assert_eq!(book.birth_contact(id), Some((contact, Some(0.))));
+        assert!(book.begin_publish_at(id, contact, Some(0.)).is_err());
+        book.reset_unsubmitted(id).unwrap();
+        assert_eq!(book.birth_contact(id), None);
+        book.begin_publish(id).unwrap(); // Build 24 submission format
+        drop(book);
+        assert_eq!(dir.open().birth_contact(id), None);
     }
 
     #[test]

@@ -54,6 +54,12 @@ struct Template {
     max: Vec3,
     authored: Option<(Vec3, Quat)>,
     native_plant: bool,
+    static_flex: bool,
+    // Immutable shape inputs allow a distant instance to stream its own LOD
+    // even after the source object was removed. Cache one face map per level.
+    shapes: HashMap<GeomKey, aurora_prim::params::VolumeParams>,
+    lower: [Option<Vec<Option<DrawCmd>>>; 3],
+    checked_lod: [Option<u32>; 3],
 }
 
 #[derive(Default)]
@@ -67,6 +73,7 @@ pub(super) struct Preview {
     cache_full_in_view: bool,
     active: Option<Uuid>,
     retry: HashMap<Uuid, Instant>,
+    progress: HashMap<Uuid, usize>,
     // A freshly streamed root can precede its children. Require the same
     // membership for a quiet period before freezing an appearance.
     membership: HashMap<Uuid, (Uuid, Vec<Uuid>, Instant)>,
@@ -77,12 +84,134 @@ pub(super) struct Preview {
     blend: Vec<(f32, DrawCmd, bool, bool)>,
 }
 
+fn with_alloc(draw: DrawCmd, mesh: &MeshAlloc) -> DrawCmd {
+    DrawCmd {
+        first_index: mesh.index_offset,
+        index_count: mesh.index_count,
+        base_vertex: mesh.vertex_offset as i32,
+        ..draw
+    }
+}
+
+fn with_lod(key: GeomKey, lod: u8) -> GeomKey {
+    match key {
+        GeomKey::Prim { hash, .. } => GeomKey::Prim { hash, lod },
+        GeomKey::Mesh { id, .. } => GeomKey::Mesh { id, lod },
+        GeomKey::Sculpt { hash, .. } => GeomKey::Sculpt { hash, lod },
+        GeomKey::Flexible { id, hash, .. } => GeomKey::Flexible { id, hash, lod },
+        _ => key,
+    }
+}
+
+fn immutable_key(source: GeomKey) -> Option<GeomKey> {
+    match source {
+        GeomKey::Flexible { hash, lod, .. } => Some(GeomKey::Flexible {
+            id: Uuid::nil(),
+            hash,
+            lod,
+        }),
+        GeomKey::SculptPlaceholder { .. } => None,
+        key => Some(key),
+    }
+}
+
+impl Template {
+    #[allow(clippy::too_many_arguments)]
+    fn push_face(
+        &mut self,
+        f: &FaceDraw,
+        source_key: GeomKey,
+        key: GeomKey,
+        geom: &super::GpuGeom,
+        material: DrawRecord,
+        local: Mat4,
+        maps: [Uuid; 4],
+    ) -> Option<()> {
+        if !local.is_finite() {
+            return None;
+        }
+        let centre = local.transform_point3((geom.max + geom.min) * 0.5);
+        let half = (geom.max - geom.min) * 0.5;
+        let extent =
+            local.x_axis.truncate().abs() * half.x + local.y_axis.truncate().abs() * half.y + local.z_axis.truncate().abs() * half.z;
+        self.min = self.min.min(centre - extent);
+        self.max = self.max.max(centre + extent);
+        self.radius = self.radius.max(centre.length() + extent.length());
+        // Never retain transient palette references, selection, loading
+        // effects or object-picking identity from the real source.
+        let material = preview_material(material);
+        self.textures.extend(maps.into_iter().filter(|id| !id.is_nil()));
+        let cmd = if key == source_key {
+            f.cmd
+        } else {
+            let alloc = geom.faces.get(usize::from(f.te_index))?.as_ref()?;
+            with_alloc(f.cmd, alloc)
+        };
+        self.faces.push(Face {
+            geometry: key,
+            draw: FaceDraw {
+                cmd,
+                glow: f.glow && !f.rez_glow,
+                ..*f
+            },
+            material,
+            local,
+            maps,
+            bounds: geom.pick_faces.get(f.te_index as usize).and_then(Option::as_ref).map_or(
+                blend_order::FaceBounds {
+                    center: (geom.min + geom.max) * 0.5,
+                    half: (geom.max - geom.min) * 0.5,
+                },
+                |p| p.bounds,
+            ),
+        });
+        Some(())
+    }
+
+    fn load_draw_lod(&mut self, scene: &mut Scene, lod: u8) {
+        let level = usize::from(lod);
+        if level >= self.lower.len()
+            || self.lower[level].is_some()
+            || self.shapes.is_empty()
+            || self.checked_lod[level].is_some_and(|frame| scene.frame.wrapping_sub(frame) < 20)
+        {
+            return;
+        }
+        self.checked_lod[level] = Some(scene.frame);
+        let mut ready = true;
+        for (high, params) in &self.shapes {
+            let key = with_lod(*high, lod);
+            let arrived = scene.request_volume_geom(key, *params, super::MeshNeed { px: 64., own: false });
+            if scene.geoms.contains_key(&key) && self.geometry.insert(key) {
+                scene.geom_ref(key);
+            }
+            ready &= arrived || scene.geom_failed(&key);
+        }
+        if ready {
+            self.lower[level] = Some(
+                self.faces
+                    .iter()
+                    .map(|face| {
+                        let key = with_lod(face.geometry, lod);
+                        if key == face.geometry || scene.geom_failed(&key) {
+                            return Some(face.draw.cmd);
+                        }
+                        let mesh = scene.geom_ready(&key)?;
+                        let alloc = mesh.faces.get(usize::from(face.draw.te_index))?.as_ref()?;
+                        Some(with_alloc(face.draw.cmd, alloc))
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
 impl Preview {
-    fn eviction_candidate(&self, item: Uuid) -> Option<Uuid> {
+    fn eviction_candidate(&self, item: Uuid, in_pack: impl Fn(&Uuid) -> bool) -> Option<Uuid> {
         self.templates
             .iter()
             .filter(|(resident, _)| !self.wanted.contains(resident) || self.active == Some(item))
-            .min_by_key(|(resident, t)| (self.wanted.contains(resident), t.last_use))
+            .min_by_key(|(resident, t)| (self.wanted.contains(resident), in_pack(resident), t.last_use))
             .map(|(resident, _)| *resident)
     }
 }
@@ -401,19 +530,47 @@ impl Scene {
             .collect()
     }
 
+    pub(crate) fn arrange_capture_progress(&self, item: Uuid) -> usize {
+        self.arrange_preview.progress.get(&item).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn arrange_static_flex(&self, item: Uuid) -> bool {
+        self.arrange_preview.templates.get(&item).is_some_and(|t| t.static_flex)
+    }
+
+    pub(crate) fn arrange_pack_has_room(&self, sources: &crate::build::object_placer_source::PlacerSources) -> bool {
+        let preview = &self.arrange_preview;
+        preview.templates.len() < MAX_SAMPLES
+            || preview
+                .templates
+                .keys()
+                .any(|id| !preview.wanted.contains(id) && !sources.pack_contains_original(id))
+    }
+
     pub(crate) fn arrange_can_sample(&self, item: Uuid) -> bool {
         let p = &self.arrange_preview;
         !p.templates.contains_key(&item) && (!p.cache_full_in_view || p.active == Some(item))
     }
 
-    pub(crate) fn arrange_sample_needs_deformation(&self, world: &World, root: Uuid) -> bool {
-        world.objects.index_of_uuid(&root).is_some_and(|idx| {
-            crate::build::family(world, idx).into_iter().any(|member| {
-                self.gpu
-                    .get(member)
-                    .is_some_and(|g| g.rigged || matches!(g.geom, Some(GeomKey::Flexible { .. })))
-            })
-        })
+    // A request keyed as LOD 3 can legitimately return a lower authored block
+    // for ordinary world display. Cache readiness additionally checks the header.
+    fn arrange_high_mesh_lod(&self, id: &Uuid) -> Option<bool> {
+        self.meshes.meta(id).map(|meta| meta.lod_bytes[3] > 0)
+    }
+
+    pub(crate) fn arrange_sample_problem(&self, world: &World, root: Uuid) -> Option<&'static str> {
+        let index = world.objects.index_of_uuid(&root)?;
+        for member in crate::build::family(world, index) {
+            if self.gpu.get(member).is_some_and(|g| g.rigged) {
+                return Some(aurora_i18n::tr!("arrange-cache-rigged"));
+            }
+            if let Some(sculpt) = world.objects.get(member)?.visual_volume().sculpt.filter(|s| s.is_mesh())
+                && self.arrange_high_mesh_lod(&sculpt.texture) == Some(false)
+            {
+                return Some(aurora_i18n::tr!("arrange-cache-missing-high"));
+            }
+        }
+        None
     }
 
     #[cfg(test)]
@@ -446,6 +603,7 @@ impl Scene {
         tool: &BuildTool,
         item: Uuid,
         membership: &mut HashMap<Uuid, (Uuid, Vec<Uuid>, Instant)>,
+        progress: &mut HashMap<Uuid, usize>,
     ) -> Option<Template> {
         // LLViewerInventoryItem::getPermissionMask and the ordinary inventory
         // drag path. A visual sample additionally requires a positively owned,
@@ -476,9 +634,10 @@ impl Scene {
             membership.insert(item, (source, members, now));
         }
         let membership_ready = now.duration_since(membership[&item].2) >= LINKSET_QUIET;
-        // Sampling happens near the avatar, often behind the camera. Promote
+        // The elevated sampling site can be off camera. Promote
         // each already-requested mesh in the ordinary scene download queue;
         // waiting for an earlier link's geometry must not starve later links.
+        let mut ready_parts = family.len();
         for idx in &family {
             let object = world.objects.get(*idx)?;
             let gpu = self.gpu.get(*idx)?;
@@ -497,7 +656,10 @@ impl Scene {
             if let Some(sculpt) = object.visual_volume().sculpt.filter(|s| s.is_mesh()) {
                 self.meshes.need(sculpt.texture, 512., false);
             }
+            ready_parts += usize::from(gpu.geometry_built() && gpu.geom == Self::object_geom_key(object, 3));
+            ready_parts += gpu.faces.iter().filter(|f| self.textures.is_settled(&f.tex_id)).count();
         }
+        progress.insert(item, ready_parts);
         let (pos, rot, false) = self.xf_cache.get(index).or_else(|| Self::object_transform(world, index, now, 0))? else {
             return None;
         };
@@ -520,6 +682,10 @@ impl Scene {
             min: Vec3::splat(f32::INFINITY),
             max: Vec3::splat(f32::NEG_INFINITY),
             authored,
+            static_flex: false,
+            shapes: Default::default(),
+            lower: Default::default(),
+            checked_lod: Default::default(),
             native_plant: matches!(
                 root.pcode,
                 aurora_prim::params::LL_PCODE_LEGACY_TREE | aurora_prim::params::LL_PCODE_LEGACY_GRASS
@@ -529,12 +695,24 @@ impl Scene {
         for idx in family {
             let object = world.objects.get(idx)?;
             let gpu = self.gpu.get(idx)?;
-            let key = gpu.geom?;
-            // Flexible geometry may be overwritten while a flexible object is
-            // animated. A sculpt placeholder is not the source object.
-            if matches!(key, GeomKey::Flexible { .. } | GeomKey::SculptPlaceholder { .. }) {
+            let source_key = gpu.geom?;
+            if let GeomKey::Mesh { id, .. } = source_key
+                && self.arrange_high_mesh_lod(&id) != Some(true)
+            {
                 return None;
             }
+            if object.pcode == aurora_prim::params::LL_PCODE_VOLUME && Self::object_geom_key(object, 3)? != source_key {
+                return None;
+            }
+            // A moving flexi overwrites its live vertex allocation every frame.
+            // The same flexible mesher with an unbound (nil) owner key creates
+            // immutable rest-pose geometry; no live simulation writes to it.
+            let key = immutable_key(source_key)?;
+            sample.static_flex |= key != source_key;
+            if key != source_key && !self.request_geom(key, object, super::MeshNeed { px: 512., own: false }) {
+                return None;
+            }
+            let gpu = self.gpu.get(idx)?;
             let geom = self.geom_ready(&key)?;
             // A newly streamed mesh can temporarily be drawn using stale geometry
             // from the previous shape/LOD while the wanted one is being fetched.
@@ -548,12 +726,15 @@ impl Scene {
             {
                 return None;
             }
+            if object.pcode == aurora_prim::params::LL_PCODE_VOLUME {
+                sample.shapes.insert(key, object.volume);
+            }
             sample.geometry.insert(key);
             for f in &gpu.faces {
                 if f.pass == Pass::Hidden || f.fully_transparent() || f.water_exclusion() {
                     continue;
                 }
-                // The sampling site can be at the avatar's feet, off camera.
+                // The sampling site can be outside the camera view.
                 // Demand every needed base/aux map together, even on PBR and
                 // legacy cutouts that declare their alpha mode before the atlas arrives.
                 let maps = [f.tex_id, f.aux_tex[0], f.aux_tex[1], f.aux_tex[2]];
@@ -566,44 +747,12 @@ impl Scene {
                 if sample.faces.len() == MAX_TEMPLATE_FACES {
                     return None;
                 }
-                let mut material = *renderer.records.get(f.record)?;
+                let material = *renderer.records.get(f.record)?;
                 let mut model = Mat4::from_cols_array_2d(&material.model);
                 if let Some(anchor) = material.anchor() {
                     model = Mat4::from_cols_array_2d(self.palettes.get(anchor as usize)?) * model;
                 }
-                let local = to_local * model;
-                if !local.is_finite() {
-                    return None;
-                }
-                let centre = local.transform_point3((geom.max + geom.min) * 0.5);
-                let half = (geom.max - geom.min) * 0.5;
-                let extent = local.x_axis.truncate().abs() * half.x
-                    + local.y_axis.truncate().abs() * half.y
-                    + local.z_axis.truncate().abs() * half.z;
-                sample.min = sample.min.min(centre - extent);
-                sample.max = sample.max.max(centre + extent);
-                sample.radius = sample.radius.max(centre.length() + extent.length());
-                // Never retain transient palette references, selection, loading
-                // effects or object-picking identity from the real source.
-                material = preview_material(material);
-                sample.textures.extend(maps.into_iter().filter(|id| !id.is_nil()));
-                sample.faces.push(Face {
-                    geometry: key,
-                    draw: FaceDraw {
-                        glow: f.glow && !f.rez_glow,
-                        ..*f
-                    },
-                    material,
-                    local,
-                    maps,
-                    bounds: geom.pick_faces.get(f.te_index as usize).and_then(Option::as_ref).map_or(
-                        blend_order::FaceBounds {
-                            center: (geom.min + geom.max) * 0.5,
-                            half: (geom.max - geom.min) * 0.5,
-                        },
-                        |p| p.bounds,
-                    ),
-                });
+                sample.push_face(f, source_key, key, &geom, material, to_local * model, maps)?;
             }
         }
         if sample.faces.is_empty() || !membership_ready || base_pending {
@@ -623,7 +772,7 @@ impl Scene {
     pub(crate) fn draw_arrange_preview(
         &mut self,
         renderer: &mut Renderer,
-        world: &World,
+        world: &mut World,
         tool: &BuildTool,
         view: &CullView,
         visible: bool,
@@ -635,6 +784,7 @@ impl Scene {
         }
         self.arrange_preview.context = Some(context);
         if !tool.has_arrange_preview()
+            && self.arrange_detail.is_empty()
             && self.arrange_preview.slots.is_empty()
             && self.arrange_preview.wanted.is_empty()
             && (self.arrange_preview.templates.is_empty() || self.arrange_preview.revision == Some(world.inventory.items.revision()))
@@ -676,6 +826,7 @@ impl Scene {
                 true
             });
             p.wanted.extend(tool.arrange_visual_seed());
+            p.wanted.extend(tool.preparing_item());
             if tool.open && tool.tool == Tool::ObjectPlacer && tool.local_mode {
                 p.active = tool.object_placer.sources.current_item(world);
                 p.wanted.extend(p.active);
@@ -707,11 +858,15 @@ impl Scene {
         p.wanted.retain(|id| placer_cargo(world, *id).is_some_and(|row| row.id == *id));
         p.retry.retain(|id, _| p.wanted.contains(id));
         p.membership.retain(|id, _| p.wanted.contains(id));
+        p.progress.retain(|id, _| p.wanted.contains(id));
         let now = Instant::now();
         let mut attempted = 0;
         // Service the confirmed live sample before a large restored draft's
         // cold entries so they cannot starve its paced capture attempts.
-        let seed = tool.arrange_visual_seed().filter(|id| p.wanted.contains(id));
+        let seed = tool
+            .arrange_visual_seed()
+            .or_else(|| tool.preparing_item())
+            .filter(|id| p.wanted.contains(id));
         let active = p.active.filter(|id| Some(*id) != seed && p.wanted.contains(id));
         for id in seed
             .iter()
@@ -751,20 +906,38 @@ impl Scene {
             p.retry.insert(*id, now + SAMPLE_INTERVAL);
             attempted += 1;
             let victim = if p.templates.len() >= MAX_SAMPLES {
-                let Some(resident) = p.eviction_candidate(*id) else { continue };
+                let Some(resident) = p.eviction_candidate(*id, |resident| tool.object_placer.sources.pack_contains_original(resident))
+                else {
+                    continue;
+                };
                 Some(resident)
             } else {
                 None
             };
-            if let Some(t) = self.capture_arrange_template(renderer, world, tool, *id, &mut p.membership) {
+            if let Some(t) = self.capture_arrange_template(renderer, world, tool, *id, &mut p.membership, &mut p.progress) {
                 // An unavailable cold asset must never evict a working sample.
                 if let Some(old) = victim.and_then(|key| p.templates.remove(&key)) {
                     release_template(self, old);
                 }
                 p.membership.remove(id);
+                p.progress.remove(id);
                 p.templates.insert(*id, t);
                 p.template_revision = p.template_revision.wrapping_add(1);
             }
+        }
+        // Track full UUIDs, never recycled local IDs. Promote all members
+        // together and restore ordinary scene LOD immediately after capture.
+        if attempted > 0 || !self.arrange_detail.is_empty() && p.membership.is_empty() || !visible || !allowed {
+            let detail: HashSet<_> = p.membership.values().flat_map(|(_, ids, _)| ids.iter().copied()).collect();
+            for id in self.arrange_detail.symmetric_difference(&detail) {
+                if let Some(i) = world.objects.index_of_uuid(id)
+                    && let Some(o) = world.objects.get_mut_untracked(i)
+                {
+                    o.render.needs_records = true;
+                    self.sets.dirty.insert(i);
+                }
+            }
+            self.arrange_detail = detail;
         }
         let mut used = 0;
         let forward = view
@@ -777,16 +950,22 @@ impl Scene {
         for (index, entry) in p.scratch.iter().enumerate() {
             // The journal can be restored before the inventory arrives. Its
             // neutral marker contains no visual information about the asset.
-            let template = p.wanted.contains(&entry.item).then(|| p.templates.get(&entry.item)).flatten();
-            let radius = template.map_or(0.91, |s| s.radius) * entry.scale.max_element();
-            if used + template.map_or(1, |s| s.faces.len()) > MAX_VISIBLE_FACES {
+            let template = p.wanted.contains(&entry.item).then(|| p.templates.get_mut(&entry.item)).flatten();
+            let radius = template.as_ref().map_or(0.91, |s| s.radius) * entry.scale.max_element();
+            if used + template.as_ref().map_or(1, |s| s.faces.len()) > MAX_VISIBLE_FACES {
                 continue;
             }
             let outline = highlights && entry.entry_id.is_some_and(|id| tool.arrange_local_highlighted(id));
             let pose = Mat4::from_scale_rotation_translation(entry.scale, entry.rotation, entry.position);
             if let Some(t) = template {
+                let lod = super::lod_for(radius, entry.position.distance(view.eye), self.lod_factor, self.fov_y);
+                t.load_draw_lod(self, lod);
+                let lower = t.lower.get(usize::from(lod)).and_then(Option::as_ref);
                 let size = (index % 30 == usage_phase).then(|| texture_importance::texture_pixels(view, entry.position, radius, true));
-                for face in &t.faces {
+                for (face_index, face) in t.faces.iter().enumerate() {
+                    let Some(geometry) = lower.map_or(Some(face.draw.cmd), |draws| draws[face_index]) else {
+                        continue;
+                    };
                     if let Some(px) = size {
                         let px = texture_importance::per_repeats(px, face.draw.repeats);
                         for map in face.maps.iter().filter(|id| !id.is_nil()) {
@@ -798,11 +977,7 @@ impl Scene {
                         ..face.material
                     };
                     let slot = put_record(renderer, &mut p.slots, &mut used, record);
-                    let cmd = DrawCmd {
-                        record: slot,
-                        ..face.draw.cmd
-                    }
-                    .with_bounds(entry.position, radius);
+                    let cmd = DrawCmd { record: slot, ..geometry }.with_bounds(entry.position, radius);
                     match face.draw.pass {
                         Pass::Opaque => self.lists.opaque.push(cmd),
                         Pass::OpaqueTwoSided => self.lists.opaque_two_sided.push(cmd),
@@ -954,6 +1129,113 @@ mod tests {
     }
 
     #[test]
+    fn arrange_mixed_mesh_prim_and_flexi_capture_keep_offsets_and_immutable_draw_ranges() {
+        let (_, scene, member, _) = crate::scene::picking::tests::scene_with_two_objects();
+        let gpu = &scene.gpu[member];
+        let geom = scene.geom_ready(&gpu.geom.unwrap()).unwrap();
+        let mesh = GeomKey::Mesh {
+            id: Uuid::from_u128(10),
+            lod: 3,
+        };
+        let prim = GeomKey::Prim { hash: 11, lod: 3 };
+        let flex = GeomKey::Flexible {
+            id: Uuid::from_u128(12),
+            hash: 12,
+            lod: 3,
+        };
+        let root = Mat4::from_rotation_translation(Quat::from_rotation_z(0.7), Vec3::new(70., 14., 800.));
+        for pair in [[mesh, prim], [prim, mesh]] {
+            let mut template = Template {
+                min: Vec3::splat(f32::INFINITY),
+                max: Vec3::splat(f32::NEG_INFINITY),
+                ..Default::default()
+            };
+            for (i, key) in [pair[0], pair[1], flex].into_iter().enumerate() {
+                let local = Mat4::from_rotation_translation(Quat::from_rotation_x(0.3 * i as f32), Vec3::X * (i as f32 * 4.));
+                let world = root * local;
+                let mut draw = gpu.faces[0];
+                draw.cmd.first_index = 91 + i as u32; // the live animated range must not escape into a snapshot
+                let maps = [Uuid::from_u128(31 + i as u128), Uuid::nil(), Uuid::nil(), Uuid::nil()];
+                let captured = immutable_key(key).unwrap();
+                template
+                    .push_face(&draw, key, captured, &geom, Default::default(), root.inverse() * world, maps)
+                    .unwrap();
+                let saved = &template.faces[i];
+                assert!(saved.local.abs_diff_eq(local, 1e-4));
+                assert!(template.textures.contains(&maps[0]));
+                if i < 2 {
+                    assert_eq!((saved.geometry, saved.draw.cmd.first_index), (key, draw.cmd.first_index));
+                } else {
+                    assert_ne!(saved.geometry, key);
+                    assert_eq!(
+                        saved.geometry,
+                        GeomKey::Flexible {
+                            id: Uuid::nil(),
+                            hash: 12,
+                            lod: 3
+                        }
+                    );
+                    assert_eq!(saved.draw.cmd.first_index, geom.faces[0].unwrap().index_offset);
+                }
+            }
+            assert_eq!(template.faces.len(), 3);
+            assert!(template.max.x - template.min.x > 8.0);
+        }
+        assert!(immutable_key(GeomKey::SculptPlaceholder { hash: 9, lod: 3 }).is_none());
+    }
+
+    #[test]
+    fn arrange_high_mesh_requires_an_authored_high_block_even_if_the_renderer_can_fall_back() {
+        let (_, mut scene, _, _) = crate::scene::picking::tests::scene_with_two_objects();
+        let id = Uuid::new_v4();
+        assert_eq!(scene.arrange_high_mesh_lod(&id), None);
+        let mut header = aurora_assets::mesh::MeshHeader {
+            header_size: 0,
+            lods: [None, None, Some((0, 12)), None],
+            skin: None,
+            physics_convex: None,
+            physics_mesh: None,
+            version: 1,
+            creator: Uuid::nil(),
+        };
+        assert_eq!(header.actual_lod(3), Some(2));
+        scene.meshes.insert_local(id, Default::default(), header.clone(), None);
+        assert_eq!(scene.arrange_high_mesh_lod(&id), Some(false));
+        header.lods[3] = Some((12, 34));
+        scene.meshes.insert_local(id, Default::default(), header, None);
+        assert_eq!(scene.arrange_high_mesh_lod(&id), Some(true));
+    }
+
+    #[test]
+    fn arrange_lower_lod_keeps_the_high_source_and_material_for_a_distant_copy() {
+        let (world, mut scene, member, _) = crate::scene::picking::tests::scene_with_two_objects();
+        let low = scene.gpu[member].geom.unwrap();
+        let high = with_lod(low, 3);
+        let mut draw = scene.gpu[member].faces[0];
+        draw.cmd.index_count = 120; // sufficient to distinguish the high draw from the resident low face
+        let mut template = Template::default();
+        template.shapes.insert(high, world.objects.get(member).unwrap().volume);
+        template.faces.push(Face {
+            geometry: high,
+            draw,
+            material: Default::default(),
+            local: Mat4::IDENTITY,
+            maps: [Uuid::nil(); 4],
+            bounds: scene.geom_ready(&low).unwrap().pick_faces[0].as_ref().unwrap().bounds,
+        });
+        template.load_draw_lod(&mut scene, 0);
+        let coarse = template.lower[0].as_ref().unwrap()[0].unwrap();
+        assert_eq!(coarse.index_count, 6);
+        assert_eq!(coarse.record, draw.cmd.record);
+        assert_eq!(template.faces[0].draw.cmd.index_count, 120);
+        assert_eq!(template.faces[0].geometry, high);
+        assert!(template.geometry.contains(&low));
+        let refs = scene.geoms[&low].refs;
+        template.load_draw_lod(&mut scene, 0);
+        assert_eq!(scene.geoms[&low].refs, refs, "a second instance shares the same low LOD");
+    }
+
+    #[test]
     fn first_preview_requires_the_base_atlas_while_auxiliary_maps_can_stream() {
         let (_, mut scene, _, _) = crate::scene::picking::tests::indexed_scene_with_two_objects();
         let unknown = Uuid::new_v4();
@@ -985,11 +1267,11 @@ mod tests {
             },
         );
         p.wanted.extend([visible, active, other]);
-        assert_eq!(p.eviction_candidate(other), Some(hidden));
-        assert_eq!(p.eviction_candidate(active), Some(hidden));
+        assert_eq!(p.eviction_candidate(other, |_| false), Some(hidden));
+        assert_eq!(p.eviction_candidate(active, |_| false), Some(hidden));
         p.wanted.insert(hidden);
-        assert_eq!(p.eviction_candidate(other), None);
-        assert_eq!(p.eviction_candidate(active), Some(visible));
+        assert_eq!(p.eviction_candidate(other, |_| false), None);
+        assert_eq!(p.eviction_candidate(active, |_| false), Some(visible));
     }
 
     #[test]

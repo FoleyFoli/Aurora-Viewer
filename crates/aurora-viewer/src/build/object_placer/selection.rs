@@ -53,6 +53,23 @@ impl BuildTool {
         self.arrange_select.enabled
     }
 
+    pub(crate) fn arrange_selection_busy(&self) -> bool {
+        self.has_selection_press()
+            || self.local_move_pending()
+            || self.local_carry_active()
+            || self.local_handle_dragging()
+            || self.arrange_world_dragging()
+            || self.placement_group.active()
+            || self.placement_group_input.carrying()
+            || self.group_adjusting()
+            || self.line_pointer_active()
+    }
+
+    /// An ordinary selection survives the viewer's Return to avatar command.
+    pub(crate) fn arrange_escape_idle(&self) -> bool {
+        self.tool == Tool::ObjectPlacer && self.arrange_selecting() && !self.arrange_sample_busy() && !self.arrange_selection_busy()
+    }
+
     pub(crate) fn selected_draft_ids(&self) -> Vec<Uuid> {
         let Some(book) = &self.draft_book else { return Vec::new() };
         let mut ids = Vec::new();
@@ -96,6 +113,16 @@ impl BuildTool {
         };
         let line = self.draft_book.as_ref()?.line_for_member(id)?;
         self.editable_selection_line(line).then_some(line.id)
+    }
+
+    pub(in crate::build) fn set_line_tool_selection(&mut self, id: Option<Uuid>) {
+        self.clear_arrange_selection();
+        self.leave_arrange_select();
+        if let Some(id) = id {
+            let target = LocalSelection::Line(id);
+            self.arrange_select.local.insert(target);
+            self.arrange_select.order.push(target);
+        }
     }
 
     pub(crate) fn start_arrange_selection(&mut self) {
@@ -187,7 +214,7 @@ impl BuildTool {
         }
     }
 
-    fn row_within_selection_reach(&self, world: &World, member: Uuid, reach: Option<f32>) -> bool {
+    pub(in crate::build) fn row_within_selection_reach(&self, world: &World, member: Uuid, reach: Option<f32>) -> bool {
         let Some(limit) = reach else { return true };
         let Some(book) = &self.draft_book else { return false };
         let Some(row) = book.line_for_member(member) else { return true };
@@ -246,11 +273,22 @@ impl BuildTool {
             .is_some_and(|b| b.line_for_member(id).is_some_and(|line| self.editable_selection_line(line)))
     }
 
+    pub(in crate::build) fn arrange_line_member_at(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        scene: &Scene,
+        cursor: Pixel,
+    ) -> Option<Uuid> {
+        self.draft_book.as_ref()?.lines().next()?;
+        let (Target::Draft(id), _) = self.selection_hit(world, s, scene, cursor)? else {
+            return None;
+        };
+        self.is_line_member(id).then_some(id)
+    }
+
     pub(crate) fn arrange_over_line_member(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) -> bool {
-        self.draft_book.as_ref().is_some_and(|b| b.lines().next().is_some())
-            && self
-                .selection_hit(world, s, scene, cursor)
-                .is_some_and(|(hit, _)| matches!(hit, Target::Draft(id) if self.is_line_member(id)))
+        self.arrange_line_member_at(world, s, scene, cursor).is_some()
     }
 
     fn arrange_world_keys(&self, world: &World, s: &BuildSettings) -> Option<Vec<crate::world::objects::ObjKey>> {

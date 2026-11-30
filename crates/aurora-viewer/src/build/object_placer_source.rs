@@ -735,6 +735,14 @@ impl PlacerSources {
         }
     }
 
+    pub(crate) fn pack_contains_original(&self, item: &Uuid) -> bool {
+        self.eligible_originals.contains(item)
+    }
+
+    pub(in crate::build) fn warm_candidates(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.allowed.iter().copied()
+    }
+
     pub(crate) fn current_item(&self, world: &World) -> Option<Uuid> {
         self.offered_item(&world.inventory)
     }

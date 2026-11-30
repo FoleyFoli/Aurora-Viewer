@@ -67,9 +67,91 @@ struct MaskEntry {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PlacementMasks(Vec<MaskEntry>);
+pub(crate) struct PlacementMasks {
+    alpha_entries: Vec<MaskEntry>,
+    support: std::collections::VecDeque<SupportSample>,
+}
+
+#[derive(Debug)]
+struct SupportSample {
+    source: Uuid,
+    shape: Option<GeomKey>,
+    revision: u64,
+    texture_generation: u64,
+    point: Vec3,
+    normal: Vec3,
+    when: Instant,
+    result: Option<Vec3>,
+}
 
 impl PlacementMasks {
+    // Check for supporting area in two directions. Rays stay in a narrow slab
+    // about the hit plane so an adjacent deck edge cannot average into the floor.
+    pub(super) fn support_normal(
+        &mut self,
+        scene: &Scene,
+        world: &World,
+        idx: usize,
+        point: Vec3,
+        normal: Vec3,
+        now: Instant,
+    ) -> Option<Vec3> {
+        let normal = normal.try_normalize()?;
+        if normal.z < 0.18 {
+            return None;
+        }
+        let object = world.objects.get(idx)?;
+        let shape = scene.gpu.get(idx)?.geom;
+        let texture_generation = scene.textures.generation;
+        if let Some(s) = self.support.iter().rev().find(|s| {
+            s.source == object.full_id
+                && s.shape == shape
+                && s.revision == object.full_update_serial
+                && s.texture_generation == texture_generation
+                && s.point.abs_diff_eq(point, 0.0005)
+                && s.normal.dot(normal) > 0.99999
+                && now.saturating_duration_since(s.when).as_millis() < 120
+        }) {
+            return s.result;
+        }
+        let tangent = normal.any_orthonormal_vector() * 0.22;
+        let across = normal.cross(tangent);
+        let mut sum = normal;
+        let mut valid = true;
+        for axis in [tangent, across] {
+            let mut supported = false;
+            for d in [axis, -axis] {
+                let sample = scene.placement_hit(world, idx, (point + d + normal * 0.12, -normal), now, self);
+                if let Some(s) = sample
+                    && (s.t - 0.12).abs() <= 0.10
+                    && s.normal.dot(normal) >= 0.55
+                {
+                    supported = true;
+                    sum += s.normal;
+                }
+            }
+            if !supported {
+                valid = false;
+                break;
+            }
+        }
+        let result = valid.then(|| sum.normalize_or(normal));
+        if self.support.len() == 16 {
+            self.support.pop_front();
+        }
+        self.support.push_back(SupportSample {
+            source: object.full_id,
+            shape,
+            revision: object.full_update_serial,
+            texture_generation,
+            point,
+            normal,
+            when: now,
+            result,
+        });
+        result
+    }
+
     /// Keep a usable older level until refinement completes, including across
     /// texture budget downgrades. Never queue more than two reads/decodes.
     fn alpha(&mut self, scene: &Scene, id: Uuid, uv: Vec2, now: Instant) -> Option<f32> {
@@ -79,30 +161,30 @@ impl PlacementMasks {
             return (bytes == image.rgba.len()).then(|| alpha_at(image.size, uv, |i| image.rgba[4 * i + 3]));
         }
         let level = scene.textures.placement_level(&id, MASK_SIDE);
-        let mut index = self.0.iter().position(|e| e.id == id);
+        let mut index = self.alpha_entries.iter().position(|e| e.id == id);
         if let Some(i) = index {
-            self.0[i].used = now;
+            self.alpha_entries[i].used = now;
         }
         let start = level.is_some_and(|level| {
             index.is_none_or(|i| {
-                let e = &self.0[i];
+                let e = &self.alpha_entries[i];
                 e.result
                     .get()
                     .is_some_and(|result| level < e.level || (result.is_none() && now.saturating_duration_since(e.started).as_secs() >= 2))
             })
         });
-        if start && self.0.iter().filter(|e| e.result.get().is_none()).count() < JOBS {
-            if index.is_none() && self.0.len() == MASKS {
+        if start && self.alpha_entries.iter().filter(|e| e.result.get().is_none()).count() < JOBS {
+            if index.is_none() && self.alpha_entries.len() == MASKS {
                 let victim = self
-                    .0
+                    .alpha_entries
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| e.result.get().is_some() && now.saturating_duration_since(e.used).as_millis() >= 250)
                     .min_by_key(|(_, e)| e.used)?;
-                self.0.swap_remove(victim.0);
+                self.alpha_entries.swap_remove(victim.0);
             }
             let previous = index.and_then(|i| {
-                let e = &mut self.0[i];
+                let e = &mut self.alpha_entries[i];
                 if e.result.get().is_some_and(Option::is_some) {
                     Some(e.result.clone())
                 } else {
@@ -125,13 +207,13 @@ impl PlacementMasks {
                 previous,
             };
             if let Some(i) = index {
-                self.0[i] = entry;
+                self.alpha_entries[i] = entry;
             } else {
-                index = Some(self.0.len());
-                self.0.push(entry);
+                index = Some(self.alpha_entries.len());
+                self.alpha_entries.push(entry);
             }
         }
-        let e = &mut self.0[index?];
+        let e = &mut self.alpha_entries[index?];
         if let Some(Some(image)) = e.result.get() {
             e.previous = None;
             Some(image.at(uv))
