@@ -125,3 +125,41 @@ fn history_blocks_growth_on_full_land_but_accepts_shrink_with_modify() {
     world.objects.get_mut(ids[1]).unwrap().update_flags |= OBJECT_MODIFY;
     assert!(step.commands(&world, true, true).is_ok());
 }
+
+#[test]
+fn scene_builder_select_body_drag_commits_existing_roots_on_release_in_a_draft_session() {
+    use crate::build::{BuildSettings, Mods, Tool, geom::Cam};
+    for count in [1, 2] {
+        let (mut world, scene, group, indices) = fixture(count);
+        let mut tool = BuildTool::default();
+        tool.open_build(Tool::ObjectPlacer);
+        tool.use_memory_draft(&world);
+        tool.enter_arrange_select(&world);
+        tool.placement_group = group;
+        tool.placement_group.enabled = true;
+        tool.placement_group_input.surface = Some(SurfaceMode::Terrain);
+        let at = world.objects.get(indices[0]).unwrap().position;
+        let eye = at + 24. * Vec3::Z;
+        world.agent.position = eye;
+        let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(1., 1., 0.1);
+        let view = glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Y);
+        tool.cam = Cam::new(eye, at, proj * view, 1., 600., 600., 1.);
+        let settings = BuildSettings::default();
+        let mods = Mods::default();
+        tool.placement_group_press(&world, &settings, Some(indices[0]), Some(at), (300., 300.), mods);
+        tool.placement_group_hover(&world, &settings, Some(&scene), (325., 300.), false);
+        assert!(tool.placement_group.active());
+        assert!(tool.out.is_empty());
+        tool.placement_group_release(&world, &settings, Some(&scene), (350., 300.), mods);
+        assert!(!tool.placement_group.active());
+        assert!(!tool.placement_group_input.carrying());
+        assert_eq!(tool.placement_group.count(), count);
+        let step = tool.object_placer.history.groups.undo.back().expect("one undoable move");
+        assert_eq!(step.packets.iter().map(|(_, updates)| updates.len()).sum::<usize>(), count);
+        assert_eq!(tool.out.len(), 1);
+        reflect(&mut world, step, true);
+        assert!(tool.undo_selected_live_group(&world, false));
+        assert_eq!(tool.object_placer.history.groups.redo.len(), 1);
+        assert!(tool.draft_book.as_ref().unwrap().entries().is_empty());
+    }
+}

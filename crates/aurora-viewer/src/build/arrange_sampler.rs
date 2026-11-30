@@ -127,10 +127,9 @@ impl BuildTool {
         };
         let root = root_of(world, idx);
         menu_selectable(world, root, false)
-            && world
-                .objects
-                .get(root)
-                .is_some_and(|o| o.parent_id == 0 && !o.is_avatar() && !o.full_id.is_nil() && self.staged_placer_root() != Some(o.full_id))
+            && world.objects.get(root).is_some_and(|o| {
+                o.parent_id == 0 && !o.is_avatar() && !o.full_id.is_nil() && !self.staged_placer_roots().any(|root| root == o.full_id)
+            })
     }
 
     pub(crate) fn can_use_draft_source(&self, world: &World, item: Uuid) -> bool {
@@ -192,7 +191,7 @@ impl BuildTool {
             return;
         };
         let id = o.full_id;
-        if self.staged_placer_root() == Some(id) {
+        if self.staged_placer_roots().any(|root| root == id) {
             return;
         }
         if let Some(item) = self

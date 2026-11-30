@@ -78,8 +78,13 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
     }
 }
 
-fn mode_picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, inventory: bool) {
-    let current = tool.arrange_line.as_ref().unwrap().mode;
+pub(super) fn mode_picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+    let Some(line) = tool.arrange_line.as_ref() else { return };
+    if !tool.local_mode || tool.arrange_selecting() || line.existing || line.frozen || tool.active_line_publishing() {
+        return;
+    }
+    let current = line.mode;
+    let inventory = tool.object_placer.sources.current_item(world).is_some();
     ui.horizontal_wrapped(|ui| {
         for (mode, name) in [
             (LineMode::Straight, tr!("arrange-line-straight")),
@@ -90,7 +95,7 @@ fn mode_picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &Wor
             if ui
                 .add_enabled(inventory, egui::Button::selectable(current == mode, name))
                 .on_hover_ui(|ui| {
-                    ui.label(tr!("arrange-line-viewport-help"));
+                    ui.label(tr!("arrange-line-draw-snap-help"));
                     ui.label(tr!("arrange-line-continue-shape-help"));
                     ui.label(tr!("arrange-line-back-help"));
                     ui.label(tr!("arrange-line-camera-hint"));
@@ -222,9 +227,6 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     let line = tool.arrange_line.as_ref().unwrap();
     let (mut smooth, existing, spacing) = (line.smooth, line.existing, line.spacing);
     let draft_input = tool.draft_inventory_input();
-    if !selection && !existing && tool.local_mode {
-        mode_picker(ui, p, tool, world, inventory);
-    }
     let d = tool.arrange_line.as_mut().unwrap();
     if d.mode == LineMode::Legacy {
         if widgets::checkbox(ui, p, &mut smooth, tr!("arrange-smooth")).changed() {

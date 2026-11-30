@@ -209,7 +209,7 @@ impl BuildTool {
         ray: (Vec3, Vec3),
     ) -> Option<SurfaceHit> {
         let far = settings.select_limit().map_or(512., |d| d + ray.0.distance(world.agent.position));
-        let excluded = self.staged_placer_root();
+        let excluded = self.staged_root_indices(world);
         let p = &mut self.object_placer;
         p.parcel.pick(
             world,
@@ -300,7 +300,7 @@ impl BuildTool {
             .filter_map(|key| world.objects.index_of(&key))
             .filter(|idx| placement_group::editable(world, *idx, self.placement_group.shared, false))
             .filter_map(|idx| world.objects.get(idx).map(|o| o.full_id))
-            .filter(|id| Some(*id) != self.staged_placer_root())
+            .filter(|id| !self.staged_placer_roots().any(|root| root == *id))
             .take(1024)
             .collect()
     }
@@ -478,7 +478,7 @@ impl BuildTool {
         if self.arrange_placing() {
             self.placer_hover(world, s, Some(scene), cursor, mods, false);
             let shown = self.object_placer.direct.presented;
-            if self.object_placer.retry_on_click.is_some() || shown.is_some_and(|id| self.staged_placer_root() == Some(id)) {
+            if self.object_placer.retry_on_click.is_some() || shown.is_some_and(|id| self.staged_placer_roots().any(|root| root == id)) {
                 self.placer_down(world, cursor, mods);
             } else {
                 self.object_placer.release_capture();

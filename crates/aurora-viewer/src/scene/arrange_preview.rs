@@ -74,6 +74,7 @@ pub(super) struct Preview {
     active: Option<Uuid>,
     retry: HashMap<Uuid, Instant>,
     progress: HashMap<Uuid, usize>,
+    capture_traces: HashMap<Uuid, CaptureTrace>,
     // A freshly streamed root can precede its children. Require the same
     // membership for a quiet period before freezing an appearance.
     membership: HashMap<Uuid, (Uuid, Vec<Uuid>, Instant)>,
@@ -82,6 +83,40 @@ pub(super) struct Preview {
     context: Option<(Uuid, Uuid)>,
     revision: Option<u64>,
     blend: Vec<(f32, DrawCmd, bool, bool)>,
+}
+
+// Keep wall-clock waits distinct from CPU time spent testing or assembling a
+// template. Only active temporary samples receive traces, and only at debug level.
+struct CaptureTrace {
+    started: Instant,
+    stage: &'static str,
+    stage_since: Instant,
+    attempts: u32,
+    cpu: Duration,
+}
+
+impl CaptureTrace {
+    fn observe(&mut self, item: Uuid, now: Instant, stage: &'static str, cpu: Duration) {
+        self.attempts += 1;
+        self.cpu += cpu;
+        if self.stage != stage {
+            log::debug!(
+                "Scene Builder cache capture {item}: {} ms with {} as first outstanding requirement; now {stage}",
+                now.saturating_duration_since(self.stage_since).as_millis(),
+                self.stage
+            );
+            self.stage = stage;
+            self.stage_since = now;
+        }
+        if stage == "ready" {
+            log::debug!(
+                "Scene Builder cache capture {item}: ready in {} ms, {} attempts, {} us local capture work",
+                now.saturating_duration_since(self.started).as_millis(),
+                self.attempts,
+                self.cpu.as_micros()
+            );
+        }
+    }
 }
 
 fn with_alloc(draw: DrawCmd, mesh: &MeshAlloc) -> DrawCmd {
@@ -604,7 +639,9 @@ impl Scene {
         item: Uuid,
         membership: &mut HashMap<Uuid, (Uuid, Vec<Uuid>, Instant)>,
         progress: &mut HashMap<Uuid, usize>,
+        stage: &mut &'static str,
     ) -> Option<Template> {
+        *stage = "source identity or object properties";
         // LLViewerInventoryItem::getPermissionMask and the ordinary inventory
         // drag path. A visual sample additionally requires a positively owned,
         // copyable world linkset. No name, relative position or local-ID match.
@@ -620,6 +657,7 @@ impl Scene {
         {
             return None;
         }
+        *stage = "linkset metadata";
         let family = crate::build::family(world, index);
         let mut members: Vec<_> = family.iter().filter_map(|i| world.objects.get(*i).map(|o| o.full_id)).collect();
         members.sort_unstable();
@@ -638,9 +676,10 @@ impl Scene {
         // each already-requested mesh in the ordinary scene download queue;
         // waiting for an earlier link's geometry must not starve later links.
         let mut ready_parts = family.len();
+        let mut base_pending = false;
         for idx in &family {
             let object = world.objects.get(*idx)?;
-            let gpu = self.gpu.get(*idx)?;
+            let Some(gpu) = self.gpu.get(*idx) else { continue };
             if object.update_flags & permissions::OBJECT_COPY == 0
                 || gpu.rigged
                 || gpu.is_avatar
@@ -657,7 +696,18 @@ impl Scene {
                 self.meshes.need(sculpt.texture, 512., false);
             }
             ready_parts += usize::from(gpu.geometry_built() && gpu.geom == Self::object_geom_key(object, 3));
-            ready_parts += gpu.faces.iter().filter(|f| self.textures.is_settled(&f.tex_id)).count();
+            // A slow mesh on an earlier link must not postpone the texture
+            // requests of a later link whose faces already exist.
+            for face in gpu
+                .faces
+                .iter()
+                .filter(|face| face.pass != Pass::Hidden && !face.fully_transparent() && !face.water_exclusion())
+            {
+                let maps = [face.tex_id, face.aux_tex[0], face.aux_tex[1], face.aux_tex[2]];
+                let base_ready = request_preview_maps(&mut self.textures, &maps, face.repeats);
+                base_pending |= !base_ready;
+                ready_parts += usize::from(base_ready);
+            }
         }
         progress.insert(item, ready_parts);
         let (pos, rot, false) = self.xf_cache.get(index).or_else(|| Self::object_transform(world, index, now, 0))? else {
@@ -691,10 +741,10 @@ impl Scene {
                 aurora_prim::params::LL_PCODE_LEGACY_TREE | aurora_prim::params::LL_PCODE_LEGACY_GRASS
             ),
         };
-        let mut base_pending = false;
         for idx in family {
             let object = world.objects.get(idx)?;
             let gpu = self.gpu.get(idx)?;
+            *stage = "high LOD mesh or geometry";
             let source_key = gpu.geom?;
             if let GeomKey::Mesh { id, .. } = source_key
                 && self.arrange_high_mesh_lod(&id) != Some(true)
@@ -719,6 +769,7 @@ impl Scene {
             if !gpu.geometry_built() || gpu.built_faces == 0 || object.shape_dirty || object.render.needs_records || object.material_dirty {
                 return None;
             }
+            *stage = "material assets";
             if gpu
                 .material_ids
                 .iter()
@@ -734,19 +785,14 @@ impl Scene {
                 if f.pass == Pass::Hidden || f.fully_transparent() || f.water_exclusion() {
                     continue;
                 }
-                // The sampling site can be outside the camera view.
-                // Demand every needed base/aux map together, even on PBR and
-                // legacy cutouts that declare their alpha mode before the atlas arrives.
                 let maps = [f.tex_id, f.aux_tex[0], f.aux_tex[1], f.aux_tex[2]];
-                base_pending |= !request_preview_maps(&mut self.textures, &maps, f.repeats);
-                // Stream maps during the linkset quiet period. Material records and
-                // bounds only need assembling once membership and base pixels settle.
                 if !membership_ready || base_pending {
                     continue;
                 }
                 if sample.faces.len() == MAX_TEMPLATE_FACES {
                     return None;
                 }
+                *stage = "draw records and face assembly";
                 let material = *renderer.records.get(f.record)?;
                 let mut model = Mat4::from_cols_array_2d(&material.model);
                 if let Some(anchor) = material.anchor() {
@@ -755,7 +801,16 @@ impl Scene {
                 sample.push_face(f, source_key, key, &geom, material, to_local * model, maps)?;
             }
         }
-        if sample.faces.is_empty() || !membership_ready || base_pending {
+        if !membership_ready || base_pending || sample.faces.is_empty() {
+            *stage = if !membership_ready && base_pending {
+                "linkset stability and base textures"
+            } else if !membership_ready {
+                "linkset stability"
+            } else if base_pending {
+                "base textures"
+            } else {
+                "renderable faces"
+            };
             return None;
         }
         // These are ordinary scene-cache references; no private asset files.
@@ -826,7 +881,7 @@ impl Scene {
                 true
             });
             p.wanted.extend(tool.arrange_visual_seed());
-            p.wanted.extend(tool.preparing_item());
+            p.wanted.extend(tool.preparing_items());
             if tool.open && tool.tool == Tool::ObjectPlacer && tool.local_mode {
                 p.active = tool.object_placer.sources.current_item(world);
                 p.wanted.extend(p.active);
@@ -860,18 +915,31 @@ impl Scene {
         p.membership.retain(|id, _| p.wanted.contains(id));
         p.progress.retain(|id, _| p.wanted.contains(id));
         let now = Instant::now();
+        p.capture_traces.retain(|id, trace| {
+            let active = tool.preparing_items().any(|item| item == *id);
+            if !active {
+                log::debug!("Scene Builder cache capture {id}: ended before ready after {} ms; last requirement {} for {} ms, {} attempts, {} us local work",
+                    now.saturating_duration_since(trace.started).as_millis(), trace.stage,
+                    now.saturating_duration_since(trace.stage_since).as_millis(), trace.attempts, trace.cpu.as_micros());
+            }
+            active
+        });
         let mut attempted = 0;
         // Service the confirmed live sample before a large restored draft's
         // cold entries so they cannot starve its paced capture attempts.
-        let seed = tool
-            .arrange_visual_seed()
-            .or_else(|| tool.preparing_item())
-            .filter(|id| p.wanted.contains(id));
-        let active = p.active.filter(|id| Some(*id) != seed && p.wanted.contains(id));
-        for id in seed
+        // The extra slots cover a passive reference, a publication seed and the pointer.
+        let mut priority = [None; crate::build::object_placer::MAX_CACHE_SAMPLES + 3];
+        for id in tool.preparing_items().chain(tool.arrange_visual_seed()).chain(p.active) {
+            if p.wanted.contains(&id) && !priority.contains(&Some(id)) {
+                if let Some(slot) = priority.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(id);
+                }
+            }
+        }
+        for id in priority
             .iter()
-            .chain(active.iter())
-            .chain(p.wanted.iter().filter(|&id| Some(*id) != seed && Some(*id) != active))
+            .flatten()
+            .chain(p.wanted.iter().filter(|id| !priority.contains(&Some(**id))))
         {
             if let Some(sample) = p.templates.get_mut(id) {
                 sample.last_use = self.frame;
@@ -914,7 +982,23 @@ impl Scene {
             } else {
                 None
             };
-            if let Some(t) = self.capture_arrange_template(renderer, world, tool, *id, &mut p.membership, &mut p.progress) {
+            let trace = (log::log_enabled!(log::Level::Debug) && tool.preparing_items().any(|item| item == *id)).then(Instant::now);
+            let mut stage = "capture";
+            let template = self.capture_arrange_template(renderer, world, tool, *id, &mut p.membership, &mut p.progress, &mut stage);
+            if let Some(at) = trace {
+                p.capture_traces
+                    .entry(*id)
+                    .or_insert(CaptureTrace {
+                        started: at,
+                        stage,
+                        stage_since: at,
+                        attempts: 0,
+                        cpu: Duration::ZERO,
+                    })
+                    .observe(*id, at, if template.is_some() { "ready" } else { stage }, at.elapsed());
+            }
+            if let Some(t) = template {
+                p.capture_traces.remove(id);
                 // An unavailable cold asset must never evict a working sample.
                 if let Some(old) = victim.and_then(|key| p.templates.remove(&key)) {
                     release_template(self, old);

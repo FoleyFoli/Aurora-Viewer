@@ -659,7 +659,7 @@ impl BuildTool {
                 if let Some(scene) = scene {
                     self.update_local_carry(world, s, scene, cursor, mods, false);
                 }
-                self.finish_local_carry(world, scene, false);
+                self.finish_local_carry(world, scene, scene.is_none());
             }
             self.drop_selection_press();
             return true;
@@ -671,7 +671,11 @@ impl BuildTool {
             }
         }
         if std::mem::take(&mut self.arrange_select.group_press) {
-            self.placement_group_release(world, s, scene, cursor, mods);
+            if blocked {
+                self.placement_group_blocked_release();
+            } else {
+                self.placement_group_release(world, s, scene, cursor, mods);
+            }
             return true;
         }
         let Some(press) = self.arrange_select.press.take() else {

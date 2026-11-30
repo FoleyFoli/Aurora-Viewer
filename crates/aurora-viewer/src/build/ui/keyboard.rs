@@ -154,6 +154,7 @@ impl Shortcut {
                     if tool.local_mode {
                         if !tool.draft_publishing()
                             && tool.draft_context_matches(world)
+                            && !tool.undo_selected_live_group(world, history == EditHistory::Redo)
                             && let Some(book) = &mut tool.draft_book
                         {
                             let result = if history == EditHistory::Redo { book.redo() } else { book.undo() };

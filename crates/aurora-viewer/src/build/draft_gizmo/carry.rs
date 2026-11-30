@@ -138,9 +138,8 @@ impl BuildTool {
     }
 
     pub(crate) fn suspend_draft_transform(&mut self) {
-        if let Some(c) = &mut self.draft_gizmo.selection_move.active {
+        if let Some(c) = self.draft_gizmo.selection_move.active.as_mut().filter(|c| c.hands_free) {
             c.suspended = true;
-            c.hands_free = true;
             c.drop_pressed = false;
         } else {
             self.cancel_draft_gizmo();
@@ -213,7 +212,7 @@ impl BuildTool {
         };
         let contact = if hands_free {
             let mut surfaces = GroupSurfaces::default();
-            surfaces.sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
+            surfaces.sample_roots = self.staged_root_indices(world);
             surfaces
                 .below(world, scene, frame.pivot, SurfaceMode::Scene, &Default::default())
                 .map_or(frame.pivot, |h| h.point)

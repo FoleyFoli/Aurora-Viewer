@@ -93,7 +93,10 @@ fn arrange_whole_line_selection_moves_the_guide_and_each_member_once_with_an_ind
     h.tool.arrange_hover(&h.world, &settings, Some(&scene), dest, normal, false);
     assert!(h.tool.local_carry_active());
     assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), original.as_slice());
-    assert!(h.tool.cancel_arrange_local_gesture());
+    // A release captured by a floater or a focus change ends a mouse drag.
+    h.tool.suspend_arrange_pointer();
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), dest, normal);
+    assert!(!h.tool.local_carry_active());
     assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), original.as_slice());
     assert_eq!(h.tool.selected_draft_ids().len(), row.members.len() + 1);
 

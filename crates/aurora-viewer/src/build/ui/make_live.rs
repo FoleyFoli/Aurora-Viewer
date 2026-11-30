@@ -82,7 +82,7 @@ fn request_id(world: &World) -> egui::Id {
     ))
 }
 
-pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, highlights: &mut bool) {
     let id = request_id(world);
     let can_publish = tool.can_make_live(world);
     if !can_publish {
@@ -138,14 +138,7 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
         }
         if tool.local_mode {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let sampling = tool.arrange_sample_busy();
-                if widgets::icon_toggle_sized(ui, p, "color-picker", tr!("arrange-pick"), sampling, 32.) {
-                    if sampling {
-                        tool.arrange_sample_cancel();
-                    } else {
-                        tool.arrange_sample_begin(world);
-                    }
-                }
+                super::arrange_source::sample_buttons(ui, p, tool, world, highlights);
                 super::arrange_source::selection_options(ui, p, tool, world);
                 super::browser_diagnostics::button(ui, p, tool, world);
                 if totals.local > 0 {

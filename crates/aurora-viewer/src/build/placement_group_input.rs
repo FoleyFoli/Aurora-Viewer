@@ -259,7 +259,10 @@ impl BuildTool {
                 .into_iter()
                 .chain(settings.select_limit())
                 .reduce(f32::min);
-            if world.objects.get(root).is_none_or(|o| Some(o.full_id) == self.staged_placer_root())
+            if world
+                .objects
+                .get(root)
+                .is_none_or(|o| self.staged_placer_roots().any(|id| id == o.full_id))
                 || point.is_none_or(|hit| !hit.is_finite() || limit.is_some_and(|max| hit.distance(world.agent.position) > max))
             {
                 return;
@@ -369,7 +372,10 @@ impl BuildTool {
         let input = &mut self.placement_group_input;
         input.gesture = match input.gesture {
             Gesture::Pressed { .. } => Gesture::Idle,
-            Gesture::Dragging => Gesture::Panel,
+            Gesture::Dragging => {
+                self.placement_group.cancel();
+                Gesture::Idle
+            }
             Gesture::Confirming => Gesture::Carry,
             other => other,
         };
@@ -394,15 +400,19 @@ impl BuildTool {
             return;
         }
         let valid = scene.is_some_and(|scene| self.group_pointer(world, settings, scene, cursor, true));
-        if matches!(self.placement_group_input.gesture, Gesture::Dragging | Gesture::Confirming) {
-            if valid && self.commit_placement_group(world) {
-                self.placement_group_input.forget_gesture();
-            } else {
+        let gesture = self.placement_group_input.gesture;
+        if matches!(gesture, Gesture::Dragging | Gesture::Confirming) && !(valid && self.commit_placement_group(world)) {
+            if gesture == Gesture::Confirming {
+                // An explicit Move selection command can be dropped again.
                 self.placement_group_input.gesture = Gesture::Carry;
+                return;
             }
-        } else {
-            self.placement_group_input.forget_gesture();
+            if let Some(issue) = self.placement_group.issue {
+                self.status = issue.message().into();
+            }
+            self.placement_group.cancel();
         }
+        self.placement_group_input.forget_gesture();
     }
 }
 
@@ -411,11 +421,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocked_group_releases_keep_carries_and_hold_dropped_drags_for_explicit_apply() {
+    fn blocked_group_releases_end_body_drags_and_keep_explicit_carries() {
         let mut tool = BuildTool::default();
         for (gesture, expected) in [
             (Gesture::Confirming, Gesture::Carry),
-            (Gesture::Dragging, Gesture::Panel),
+            (Gesture::Dragging, Gesture::Idle),
             (
                 Gesture::Pressed {
                     cursor: (100., 50.),

@@ -2,7 +2,7 @@
 
 Build 27 continues the corrected Arrange 26 Windows source kit on Aurora `455492caf`. The name shown in the Build floater is **Scene Builder**. Existing regional drafts, asset packs and settings keep their storage identifiers.
 
-**Validation status.** These notes describe the Build 27 implementation and the checks needed before distributing a Windows kit. The documentation commit alone contains no viewer binary or Build 27 source release.
+**Windows build.** Extract the kit, run **Build Release.cmd**, and open `Viewer-27-Release\aurora-viewer.exe`. **About** ends in `scene-builder.27`. From a Git checkout, the [same launchers](../tools/arrange-windows/README.md) are in `tools/arrange-windows`.
 
 ## Editing controls
 
@@ -30,7 +30,7 @@ On the same parcel with the same settings, compare one manual inventory drop, on
 
 ## Capturing timings on Windows
 
-From the extracted kit, run the following in PowerShell after building the Release profile.
+After building the Release profile, run **Trace Scene Builder.cmd** in the kit. It starts the optimized viewer and enables timing for this session. The equivalent PowerShell commands are below.
 
 ```powershell
 $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug,aurora_viewer::scene::arrange_preview=debug'
@@ -39,4 +39,12 @@ $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_
 
 Look for `Scene Builder preview`, `Scene Builder cache capture`, `Scene Builder cache cleanup`, `Scene Builder publish` and `Scene Builder Make Live` in the viewer's session log. The cache trace reports queueing, identity, appearance and removal. The publication trace identifies inventory versus duplicate, parcel and capacity waits, first world update, identity, final pose and land impact. The successful publication milestones are elapsed times from send. Compare adjacent milestones to estimate the time between them.
 
-The Windows build transcript in `build-logs` records compilation. Use the viewer session log for region and timing measurements.
+The viewer writes one `aurora-<pid>.log` per process under `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs`. The build transcript is under `build-logs`.
+
+| Timing record | Interpretation |
+| --- | --- |
+| Queue and parcel/preflight | Time before a source could be sent, including earlier pack work or a wait for parcel information. |
+| First candidate and verified identity | Distinguishes the first object update from confirmation that it belongs to the requested original. |
+| Cache capture | Reports the first outstanding requirement observed at each retry, such as linked parts, high-detail geometry, materials or base textures. The local capture-work field accumulates elapsed time inside capture attempts. |
+| Cache cleanup | Time until the region acknowledged removal of the identified temporary object. Other eligible samples can progress during that wait. |
+| Publish and Make Live | Identifies inventory rez or a verified duplicate, source lookup, local support checks, submission, first update, pose and LI. The batch total runs to the last confirmed placement. |

@@ -17050,7 +17050,7 @@ placer-unattributed = La région n’a pas fourni l’identifiant de la source. 
 
 ## Object Placer
 
-placer-title = Placement d’objets
+placer-title = Éditeur de scène
 placer-context = Placer dans le monde…
 placer-open = Ouvrir
 placer-manage-short = Packs
@@ -17118,7 +17118,7 @@ placer-min-scale = Échelle min.
 placer-max-scale = Échelle max.
 placer-scale-gesture = 100 % correspond aux dimensions d’origine de l’objet en inventaire. Maintenez Ctrl+Maj sur l’aperçu et déplacez la souris vers le haut pour agrandir ou vers le bas pour réduire. Vous pouvez aussi saisir une valeur ici.
 placer-scale-waiting = L’échelle devient disponible dès que l’objet en cours de placement est identifié.
-placer-scale-linked = Le placement d’objets redimensionne les prims individuelles. Cet objet est un ensemble lié.
+placer-scale-linked = L’éditeur de scène redimensionne les prims individuelles. Cet objet est un ensemble lié.
 placer-scale-grass = L’herbe Linden épouse naturellement le relief du terrain.
 placer-scale-restricted = Les droits de modification ou les restrictions en vigueur empêchent le redimensionnement de cet objet.
 placer-scale-active = Échelle · Déplacez la souris vers le haut pour agrandir ou vers le bas pour réduire.
@@ -17179,8 +17179,8 @@ placer-group-min-scale = Échelle aléatoire minimale
 placer-group-max-scale = Échelle aléatoire maximale
 placer-group-awaiting-echo = En attente de la confirmation de votre dernière modification par la région.
 
-### Arrange: source selection and placement
-arrange-title = Agencer
+### Scene Builder: source selection and placement
+arrange-title = Éditeur de scène
 arrange-ready = Prêt
 arrange-placing = Placement
 arrange-editing = Édition
@@ -17221,7 +17221,7 @@ arrange-draft-entries = Objets du brouillon
 arrange-draft-birth-column = Zone de rez initiale : X { $x }, Y { $y }, Z de { $low } à { $high }
 arrange-draft-birth-position = Position initiale du rez : { $x }, { $y }, { $z }
 arrange-draft-inspected-both = J’ai vérifié les deux positions dans la région
-arrange-publish-scale-waiting = Les dimensions d’origine de cet objet redimensionné sont nécessaires. Sélectionnez la source dans Arrange, attendez que son aperçu se charge, puis relancez la publication.
+arrange-publish-scale-waiting = Les dimensions d’origine de cet objet redimensionné sont nécessaires. Sélectionnez la source dans l’éditeur de scène, attendez que son aperçu se charge, puis relancez la publication.
 arrange-draft-birth-surface = La publication nécessite une surface proche aux coordonnées enregistrées. Rapprochez-vous ou attendez le chargement du terrain ou de l’objet de support.
 arrange-draft-find-uncertain = Vérifier un objet non confirmé
 arrange-draft-unloaded-item = Objet d’inventaire indisponible
@@ -17275,7 +17275,7 @@ arrange-draft-write-failed = Impossible d’enregistrer la dernière modificatio
 
 arrange-draft-direct-hint = Cliquez pour ajouter au brouillon local. Maj : hauteur · Ctrl : rotation · Ctrl+Maj : échelle · Alt : caméra.
 arrange-live-direct-hint = Cliquez pour placer dans la région. Maj : hauteur · Ctrl : rotation · Ctrl+Maj : échelle · Alt : caméra.
-arrange-line-viewport-help = Cliquez sur un terrain libre pour commencer une ligne. Cliquez sur un tracé enregistré ou sur l’un de ses objets pour le modifier.
+arrange-line-draw-snap-help = Cliquez sur le sol ou sur un repère d’accrochage pour commencer une ligne. Pour modifier une ligne enregistrée, utilisez « Rechercher une ligne » ou cliquez sur l’un de ses objets, à l’écart des repères.
 arrange-line-find = Rechercher une ligne…
 arrange-saved-lines = Lignes enregistrées
 arrange-line-number = Ligne { $number }
@@ -17357,14 +17357,14 @@ arrange-menu-original = Retrouver l’original
 arrange-menu-delete = Supprimer la sélection ({ $count })
 arrange-menu-split = Sélectionnez séparément les objets locaux ou en région pour les supprimer.
 arrange-menu-deselect = Désélectionner
-arrange-hide-prompt = Masquer « { $name } » dans Agencer ? Vous pourrez le rétablir en affichant les éléments masqués.
+arrange-hide-prompt = Masquer « { $name } » dans l’éditeur de scène ? Vous pourrez le rétablir en affichant les éléments masqués.
 arrange-unlink-prompt = Retirer le lien « { $name } » de « { $folder } » ? L’original reste dans l’inventaire.
-arrange-skip-browser-confirm = Ne plus demander dans Agencer
-arrange-hide-row = Masquer dans Agencer
+arrange-skip-browser-confirm = Ne plus demander dans l’éditeur de scène
+arrange-hide-row = Masquer dans l’éditeur de scène
 arrange-unlink-row = Retirer le lien du lot
-arrange-restore-row = Rétablir dans Agencer
+arrange-restore-row = Rétablir dans l’éditeur de scène
 arrange-show-hidden = Afficher les éléments masqués
-arrange-debug-history = Historique de débogage d’Agencer
+arrange-debug-history = Historique de débogage de l’éditeur de scène
 arrange-line-finish-curve = Terminer la courbe
 arrange-line-hit-tangent = 180°
 arrange-line-angle-assist = Accrochage angulaire

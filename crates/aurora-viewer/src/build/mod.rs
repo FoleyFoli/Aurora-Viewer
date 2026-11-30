@@ -2564,11 +2564,13 @@ impl BuildTool {
         if self.placer_waiting_for_identity() {
             return;
         }
-        if let Some(stage) = self.staged_placer_root()
-            && let Some((_, known)) = self.pending_create.as_mut()
-        {
-            // Never apply ordinary Create defaults to the staged inventory copy.
-            known.insert(stage);
+        if self.pending_create.is_some() {
+            let sample_roots = self.preparation.cache_root_ids();
+            if let Some((_, known)) = self.pending_create.as_mut() {
+                // Ordinary Create defaults must never affect any temporary sample.
+                known.extend(sample_roots);
+                known.extend(self.object_placer.excluded_root());
+            }
         }
         let Some((at, known)) = &self.pending_create else {
             return;
@@ -2763,7 +2765,7 @@ impl BuildTool {
                 .flat_map(|root| linking::members(world, root))
                 .filter_map(|i| world.objects.get(i).map(|o| o.full_id))
                 .chain(props.iter().map(|p| p.object_id))
-                .chain(self.staged_placer_root())
+                .chain(self.staged_placer_roots())
                 .chain(self.draft_receipt_roots())
                 .collect()
         } else {

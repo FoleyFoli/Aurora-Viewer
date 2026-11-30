@@ -224,7 +224,6 @@ struct RowResponse {
 #[derive(Clone, Copy)]
 pub(super) struct CacheBadges<'a> {
     pub scene: Option<&'a crate::scene::Scene>,
-    pub preparing: Option<Uuid>,
     pub preparation: &'a crate::build::object_placer::prepare::Preparation,
 }
 impl CacheBadges<'_> {
@@ -240,7 +239,7 @@ impl CacheBadges<'_> {
                     aurora_i18n::tr!("arrange-cache-ready")
                 },
             )
-        } else if self.preparing == Some(item) {
+        } else if self.preparation.preparing_items().any(|id| id == item) {
             ("clock-filled", p.amber, aurora_i18n::tr!("arrange-cache-working"))
         } else if let Some(why) = self.preparation.item_problem(item) {
             ("alert-triangle-filled", p.amber, why)

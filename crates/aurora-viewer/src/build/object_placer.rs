@@ -35,6 +35,7 @@ pub(in crate::build) use draft_input::LayoutInputs;
 pub(crate) use selection::{ArrangeMenuPick, ArrangeMenuSelection};
 mod history;
 pub(super) mod prepare;
+pub(crate) use prepare::MAX_CACHE_SAMPLES;
 mod preview_history;
 pub(super) mod publish;
 
@@ -326,8 +327,6 @@ struct Variation {
     item: Uuid,
     source: Option<Uuid>,
     angle: f32,
-    // The Rotation value entered before this copy's first aim, in degrees.
-    fixed_heading: f32,
     seed: u64,
     size: Option<((u16, u16), u16)>,
     edits: PreviewEdits,
@@ -366,7 +365,7 @@ struct Adjustment {
     mode: PlacementAdjustment,
     start: f32,
     travel: f32,
-    before: PreviewEdits,
+    before: preview_history::State,
     aim: Aim,
     ray: (Vec3, Vec3),
     source: Option<Uuid>,
@@ -489,7 +488,7 @@ pub(crate) struct ObjectPlacer {
     pub(crate) sources: PlacerSources,
     pub(crate) mode: SurfaceMode,
     offsets: AssetOffsets,
-    next_heading: f32,
+    manual_heading: f32,
     locked_axes: [Option<f32>; 3],
     pub(crate) random_rotation: bool,
     pub(crate) random_scale: bool,
@@ -538,7 +537,7 @@ impl Default for ObjectPlacer {
             sources: Default::default(),
             mode: SurfaceMode::default(),
             offsets: AssetOffsets::default(),
-            next_heading: 0.0,
+            manual_heading: 0.0,
             locked_axes: Default::default(),
             random_rotation: false,
             random_scale: false,
@@ -715,7 +714,7 @@ impl ObjectPlacer {
                 .map(|(_, item, _, _)| item)
         })
     }
-    fn excluded_root(&self) -> Option<Uuid> {
+    pub(super) fn excluded_root(&self) -> Option<Uuid> {
         let r = self.receipt.as_ref().filter(|r| !r.disputed)?;
         r.root
             .or_else(|| (r.queried.len() == 1).then(|| r.queried.iter().copied().next()).flatten())
@@ -802,6 +801,7 @@ impl ObjectPlacer {
         self.offsets.flush();
         self.sources.close_picker();
         self.retire_stage();
+        self.manual_heading = 0.;
     }
 
     // Returning to the contact cursor discards just the staged copy. A
@@ -814,7 +814,6 @@ impl ObjectPlacer {
         self.blur();
         self.visual_pose = None;
         self.variation = None;
-        self.next_heading = 0.;
         if let Some(r) = self.receipt.as_mut()
             && !r.cancelled
         {
@@ -847,7 +846,6 @@ impl ObjectPlacer {
                 item,
                 source: self.sources.selected,
                 angle,
-                fixed_heading: std::mem::take(&mut self.next_heading),
                 seed: (seed >> 64) as u64,
                 size: None,
                 edits: PreviewEdits::default(),
@@ -910,24 +908,23 @@ impl ObjectPlacer {
     }
 
     pub(crate) fn current_heading(&self) -> f32 {
-        let Some(v) = &self.variation else { return self.next_heading };
-        v.edits.angle.unwrap_or_else(|| {
-            if self.random_rotation {
-                v.angle.to_degrees()
-            } else {
-                v.fixed_heading
-            }
-        })
+        if self.random_rotation
+            && let Some(v) = &self.variation
+        {
+            return v.edits.angle.unwrap_or_else(|| v.angle.to_degrees());
+        }
+        self.manual_heading
     }
     pub(crate) fn set_current_heading(&mut self, degrees: f32) {
         if !degrees.is_finite() {
             return;
         }
-        if let Some(v) = &mut self.variation {
+        if self.random_rotation
+            && let Some(v) = &mut self.variation
+        {
             v.edits.angle = Some(degrees);
         } else {
-            // An explicit choice entered before a preview is available.
-            self.next_heading = degrees;
+            self.manual_heading = degrees;
         }
     }
     fn select_account(&mut self, agent: Uuid) {
@@ -1061,7 +1058,7 @@ impl ObjectPlacer {
             mode,
             start,
             travel: 0.,
-            before: v.edits,
+            before: self.preview_edit_state().unwrap(),
             aim,
             ray,
             source,
@@ -1118,7 +1115,8 @@ impl ObjectPlacer {
         a.travel += if mode == PlacementAdjustment::Rotation { dx } else { -dy };
         let value = mode.value_at(a.start, a.travel);
         match mode {
-            PlacementAdjustment::Rotation => v.edits.angle = Some(value),
+            PlacementAdjustment::Rotation if self.random_rotation => v.edits.angle = Some(value),
+            PlacementAdjustment::Rotation => self.manual_heading = value,
             PlacementAdjustment::Offset => v.edits.offset = Some(value),
             PlacementAdjustment::Scale => v.edits.size = Some(value as u16),
         }
@@ -1130,21 +1128,17 @@ impl ObjectPlacer {
             return;
         };
         if cancel {
-            v.edits = a.before;
+            v.edits = a.before.edits;
+            self.manual_heading = a.before.manual_heading;
             return;
         }
-        let before = preview_history::State {
-            edits: a.before,
-            locked_axes: self.locked_axes,
-            offset: self.offsets.get(a.aim.item),
-        };
         if a.mode == PlacementAdjustment::Offset
             && let Some(offset) = v.edits.offset.take()
         {
             self.offsets.set(a.aim.item, offset);
             self.offsets.flush();
         }
-        self.finish_preview_edit(Some(before), None);
+        self.finish_preview_edit(Some(a.before), None);
     }
 }
 
@@ -1174,7 +1168,7 @@ impl BuildTool {
     /// this tool, an owned selection with verified inventory properties, or a
     /// confirmed publication in this account's draft. These ids stay local.
     pub(crate) fn arrange_visual_source(&self, world: &World, item: Uuid) -> Option<(Uuid, Option<(Vec3, Quat)>)> {
-        if let Some((id, root, size, rot)) = self.prepare_sample().filter(|(id, ..)| *id == item) {
+        if let Some((id, root, size, rot)) = self.prepare_samples().find(|(id, ..)| *id == item) {
             debug_assert_eq!(id, item);
             return Some((root, Some((size, rot))));
         }
@@ -1350,9 +1344,19 @@ impl BuildTool {
     }
 
     pub(crate) fn staged_placer_root(&self) -> Option<Uuid> {
+        self.staged_placer_roots().next()
+    }
+
+    pub(crate) fn staged_placer_roots(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.object_placer
             .excluded_root()
-            .or_else(|| self.prepare_sample().map(|(_, root, ..)| root))
+            .into_iter()
+            .chain(self.preparation.cache_root_ids())
+    }
+
+    pub(super) fn staged_root_indices(&self, world: &World) -> super::placer_surface::StagedRoots {
+        let mut indices = self.staged_placer_roots().filter_map(|id| world.objects.index_of_uuid(&id));
+        super::placer_surface::StagedRoots(std::array::from_fn(|_| indices.next()))
     }
 
     pub(crate) fn placer_cleanup_pending(&self) -> bool {
@@ -1553,6 +1557,7 @@ impl BuildTool {
             self.object_placer.leave();
             return;
         };
+        let excluded = self.staged_root_indices(world);
         let p = &mut self.object_placer;
         if let Some(transfer) = p.receipt.as_ref().and_then(|r| r.transfer) {
             // The confirmed click is in flight. Keep its world contact and
@@ -1651,7 +1656,6 @@ impl BuildTool {
         // MaxSelectDistance is measured from the avatar, not an orbiting camera.
         let ray = previous_ray.unwrap_or_else(|| self.placement_aim.ray(&self.cam, cursor));
         let far = s.select_limit().map_or(512., |limit| ray.0.distance(world.agent.position) + limit);
-        let excluded = p.excluded_root();
         let hit = if let Some(anchor) = locked {
             let target = anchor.support.and_then(|id| world.objects.index_of_uuid(&id));
             if anchor.mode == SurfaceMode::Navmesh {
@@ -1937,6 +1941,10 @@ impl BuildTool {
         if !self.open || self.tool != Tool::ObjectPlacer || p.sources.current_item(world) != Some(aim.item) {
             return;
         }
+        if press.adjusting && press.yaw != 0. {
+            let heading = (p.current_heading() + press.yaw.to_degrees()).rem_euclid(360.);
+            self.object_placer.set_current_heading(heading);
+        }
         if self.follow_preview(world, aim, now, true) {
             self.keep_placer_copy(world, aim, now);
             return;
@@ -2003,6 +2011,10 @@ impl BuildTool {
     }
 
     fn keep_placer_copy(&mut self, world: &World, aim: Aim, now: Instant) {
+        self.keep_placer_copy_after_observation(world, aim, now, None);
+    }
+
+    fn keep_placer_copy_after_observation(&mut self, world: &World, aim: Aim, now: Instant, identified_at: Option<Instant>) {
         self.object_placer.locked = None;
         self.object_placer.released = None;
         // This UUID is already in the world. Relinquishing it is the commit.
@@ -2031,9 +2043,15 @@ impl BuildTool {
                 .parcel
                 .record_pool_commit(t.pool, t.before.saturating_add(reserve), now);
         } else {
-            self.object_placer
-                .parcel
-                .record_commit(r.baseline.saturating_add(reserve).max(r.settled_used.unwrap_or_default()), now);
+            let minimum = r.baseline.saturating_add(reserve).max(r.settled_used.unwrap_or_default());
+            let accounted = identified_at.is_some_and(|at| {
+                self.object_placer
+                    .parcel
+                    .observed_publication(r.origin_pool, r.origin_parcel, minimum, at, now)
+            });
+            if !accounted {
+                self.object_placer.parcel.record_commit(minimum, now);
+            }
         }
         if r.transfer.is_some_and(|t| t.detached) || r.source != self.object_placer.sources.selected {
             self.status.clear();
@@ -2068,6 +2086,21 @@ impl BuildTool {
         if self.preparing_previews() {
             return;
         }
+        self.send_placement_birth(world, s, aim, handle, now, birth);
+    }
+
+    // Automatic cache sampling owns the single unresolved birth lane and may
+    // overlap only already-attributed samples. Parcel and permission gates below
+    // are shared by both callers.
+    fn send_placement_birth(
+        &mut self,
+        world: &World,
+        s: &BuildSettings,
+        aim: Aim,
+        handle: RegionHandle,
+        now: Instant,
+        birth: PlacementBirth,
+    ) {
         let id = aim.item;
         let p = &self.object_placer;
         if !p.parcel.rez_allowed(world, now) {
@@ -3505,6 +3538,9 @@ mod tests {
             h.tool.arrange_hover(&h.world, &s, Some(&scene), cursor, mods, false);
             let (id, before) = h.tool.direct_draft_guide(&h.world, &scene).unwrap();
             assert_ne!(Some(id), previous);
+            if previous.is_some() {
+                assert_eq!(before.heading, 90., "the next placed asset inherits the manual rotation");
+            }
             let start_offset = before.offset;
             assert!(h.tool.object_placer.visual_pose.is_none());
             for mode in [PlacementAdjustment::Rotation, PlacementAdjustment::Offset] {
@@ -4646,7 +4682,7 @@ mod tests {
     }
 
     #[test]
-    fn placer_rotation_entered_before_aim_is_consumed_by_one_copy() {
+    fn placer_manual_heading_survives_stamps_and_source_changes_until_reset() {
         let mut p = ObjectPlacer::default();
         let first = Uuid::new_v4();
         let next = Uuid::new_v4();
@@ -4660,12 +4696,15 @@ mod tests {
         p.random_rotation = true;
         assert_eq!(p.sample_angle(first), random);
         p.random_rotation = false;
-        assert_eq!(p.sample_angle(next), 0., "cycling starts at authored rotation");
+        assert_eq!(p.sample_angle(next), 35_f32.to_radians());
         p.variation = None;
         p.set_current_heading(52.);
         assert_eq!(p.sample_angle(first), 52_f32.to_radians());
         p.variation = None; // a committed copy drops its draw
-        assert_eq!(p.sample_angle(first), 0., "repeating starts at authored rotation");
+        assert_eq!(p.sample_angle(first), 52_f32.to_radians());
+        p.reset_rotation();
+        p.variation = None;
+        assert_eq!(p.sample_angle(first), 0.);
     }
 
     #[test]
@@ -4790,7 +4829,7 @@ mod tests {
         p.set_current_heading(37.);
         p.variation = None;
         p.sample_angle(item);
-        assert_eq!(p.current_heading(), 0.);
+        assert_eq!(p.current_heading(), 37.);
         assert_eq!(p.sample_size(item), ORIGINAL);
     }
 
@@ -4972,7 +5011,7 @@ mod tests {
         p.set_current_scale_percent(122);
         p.random_rotation = false;
         p.random_scale = false;
-        assert!((p.sample_angle(h.first).to_degrees() - edited).abs() < 0.001);
+        assert_eq!(p.sample_angle(h.first), 0., "return to the manual heading");
         assert_eq!(p.sample_size(h.first), 122);
         p.random_rotation = true;
         p.random_scale = true;

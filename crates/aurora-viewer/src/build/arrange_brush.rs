@@ -272,9 +272,9 @@ impl BuildTool {
         };
         let drafts = self.draft_inventory_input();
         let has_source = self.object_placer.sources.current_item(world).is_some();
-        let sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
+        let sample_root = self.staged_root_indices(world);
         let brush = &mut self.arrange_brush;
-        brush.surfaces.sample_root = sample_root;
+        brush.surfaces.sample_roots = sample_root;
         if brush.mode.is_some_and(|m| m != mode) {
             brush.clear();
         }

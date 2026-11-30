@@ -1,4 +1,4 @@
-//! One-at-a-time sampling of copyable inventory objects. The offer
+//! Bounded sampling of copyable inventory objects. Only one unresolved birth may be in flight. The offer
 //! freezes item IDs; moving the pointer or browsing a different source cannot
 //! redirect a live sample. The existing UUID-checked cleanup owns every rez.
 use super::*;
@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 // A no-target RezObject carries its supplied endpoint with BypassRaycast.
 // Leave room inside the interest/reach boundary, and never fall back to feet.
+pub(crate) const MAX_CACHE_SAMPLES: usize = 3;
 const TARGET_HEIGHT: f32 = 100.;
 const MIN_HEIGHT: f32 = 32.;
 fn overhead_site(position: Vec3, draw_distance: f32, reach: Option<f32>) -> Option<Vec3> {
@@ -33,6 +34,11 @@ struct Run {
     done: usize,
     contact: Vec3,
     on_terrain: bool,
+    queued: Instant,
+    admitted: Instant,
+    first_update: Option<Instant>,
+    publishing_item: Option<bool>,
+    capacity_wait: Option<Instant>,
     deadline: Instant,
     removed: Option<Uuid>,
     identity_ready: Option<Instant>,
@@ -55,6 +61,7 @@ struct Automatic {
     on_terrain: bool,
     pack_key: Option<(Option<Uuid>, u64, u64, u64)>,
     pack_queue: VecDeque<Uuid>,
+    pack_queued: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,11 +77,48 @@ pub(in crate::build) struct Preparation {
     pub(in crate::build) notice: String,
     offer: Option<Offer>,
     run: Option<Run>,
+    streaming: Vec<Run>,
+    retiring: Vec<Receipt>,
     cleanup: Option<Receipt>,
     automatic: Automatic,
 }
 
 impl Preparation {
+    fn runs(&self) -> impl Iterator<Item = &Run> {
+        self.run.iter().chain(&self.streaming)
+    }
+
+    pub(in crate::build) fn cache_root_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.runs()
+            .filter_map(|run| run.stage.excluded_root())
+            .chain(self.retiring.iter().filter_map(|r| r.root))
+            .chain(self.cleanup.iter().filter_map(|r| r.root))
+    }
+
+    fn cleanup_count(&self) -> usize {
+        usize::from(self.cleanup.is_some()) + self.retiring.len()
+    }
+
+    // A fresh report can already count active samples. Reserving them again
+    // is conservative and lets a crowded parcel fall back to serial caching.
+    fn room_for_overlap(&self, pool: Option<(RegionHandle, Uuid, i32)>, free: i32, wanted: i32) -> bool {
+        let mut remaining = free;
+        for r in self.streaming.iter().filter_map(|r| r.stage.receipt.as_ref()).chain(&self.retiring) {
+            if Some(r.origin_pool) != pool {
+                return false;
+            }
+            let Some(cost) = r.confirmed_cost else { return false };
+            remaining = remaining.saturating_sub(i32::try_from(cost).unwrap_or(i32::MAX));
+        }
+        remaining >= wanted
+    }
+
+    pub(in crate::build) fn preparing_items(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.runs()
+            .filter_map(|r| r.offer.items.front().copied())
+            .chain(self.automatic.passive.filter(|p| Instant::now() < p.until).map(|p| p.item))
+    }
+
     pub(in crate::build) fn item_problem(&self, item: Uuid) -> Option<&str> {
         self.automatic.attempted.get(&item).and_then(|(_, reason)| reason.as_deref())
     }
@@ -82,7 +126,7 @@ impl Preparation {
 
 impl BuildTool {
     pub(crate) fn preparing_previews(&self) -> bool {
-        self.preparation.run.is_some() || self.preparation.cleanup.is_some()
+        self.preparation.runs().next().is_some() || self.preparation.cleanup_count() > 0
     }
     #[cfg(test)]
     pub(in crate::build) fn prepare_offer_count(&self) -> Option<usize> {
@@ -93,10 +137,17 @@ impl BuildTool {
         self.preparation.run.as_ref().map(|r| (r.done, r.total))
     }
     pub(in crate::build) fn prepare_sample(&self) -> Option<(Uuid, Uuid, Vec3, Quat)> {
-        let p = &self.preparation.run.as_ref()?.stage;
-        let r = p.receipt.as_ref().filter(|r| !r.cancelled && !r.disputed)?;
-        let s = p.samples.get(&r.item)?;
-        Some((r.item, r.root?, s.authored_size, s.authored_rotation))
+        self.prepare_samples().next()
+    }
+    pub(in crate::build) fn prepare_samples(&self) -> impl Iterator<Item = (Uuid, Uuid, Vec3, Quat)> + '_ {
+        self.preparation.runs().filter_map(|run| {
+            let r = run.stage.receipt.as_ref().filter(|r| !r.cancelled && !r.disputed)?;
+            let sample = run.stage.samples.get(&r.item)?;
+            Some((r.item, r.root?, sample.authored_size, sample.authored_rotation))
+        })
+    }
+    pub(crate) fn preparing_items(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.preparation.preparing_items()
     }
     pub(in crate::build) fn prepare_waits_for_identity(&self) -> bool {
         self.preparation
@@ -106,7 +157,7 @@ impl BuildTool {
             .is_some_and(|r| r.root.is_none() && !r.disputed)
     }
     pub(in crate::build) fn prepare_accepts_cost(&self, id: Uuid, tag: u64) -> bool {
-        self.preparation.run.as_ref().is_none_or(|r| r.stage.accepts_cost_reply(id, tag))
+        self.preparation.runs().all(|r| r.stage.accepts_cost_reply(id, tag))
     }
     #[cfg(test)]
     pub(in crate::build) fn offer_draft_previews(&mut self, world: &World, scene: &Scene) {
@@ -142,7 +193,11 @@ impl BuildTool {
             && self.draft_context_matches(world)
             && !self.unresolved_draft_submission()
             && !self.draft_publishing()
-            && !self.placer_cleanup_pending()
+            && self.preparation.run.is_none()
+            && self.preparation.cleanup.is_none()
+            && self.object_placer.receipt.is_none()
+            && self.object_placer.history.replay_receipt().is_none()
+            && self.preparation.streaming.len() + self.preparation.retiring.len() < MAX_CACHE_SAMPLES
             && self.object_placer.next_preview.is_none_or(|until| Instant::now() >= until)
             && self.pending_create.is_none()
             && !self.object_placer.history.busy()
@@ -213,7 +268,21 @@ impl BuildTool {
         }
         self.preparation.notice.clear();
         self.preparation.run = Some(Run {
+            queued: if offer.automatic
+                && offer
+                    .items
+                    .front()
+                    .is_some_and(|id| self.preparation.automatic.pack_queue.front() == Some(id))
+            {
+                self.preparation.automatic.pack_queued.unwrap_or(now)
+            } else {
+                now
+            },
             offer,
+            admitted: now,
+            first_update: None,
+            publishing_item: None,
+            capacity_wait: None,
             stage: Box::default(),
             #[cfg(test)]
             total,
@@ -243,13 +312,78 @@ impl BuildTool {
             };
             receipt.cache_cleanup_until = Some(now + grace);
         }
+        if run.offer.automatic && receipt.root.is_some() {
+            self.preparation.retiring.push(receipt);
+            return;
+        }
         run.removed = receipt.root;
         // An unrelated native operation may already own the ordinary receipt.
         // Keep both identities until its cleanup slot becomes free.
         self.preparation.cleanup = Some(receipt);
         self.resume_prepare_cleanup(world, now);
     }
+    // All retiring roots have a verified UUID and local ID. Use the normal
+    // DeRez ownership and permission checks without lending an unrelated
+    // Place gesture's receipt, pointer state, retry state or status to cleanup.
+    fn keep_retiring_sample(&mut self, receipt: &mut Receipt, world: &World, now: Instant) -> bool {
+        let (Some(root), Some(local)) = (receipt.root, receipt.local_id) else {
+            return false;
+        };
+        if receipt.agent != world.agent_id {
+            return false;
+        }
+        if !world.regions.contains_key(&receipt.handle) {
+            self.props.remove(&root);
+            self.object_placer.deferred.push(DeferredRemoval {
+                root,
+                region: receipt.handle,
+                local,
+                sent: None,
+            });
+            self.object_placer.parcel.invalidate();
+            log::debug!(
+                "Scene Builder cache cleanup {}: deferring {root} until its circuit returns",
+                receipt.item
+            );
+            return false;
+        }
+        let Some(index) = Self::preview_index(world, receipt) else {
+            self.object_placer.parcel.invalidate();
+            if let Some(at) = receipt.removal_sent {
+                log::info!(
+                    "Scene Builder cache cleanup {}: {root} left the world {} ms after removal request",
+                    receipt.item,
+                    now.saturating_duration_since(at).as_millis()
+                );
+            }
+            return false;
+        };
+        if now < receipt.next_probe
+            || receipt
+                .removal_sent
+                .is_some_and(|at| now.saturating_duration_since(at) < REPLY_TIMEOUT)
+        {
+            return true;
+        }
+        receipt.next_probe = now + PROBE_INTERVAL;
+        match self.remove_placer_root(world, index, root, receipt.agent) {
+            Removal::Sent => receipt.removal_sent = Some(now),
+            Removal::Querying | Removal::Restricted => receipt.next_probe = now + Duration::from_secs(1),
+            Removal::Foreign => {
+                log::debug!(
+                    "Scene Builder cache cleanup {}: released {root} after its ownership changed",
+                    receipt.item
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     fn resume_prepare_cleanup(&mut self, world: &World, now: Instant) {
+        let mut retiring = std::mem::take(&mut self.preparation.retiring);
+        retiring.retain_mut(|receipt| self.keep_retiring_sample(receipt, world, now));
+        self.preparation.retiring = retiring;
         if self.object_placer.receipt.is_none()
             && let Some(receipt) = self.preparation.cleanup.take()
         {
@@ -258,16 +392,19 @@ impl BuildTool {
         }
     }
     pub(crate) fn cancel_draft_preparation(&mut self, world: &World) {
-        if self.preparation.offer.is_some() || self.preparation.run.is_some() {
+        if self.preparation.offer.is_some() || self.preparing_previews() {
             self.preparation.automatic.scope = Some((self.object_placer.sources.selected, self.object_placer.sources.manual_revision));
             self.preparation.automatic.paused = true;
         }
         self.preparation.offer = None;
         self.resume_prepare_cleanup(world, Instant::now());
-        if let Some(mut run) = self.preparation.run.take() {
+        let mut runs = std::mem::take(&mut self.preparation.streaming);
+        runs.extend(self.preparation.run.take());
+        for mut run in runs {
             self.retire_prepare_sample(&mut run, world, Instant::now());
             self.preparation.notice = aurora_i18n::tr!("arrange-prepare-stopped").into();
         }
+        self.resume_prepare_cleanup(world, Instant::now());
     }
     pub(in crate::build) fn dispute_prepare_identity(&mut self) {
         if let Some(r) = self.preparation.cleanup.as_mut().filter(|r| r.root.is_none()) {
@@ -298,28 +435,11 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn auto_preparing(&self) -> bool {
-        self.preparation.run.as_ref().is_some_and(|run| run.offer.automatic)
-    }
-
-    pub(crate) fn preparing_item(&self) -> Option<Uuid> {
-        self.preparation
-            .run
-            .as_ref()
-            .and_then(|r| r.offer.items.front().copied())
-            .or_else(|| {
-                self.preparation
-                    .automatic
-                    .passive
-                    .filter(|p| Instant::now() < p.until)
-                    .map(|p| p.item)
-            })
+        self.preparation.runs().any(|run| run.offer.automatic) || !self.preparation.retiring.is_empty()
     }
 
     pub(in crate::build) fn auto_preparing_item(&self, item: Uuid) -> bool {
-        self.preparation
-            .run
-            .as_ref()
-            .is_some_and(|run| run.offer.items.front() == Some(&item))
+        self.preparation.runs().any(|run| run.offer.items.front() == Some(&item))
     }
 
     pub(in crate::build) fn passive_preview_item(&self, item: Uuid) -> bool {
@@ -394,14 +514,19 @@ impl BuildTool {
         if automatic.pack_key != Some(pack_key) {
             automatic.pack_key = Some(pack_key);
             automatic.pack_queue.clear();
+            automatic.pack_queued = Some(now);
             if sources.selected.is_some_and(|row| {
                 row != world.inventory.root && super::super::object_placer_source::selectable_folder(&world.inventory, row)
             }) {
                 automatic.pack_queue.extend(sources.warm_candidates());
             }
         }
+        let busy = &self.preparation.streaming;
+        let retiring = &self.preparation.retiring;
         let eligible = |id: &Uuid| {
-            scene.arrange_can_sample(*id)
+            !busy.iter().any(|r| r.offer.items.front() == Some(id))
+                && !retiring.iter().any(|r| r.item == *id)
+                && scene.arrange_can_sample(*id)
                 && world
                     .inventory
                     .items
@@ -492,7 +617,7 @@ impl BuildTool {
         if let Some(&id) = run.offer.items.front() {
             if reason != aurora_i18n::tr!("arrange-prepare-stopped") {
                 log::debug!(
-                    "Arrange preview failed for {:?} ({}): {:?}",
+                    "Scene Builder preview failed for {:?} ({}): {:?}",
                     world.inventory.items.get(&id).map_or("<unavailable>", |row| row.name.as_str()),
                     if run.on_terrain { "terrain" } else { "overhead" },
                     reason
@@ -512,17 +637,46 @@ impl BuildTool {
             self.preparation.offer = None;
         }
         if self.preparation.run.is_none()
+            && self.preparation.streaming.len() + self.preparation.retiring.len() < MAX_CACHE_SAMPLES
             && let Some(scene) = scene
         {
             self.start_missing_preview(world, s, scene, now);
         }
-        let Some(mut run) = self.preparation.run.take() else { return };
+        // Only one unidentified birth is allowed. A verified root can wait
+        // for render data and clean up independently of subsequent births.
+        for _ in 0..self.preparation.streaming.len() {
+            let run = self.preparation.streaming.remove(0);
+            if let Some(run) = self.advance_cache_run(run, world, s, scene, now) {
+                self.preparation.streaming.push(run);
+            }
+        }
+        if let Some(run) = self.preparation.run.take()
+            && let Some(run) = self.advance_cache_run(run, world, s, scene, now)
+        {
+            if run.offer.automatic
+                && run
+                    .stage
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.root.is_some() && !r.cancelled && !r.disputed)
+            {
+                self.preparation.streaming.push(run);
+            } else {
+                self.preparation.run = Some(run);
+            }
+        }
+        if !self.preparation.retiring.is_empty() {
+            self.resume_prepare_cleanup(world, now);
+        }
+    }
+
+    fn advance_cache_run(&mut self, mut run: Run, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) -> Option<Run> {
         if self.draft_publishing() && run.offer.automatic && run.stage.receipt.is_none() && run.removed.is_none() {
             // An unsent warmup has no simulator work to reconcile.
             if let Some(item) = run.offer.items.front() {
                 self.preparation.automatic.attempted.remove(item);
             }
-            return;
+            return None;
         }
         let valid = !run.interrupted
             && s.arrange_cache_on_surface == run.on_terrain
@@ -551,22 +705,26 @@ impl BuildTool {
                 aurora_i18n::tr!("arrange-prepare-stopped")
             };
             self.stop_preview_run(&mut run, world, now, reason.into());
-            return;
+            return None;
         }
         if let Some(root) = run.removed {
             // Releasing a sample is not complete until its world UUID is gone.
             if self.object_placer.receipt.is_some() || world.objects.index_of_uuid(&root).is_some() {
-                self.preparation.run = Some(run);
-                return;
+                return Some(run);
             }
             run.removed = None;
+            // A manual multi-item offer serializes through the previous UUID's
+            // removal. Charge that wait to the next item's time in the queue.
+            run.admitted = now;
+            run.first_update = None;
+            run.capacity_wait = None;
+            run.publishing_item = None;
             run.next = now;
             run.deadline = now + REPLY_TIMEOUT;
             self.object_placer.parcel.invalidate();
         }
         if now < run.next || self.pending_create.is_some() || self.object_placer.history.busy() {
-            self.preparation.run = Some(run);
-            return;
+            return Some(run);
         }
         let scene = scene.unwrap();
         run.next = now + Duration::from_millis(40);
@@ -582,11 +740,13 @@ impl BuildTool {
         }
         let Some(id) = run.offer.items.front().copied() else {
             self.preparation.notice = aurora_i18n::tr!("arrange-prepare-finished", count = run.done).into();
-            return;
+            return None;
         };
-        if crate::app::inventory_drag::placer_cargo(world, id).is_none() || self.object_placer.receipt.is_some() {
+        if crate::app::inventory_drag::placer_cargo(world, id).is_none()
+            || (run.stage.receipt.is_none() && self.object_placer.receipt.is_some())
+        {
             self.stop_preview_run(&mut run, world, now, aurora_i18n::tr!("arrange-prepare-stopped").into());
-            return;
+            return None;
         }
         if run.stage.sources.selected != Some(id) {
             run.stage.select_account(world.agent_id);
@@ -604,6 +764,15 @@ impl BuildTool {
         let mut reason = None;
         if started {
             self.update_placer_receipt(world, now);
+            if run.first_update.is_none()
+                && self
+                    .object_placer
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.root.is_some() || !r.queried.is_empty())
+            {
+                run.first_update = Some(now);
+            }
             stop = self.object_placer.receipt.as_ref().is_none_or(|r| r.disputed || r.cancelled)
                 || self.object_placer.retry_on_click.is_some();
             if stop
@@ -637,7 +806,34 @@ impl BuildTool {
                 }
                 reason = Some(message);
                 stop = true;
-            } else if self.object_placer.parcel.admission(now).is_some() {
+            } else if let Some((used, maximum)) = self.object_placer.parcel.admission(now) {
+                let current = &self.object_placer;
+                let wanted = current
+                    .samples
+                    .get(&id)
+                    .filter(|s| s.fresh_rez)
+                    .and_then(|s| s.quote(s.authored_size))
+                    .map_or(UNMEASURED_HEADROOM, |cost| i32::try_from(cost).unwrap_or(i32::MAX));
+                if (!self.preparation.streaming.is_empty() || !self.preparation.retiring.is_empty())
+                    && !self
+                        .preparation
+                        .room_for_overlap(current.parcel.owner_pool(now), maximum.saturating_sub(used), wanted)
+                {
+                    std::mem::swap(&mut self.object_placer, &mut run.stage);
+                    std::mem::swap(&mut self.object_placer.parcel, &mut run.stage.parcel);
+                    if run.capacity_wait.is_none() {
+                        log::debug!("Scene Builder preview {id}: waiting for earlier samples to confirm LI or release parcel capacity");
+                        run.capacity_wait = Some(now);
+                    }
+                    run.deadline = now + REPLY_TIMEOUT;
+                    return Some(run);
+                }
+                if let Some(at) = run.capacity_wait.take() {
+                    log::debug!(
+                        "Scene Builder preview {id}: waited {} ms for parcel capacity",
+                        now.saturating_duration_since(at).as_millis()
+                    );
+                }
                 self.object_placer.parcel.leave_surface();
                 let aim = Aim {
                     item: id,
@@ -656,7 +852,7 @@ impl BuildTool {
                 } else {
                     PlacementBirth::AtPosition
                 };
-                self.request_placement_birth(world, s, aim, run.offer.region, now, birth);
+                self.send_placement_birth(world, s, aim, run.offer.region, now, birth);
                 stop = self.object_placer.receipt.is_none();
                 if stop && !self.status.is_empty() {
                     reason = Some(self.status.clone());
@@ -687,7 +883,31 @@ impl BuildTool {
         if stop {
             let reason = reason.unwrap_or_else(|| aurora_i18n::tr!("arrange-prepare-stopped").into());
             self.stop_preview_run(&mut run, world, now, reason);
-            return;
+            return None;
+        }
+        if run.offer.automatic
+            && self.draft_publishing()
+            && let Some(r) = run.stage.receipt.as_ref().filter(|r| r.root.is_some())
+            && !scene.has_arrange_template(id)
+        {
+            let needed = *run.publishing_item.get_or_insert_with(|| self.queued_publish_uses_item(id));
+            if !needed || r.confirmed_cost.is_some() {
+                let elapsed = now.saturating_duration_since(r.started);
+                // Publish only needs the original-size quote; leave uncaptured
+                // appearances in the pack queue to finish after publication.
+                run.stage.remember_draft_scale(world, id);
+                if let Some(sample) = run.stage.samples.remove(&id) {
+                    self.object_placer.samples.insert(id, sample);
+                }
+                log::info!(
+                    "Scene Builder cache {id}: yielded verified sample to Make Live after {} ms",
+                    elapsed.as_millis()
+                );
+                self.preparation.automatic.attempted.remove(&id);
+                self.preparation.automatic.pack_key = None;
+                self.retire_prepare_sample(&mut run, world, now);
+                return None;
+            }
         }
         if let Some(receipt) = run.stage.receipt.as_ref()
             && receipt.root.is_some()
@@ -698,8 +918,11 @@ impl BuildTool {
             let ready = *run.appearance_ready.get_or_insert_with(|| {
                 let identified = run.identity_ready.unwrap_or(now);
                 log::info!(
-                    "Arrange preview {}: simulator identity {} ms, appearance {} ms",
+                    "Scene Builder preview {}: queue {} ms, parcel/preflight {} ms, first candidate {:?} ms, simulator identity {} ms, appearance {} ms",
                     id,
+                    run.admitted.saturating_duration_since(run.queued).as_millis(),
+                    receipt.started.saturating_duration_since(run.admitted).as_millis(),
+                    run.first_update.map(|at| at.saturating_duration_since(receipt.started).as_millis()),
                     identified.saturating_duration_since(receipt.started).as_millis(),
                     now.saturating_duration_since(identified).as_millis()
                 );
@@ -708,8 +931,7 @@ impl BuildTool {
             if receipt.confirmed_cost.is_none()
                 && (!run.offer.automatic || now.saturating_duration_since(ready) < Duration::from_millis(80))
             {
-                self.preparation.run = Some(run);
-                return;
+                return Some(run);
             }
             run.appearance_ready = None;
             run.identity_ready = None;
@@ -719,11 +941,14 @@ impl BuildTool {
             }
             self.preparation.automatic.attempted.remove(&id);
             self.retire_prepare_sample(&mut run, world, now);
+            if run.offer.automatic {
+                return None;
+            }
             run.offer.items.pop_front();
             run.done += 1;
             run.deadline = now + REPLY_TIMEOUT;
         }
-        self.preparation.run = Some(run);
+        Some(run)
     }
 }
 

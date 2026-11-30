@@ -66,8 +66,7 @@ fn auto_preparation_frame(h: &mut Harness, scene: &Scene) {
 fn wait_for_auto_sample(h: &mut Harness, scene: &Scene, item: Uuid) -> (Uuid, u32) {
     for _ in 0..48 {
         auto_preparation_frame(h, scene);
-        if let Some((received, root, ..)) = h.tool.prepare_sample() {
-            assert_eq!(received, item);
+        if let Some((_, root, ..)) = h.tool.prepare_samples().find(|(id, ..)| *id == item) {
             let obj = h.world.objects.get(h.world.objects.index_of_uuid(&root).unwrap()).unwrap();
             return (root, obj.key.local_id);
         }
@@ -83,21 +82,16 @@ fn arrange_prepare_warms_active_then_pack_sibling_overhead_and_retires_both() {
     let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
     let (root, local) = wait_for_auto_sample(&mut h, &scene, item);
 
-    // Repeated frames while geometry is streaming must leave this one sample
-    // intact, even though it already has an inventory identity.
-    for _ in 0..8 {
-        auto_preparation_frame(&mut h, &scene);
-    }
-    assert_eq!(h.sends, 1);
-    assert!(h.deletes.is_empty());
-    assert!(h.world.objects.index_of_uuid(&root).is_some());
-
-    // GPU completion is injected at this boundary; all rez, ownership, cost
-    // and cleanup messages go through the simulator fixture.
-    scene.install_test_arrange_template(item);
+    // The second sample may acquire its own verified identity while the
+    // first still waits for geometry. Neither may be removed before capture.
     let next = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
     assert_ne!(next, item);
     let (second_root, second_local) = wait_for_auto_sample(&mut h, &scene, next);
+    assert_eq!(h.sends, 2);
+    assert!(h.deletes.is_empty());
+    assert!(h.world.objects.index_of_uuid(&root).is_some());
+    assert_eq!(h.tool.arrange_visual_source(&h.world, item).unwrap().0, root);
+    assert_eq!(h.tool.arrange_visual_source(&h.world, next).unwrap().0, second_root);
     let overhead = h
         .world
         .objects
@@ -106,7 +100,7 @@ fn arrange_prepare_warms_active_then_pack_sibling_overhead_and_retires_both() {
         .position;
     assert!(overhead.truncate().distance(h.world.agent.position.truncate()) < 0.1);
     assert!(overhead.z >= h.world.agent.position.z + 32.);
-    assert!(h.world.objects.index_of_uuid(&root).is_none());
+    scene.install_test_arrange_template(item);
     scene.install_test_arrange_template(next);
     for _ in 0..48 {
         auto_preparation_frame(&mut h, &scene);
@@ -114,6 +108,60 @@ fn arrange_prepare_warms_active_then_pack_sibling_overhead_and_retires_both() {
     assert_eq!(h.sends, 2, "a resident pack member was rezzed again");
     assert_eq!(h.deletes, [local, second_local]);
     assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+}
+
+#[test]
+fn scene_builder_cancels_all_identified_cache_roots() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+    let sibling = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+    let (a, first) = wait_for_auto_sample(&mut h, &scene, item);
+    let (b, second) = wait_for_auto_sample(&mut h, &scene, sibling);
+    assert_ne!(a, b);
+    assert_eq!(h.sends, 2);
+    h.tool.cancel_draft_preparation(&h.world);
+    for _ in 0..24 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    h.deletes.sort_unstable();
+    let mut expected = [first, second];
+    expected.sort_unstable();
+    assert_eq!(h.deletes, expected);
+    assert!(!h.tool.placer_cleanup_pending());
+    assert_eq!(h.sends, 2);
+}
+
+#[test]
+fn scene_builder_cold_cache_waits_for_confirmed_cost_before_overlapping() {
+    let (mut h, scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let mut delayed = Vec::new();
+    for _ in 0..12 {
+        h.now += Duration::from_millis(250);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        while let Some(i) = h
+            .tool
+            .out
+            .iter()
+            .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost"))
+        {
+            delayed.push(h.tool.out.remove(i));
+        }
+        h.pump(None);
+    }
+    assert!(!delayed.is_empty());
+    assert_eq!(h.sends, 1, "unknown LI must keep the next temporary sample out of the world");
+    h.tool.out.append(&mut delayed);
+    h.pump(None);
+    for _ in 0..16 {
+        auto_preparation_frame(&mut h, &scene);
+    }
+    assert_eq!(h.sends, 2);
+    assert!(h.deletes.is_empty(), "both objects can stream once parcel capacity is reserved");
 }
 
 #[test]

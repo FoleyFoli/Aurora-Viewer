@@ -17044,7 +17044,7 @@ placer-unattributed = The region did not return the source item ID. The object r
 
 ## Object Placer
 
-placer-title = Object Placement
+placer-title = Scene Builder
 placer-context = Place in world…
 placer-open = Open
 placer-manage-short = Packs
@@ -17112,7 +17112,7 @@ placer-min-scale = Min scale
 placer-max-scale = Max scale
 placer-scale-gesture = 100% is the original inventory size. Hold Ctrl+Shift over the preview and move up to enlarge or down to shrink. You can also edit this field directly.
 placer-scale-waiting = Scale becomes available when the held object is identified.
-placer-scale-linked = Object Placement scales single prims. This object is a linkset.
+placer-scale-linked = Scene Builder scales single prims. This object is a linkset.
 placer-scale-grass = Linden grass uses its native terrain-draped shape.
 placer-scale-restricted = The viewer cannot stretch this object with its current edit permissions or restrictions.
 placer-scale-active = Scaling · Move up to enlarge or down to shrink.
@@ -17173,8 +17173,8 @@ placer-group-min-scale = Minimum random scale
 placer-group-max-scale = Maximum random scale
 placer-group-awaiting-echo = Waiting for the region to confirm your last edit.
 
-### Arrange: source selection and placement
-arrange-title = Arrange
+### Scene Builder: source selection and placement
+arrange-title = Scene Builder
 arrange-ready = Ready
 arrange-placing = Placing
 arrange-editing = Editing
@@ -17220,7 +17220,7 @@ arrange-draft-entries = Draft objects
 arrange-draft-birth-column = Initial rez area: X { $x }, Y { $y }, Z { $low } to { $high }
 arrange-draft-birth-position = Initial rez position: { $x }, { $y }, { $z }
 arrange-draft-inspected-both = I checked both positions in the region
-arrange-publish-scale-waiting = This resized object needs its original dimensions. Select the source in Arrange, wait for its preview to load, then use Make Live again.
+arrange-publish-scale-waiting = This resized object needs its original dimensions. Select the source in Scene Builder, wait for its preview to load, then use Make Live again.
 arrange-draft-birth-surface = Make Live needs a nearby surface at the saved coordinates. Move closer or wait for the terrain or supporting object to load.
 arrange-draft-find-uncertain = Review unconfirmed
 arrange-draft-unloaded-item = Inventory item unavailable
@@ -17270,7 +17270,7 @@ arrange-draft-write-failed = Could not save the last edit. Reopen the draft to r
 
 arrange-draft-direct-hint = Click to add to the local draft. Shift height · Ctrl rotate · Ctrl+Shift scale · Alt camera.
 arrange-live-direct-hint = Click to rez in the region. Shift height · Ctrl rotate · Ctrl+Shift scale · Alt camera.
-arrange-line-viewport-help = Click empty ground to start a line. Click a saved guide or one of its objects to edit it.
+arrange-line-draw-snap-help = Click the ground or a snap marker to start a line. To edit a saved line, use Find line or click one of its objects away from a snap marker.
 arrange-line-find = Find line…
 arrange-saved-lines = Saved lines
 arrange-line-number = Line { $number }
@@ -17352,14 +17352,14 @@ arrange-menu-original = Find original
 arrange-menu-delete = Delete selection ({ $count })
 arrange-menu-split = Select local or live objects separately to delete them.
 arrange-menu-deselect = Deselect
-arrange-hide-prompt = Hide “{ $name }” from Arrange? You can restore it from Show hidden.
+arrange-hide-prompt = Hide “{ $name }” from Scene Builder? You can restore it from Show hidden.
 arrange-unlink-prompt = Remove the “{ $name }” link from “{ $folder }”? The original stays in Inventory.
-arrange-skip-browser-confirm = Don’t ask again in Arrange
-arrange-hide-row = Hide from Arrange
+arrange-skip-browser-confirm = Don’t ask again in Scene Builder
+arrange-hide-row = Hide from Scene Builder
 arrange-unlink-row = Remove link from pack
-arrange-restore-row = Restore to Arrange
+arrange-restore-row = Restore to Scene Builder
 arrange-show-hidden = Show hidden rows
-arrange-debug-history = Arrange debug history
+arrange-debug-history = Scene Builder debug history
 arrange-line-finish-curve = Finish curve
 arrange-line-hit-tangent = 180°
 arrange-line-angle-assist = Angle snap

@@ -714,9 +714,9 @@ impl BuildTool {
             return None;
         }
         let ray = self.placement_aim_ray(cursor);
-        let sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
+        let sample_root = self.staged_root_indices(world);
         let d = self.arrange_line.as_mut()?;
-        d.surfaces.sample_root = sample_root;
+        d.surfaces.sample_roots = sample_root;
         let far = s.select_limit().map_or(512., |dist| dist + ray.0.distance(world.agent.position));
         let mode = if d.existing {
             self.placement_group_input.surface.unwrap_or(SurfaceMode::Scene)
@@ -944,9 +944,9 @@ impl BuildTool {
             }
         }
         let drafts = self.draft_inventory_input();
-        let sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
+        let sample_root = self.staged_root_indices(world);
         let Some(d) = self.arrange_line.as_mut() else { return };
-        d.surfaces.sample_root = sample_root;
+        d.surfaces.sample_roots = sample_root;
         if d.frozen {
             return;
         }

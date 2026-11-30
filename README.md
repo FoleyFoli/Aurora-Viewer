@@ -4,9 +4,9 @@
 
 # Aurora Viewer
 
-**Arrange 26 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Arrange interactions](docs/ARRANGE_INTERACTIONS.md)
+**Scene Builder 27 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Scene Builder controls](docs/ARRANGE_INTERACTIONS.md)
 
-Arrange opens in Select. Place, Line and Brush share transform controls with individual scale-axis locks. Click a saved guide or one of its objects to edit a line. It is based on Aurora commit `455492caf`. For the optimized Arrange build, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
+Open **Build → Scene Builder** to place objects, draw lines, paint with a brush, or edit a regional draft. Build 27 continues the corrected Arrange 26 source on Aurora `455492caf`. See the [Build 27 notes](docs/SCENE_BUILDER_27.md) for the changes and timing checks. To build the optimized viewer, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
 
 **A modern Second Life viewer, written in Rust.**<br>
 A Vulkan renderer, a clean interface, and the Second Life you already know.

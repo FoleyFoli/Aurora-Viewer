@@ -462,9 +462,9 @@ impl App {
     }
 
     fn protected_placement_menu_target(&self, idx: usize) -> bool {
-        [self.build.staged_placer_root(), self.build.replaying_placer_root()]
-            .into_iter()
-            .flatten()
+        self.build
+            .staged_placer_roots()
+            .chain(self.build.replaying_placer_root())
             .any(|root| is_placement_menu_target(&self.world, idx, root))
     }
 

@@ -9,6 +9,7 @@ pub(crate) struct State {
     pub(super) edits: PreviewEdits,
     pub(super) locked_axes: [Option<f32>; 3],
     pub(super) offset: f32,
+    pub(super) manual_heading: f32,
 }
 
 struct Change {
@@ -69,6 +70,7 @@ impl ObjectPlacer {
             edits: v.edits,
             locked_axes: self.locked_axes,
             offset: self.offsets.get(v.item),
+            manual_heading: self.manual_heading,
         })
     }
 
@@ -117,6 +119,7 @@ impl ObjectPlacer {
             return false;
         };
         v.edits = state.edits;
+        self.manual_heading = state.manual_heading;
         self.locked_axes = state.locked_axes;
         if self.offsets.get(v.item) != state.offset {
             self.offsets.set(v.item, state.offset);
@@ -136,6 +139,7 @@ mod tests {
             edits: Default::default(),
             locked_axes: Default::default(),
             offset,
+            manual_heading: 0.,
         }
     }
 

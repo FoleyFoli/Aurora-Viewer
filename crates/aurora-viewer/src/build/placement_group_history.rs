@@ -240,8 +240,14 @@ impl BuildTool {
         self.commit_placement_group_at(world, Instant::now())
     }
 
+    fn selecting_live_group(&self) -> bool {
+        self.arrange_selecting() && self.placement_group.enabled && self.placement_group.count() > 0 && self.selected_draft_ids().is_empty()
+    }
+
     pub(super) fn commit_placement_group_at(&mut self, world: &World, now: Instant) -> bool {
-        if self.local_mode || self.missing_draft_scope(world) {
+        // A body drag on selected world roots edits the same objects as their native gizmo.
+        // Placing local drafts and arranging them into lines must stay in the journal.
+        if (self.local_mode && !self.selecting_live_group()) || self.missing_draft_scope(world) {
             return false;
         }
         if self.object_placer.history.busy() {
@@ -307,6 +313,25 @@ impl BuildTool {
                 true
             }
         }
+    }
+
+    pub(in crate::build) fn undo_selected_live_group(&mut self, world: &World, redo: bool) -> bool {
+        if !self.selecting_live_group() {
+            return false;
+        }
+        if self.cancel_group_gesture() {
+            return true;
+        }
+        let history = &self.object_placer.history.groups;
+        let Some(step) = (if redo { &history.redo } else { &history.undo }).back() else {
+            return false;
+        };
+        let roots: HashSet<_> = step.members.iter().filter(|m| m.parent == 0).map(|m| m.id).collect();
+        if roots.len() != self.placement_group.count() || !self.placement_group.roots().iter().all(|id| roots.contains(id)) {
+            return false;
+        }
+        self.placement_group_undo(world, redo, Instant::now());
+        true
     }
 
     pub(super) fn placement_group_undo(&mut self, world: &World, redo: bool, now: Instant) {

@@ -16842,7 +16842,7 @@ placer-unattributed = リージョンから元のアイテム ID が返されな
 
 ## Object Placer
 
-placer-title = オブジェクト配置
+placer-title = シーンビルダー
 placer-context = ワールドに配置…
 placer-open = 開く
 placer-manage-short = パック
@@ -16910,7 +16910,7 @@ placer-min-scale = 最小スケール
 placer-max-scale = 最大スケール
 placer-scale-gesture = 100% はインベントリ内の元のサイズです。 プレビュー上で Ctrl+Shift を押したまま、マウスを上に動かすと拡大、下に動かすと縮小します。この欄に数値を直接入力することもできます。
 placer-scale-waiting = 配置中のオブジェクトが特定されると、スケールを変更できます。
-placer-scale-linked = このオブジェクトはリンクセットです。配置ツールでサイズを変更できるのは単一プリムです。
+placer-scale-linked = このオブジェクトはリンクセットです。シーンビルダーでサイズを変更できるのは単一プリムです。
 placer-scale-grass = Linden の草は地形に沿う固有の形状で描画されます。
 placer-scale-restricted = 現在の編集権限または制限により、このオブジェクトのサイズは変更できません。
 placer-scale-active = スケール変更中 · マウスを上に動かすと拡大、下に動かすと縮小します。
@@ -16971,8 +16971,8 @@ placer-group-min-scale = ランダムスケールの最小値
 placer-group-max-scale = ランダムスケールの最大値
 placer-group-awaiting-echo = 直前の編集についてリージョンからの確認を待っています。
 
-### Arrange: source selection and placement
-arrange-title = 配置編集
+### Scene Builder: source selection and placement
+arrange-title = シーンビルダー
 arrange-ready = 待機中
 arrange-placing = 配置中
 arrange-editing = 編集中
@@ -17013,7 +17013,7 @@ arrange-draft-entries = 下書きのオブジェクト
 arrange-draft-birth-column = 最初の作成範囲：X { $x }、Y { $y }、Z { $low } ～ { $high }
 arrange-draft-birth-position = 最初の作成位置：{ $x }, { $y }, { $z }
 arrange-draft-inspected-both = リージョン内の両方の位置を確認しました
-arrange-publish-scale-waiting = サイズを変更したオブジェクトには元の寸法が必要です。Arrange で元のオブジェクトを選び、プレビューが読み込まれてからもう一度公開してください。
+arrange-publish-scale-waiting = サイズを変更したオブジェクトには元の寸法が必要です。シーンビルダーで元のオブジェクトを選び、プレビューが読み込まれてからもう一度公開してください。
 arrange-draft-birth-surface = 公開するには保存した座標の近くに設置できる面が必要です。近づくか、地形または足場となるオブジェクトが読み込まれるまでお待ちください。
 arrange-draft-find-uncertain = 未確認の配置を確認
 arrange-draft-unloaded-item = インベントリのアイテムを利用できません
@@ -17067,7 +17067,7 @@ arrange-draft-write-failed = 最後の編集を保存できませんでした。
 
 arrange-draft-direct-hint = クリックでローカルの下書きに追加。Shift：高さ · Ctrl：回転 · Ctrl+Shift：拡大縮小 · Alt：カメラ。
 arrange-live-direct-hint = クリックでリージョンに配置。Shift：高さ · Ctrl：回転 · Ctrl+Shift：拡大縮小 · Alt：カメラ。
-arrange-line-viewport-help = 空いている地面をクリックしてラインを開始します。保存済みのガイドまたはその上のオブジェクトをクリックすると、ラインを編集できます。
+arrange-line-draw-snap-help = 地面またはスナップマーカーをクリックしてラインを開始します。保存済みのラインを編集するには、ラインの検索を使うか、マーカーから離れた位置でライン上のオブジェクトをクリックします。
 arrange-line-find = ラインを探す…
 arrange-saved-lines = 保存済みライン
 arrange-line-number = ライン { $number }
@@ -17149,14 +17149,14 @@ arrange-menu-original = インベントリで元のアイテムを表示
 arrange-menu-delete = 選択したオブジェクトを削除 ({ $count })
 arrange-menu-split = 削除するにはローカルと設置済みのオブジェクトを別々に選択します。
 arrange-menu-deselect = 選択解除
-arrange-hide-prompt = 「{ $name }」を配置ツールで非表示にしますか？「非表示の項目を表示」から元に戻せます。
+arrange-hide-prompt = 「{ $name }」をシーンビルダーで非表示にしますか？「非表示の項目を表示」から元に戻せます。
 arrange-unlink-prompt = 「{ $folder }」から「{ $name }」へのリンクを取り除きますか？元のオブジェクトは持ち物に残ります。
-arrange-skip-browser-confirm = 配置ツールでは今後確認しない
-arrange-hide-row = 配置ツールで非表示
+arrange-skip-browser-confirm = シーンビルダーでは今後確認しない
+arrange-hide-row = シーンビルダーで非表示
 arrange-unlink-row = パックからリンクを取り除く
-arrange-restore-row = 配置ツールに再表示
+arrange-restore-row = シーンビルダーに再表示
 arrange-show-hidden = 非表示の項目を表示
-arrange-debug-history = 配置ツールのデバッグ履歴
+arrange-debug-history = シーンビルダーのデバッグ履歴
 arrange-line-finish-curve = 曲線を確定
 arrange-line-hit-tangent = 180°
 arrange-line-angle-assist = 角度スナップ

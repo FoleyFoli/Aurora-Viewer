@@ -483,7 +483,7 @@ impl BuildTool {
         };
         let ray = self.placement_aim_ray(cursor);
         let far = settings.select_limit().map_or(512., |d| d + ray.0.distance(world.agent.position));
-        let excluded = self.staged_placer_root();
+        let excluded = self.staged_root_indices(world);
         let p = &mut self.object_placer;
         let locked = p.locked.filter(|lock| p.lock_matches(world, *lock));
         let hit = if let Some(lock) = locked {

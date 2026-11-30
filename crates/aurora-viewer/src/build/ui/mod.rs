@@ -718,7 +718,6 @@ pub fn show(
     let mut copy_uuid: Option<egui::Rect> = None;
     let mut summary_clicked = false;
     let mut settings_clicked = false;
-    let mut placement_highlights_clicked = false;
     if s.legacy_window {
         tool.ui.layout.organizing = false;
         tool.ui.layout.drag = None;
@@ -756,14 +755,6 @@ pub fn show(
                 floater.header_summary_action = Some(&mut summary_clicked);
             }
         }
-    }
-    if placer_visible {
-        let (icon, tip) = if s.placement_highlights {
-            ("eye-filled", aurora_i18n::tr!("placer-hide-highlights"))
-        } else {
-            ("eye-off", aurora_i18n::tr!("placer-show-highlights"))
-        };
-        floater.actions.push((icon, tip, &mut placement_highlights_clicked));
     }
     // Keep the user's Build size. Large Appearance › Text size reflows inside
     // the floater (shape fields and Legacy Texture slots); it must not shove
@@ -840,9 +831,6 @@ pub fn show(
     }
     if summary_clicked {
         tool.ui.weights_open = !tool.ui.weights_open;
-    }
-    if placement_highlights_clicked {
-        s.placement_highlights = !s.placement_highlights;
     }
     if settings_clicked {
         layout::toggle_settings(tool);

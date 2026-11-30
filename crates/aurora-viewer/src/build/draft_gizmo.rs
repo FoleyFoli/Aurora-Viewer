@@ -356,7 +356,7 @@ impl BuildTool {
         }
         let mut rows = Vec::with_capacity(g.original_lines.len());
         let mut surfaces = super::placer_surface::GroupSurfaces::default();
-        surfaces.sample_root = self.staged_placer_root().and_then(|id| world.objects.index_of_uuid(&id));
+        surfaces.sample_roots = self.staged_root_indices(world);
         for row in &g.original_lines {
             let Some(scene) = scene else { return };
             let Some(change) = g.pose_change() else { return };

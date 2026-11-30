@@ -205,9 +205,7 @@ impl Draft {
     /// Object joints and the painted centerline are physical positions.
     /// Their exact position wins when an angle guide would move it off-path.
     fn path_target(&mut self, cam: &Cam, cursor: Pixel) -> Option<(Vec3, LineSnapKind)> {
-        // A fresh stroke selects an existing guide. Joining that guide starts
-        // once the resident has pinned the new stroke's first control.
-        if !self.snap_lines || (self.drawing && self.points.is_empty()) {
+        if !self.snap_lines {
             return None;
         }
         let excluded = self
@@ -503,11 +501,25 @@ impl BuildTool {
         let saved = d.saved.is_some();
         let idle = (d.drawing && d.points.is_empty()) || (!d.drawing && saved);
         if self.local_mode && idle && handle.is_none() {
-            if let Some((id, item)) = self.idle_line_at(world, s, scene, cursor) {
+            // A new stroke (including the one armed after finishing the prior row)
+            // owns the first snap marker. A body away from it still opens for editing.
+            let inventory = self.object_placer.sources.current_item(world).is_some();
+            let first_pin = d.drawing && !d.frozen && !legacy && inventory;
+            let at = if first_pin {
+                self.line_target(world, s, scene, cursor, 0)
+            } else {
+                None
+            };
+            let snapped = at.is_some() && self.arrange_line.as_ref().is_some_and(|d| d.snapped.is_some());
+            if !snapped && let Some((id, item)) = self.idle_line_at(world, s, scene, cursor) {
                 self.arrange_line.as_mut().unwrap().pressed = Some(LinePress::Open(cursor, id, item));
                 return;
             }
-            if self.object_placer.sources.current_item(world).is_none() {
+            if first_pin {
+                self.arrange_line.as_mut().unwrap().pressed = Some(LinePress::Point(cursor, None, at));
+                return;
+            }
+            if !inventory {
                 return;
             }
             if saved {

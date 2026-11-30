@@ -17,9 +17,9 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SurfaceMode {
     Navmesh,
-    #[default]
     Scene,
     Terrain,
+    #[default]
     Stable,
 }
 
@@ -111,11 +111,20 @@ fn ground_ray(world: &World, ray: (Vec3, Vec3), far: f32) -> Option<SurfaceHit> 
 
 /// Reuse the click ray and material mask cache for all roots of a local move.
 /// Every selected prim is excluded before testing its triangles.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct StagedRoots(pub(super) [Option<usize>; super::object_placer::MAX_CACHE_SAMPLES + 1]);
+
+impl StagedRoots {
+    fn contains_member(&self, world: &World, index: usize) -> bool {
+        self.0[0].is_some() && self.0.contains(&Some(world.objects.linkset_root(index)))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct GroupSurfaces {
     // Refreshed from the receipt UUID before Arrange picks. The temporary
     // cache sample must not become a supporting surface of the local draft.
-    pub(super) sample_root: Option<usize>,
+    pub(super) sample_roots: StagedRoots,
     candidates: Vec<usize>,
     masks: crate::scene::picking::PlacementMasks,
 }
@@ -143,7 +152,7 @@ impl GroupSurfaces {
                 nearest,
                 mode.pick_policy(),
                 &mut self.candidates,
-                |idx| excluded.contains(&idx) || self.sample_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
+                |idx| excluded.contains(&idx) || self.sample_roots.contains_member(world, idx),
                 &mut self.masks,
                 |idx, t, normal| {
                     if t < nearest || (t == nearest && front.is_none_or(|old: SurfaceHit| Some(idx) < old.target)) {
@@ -190,7 +199,7 @@ impl GroupSurfaces {
                 512.,
                 mode.pick_policy(),
                 &mut self.candidates,
-                |idx| excluded.contains(&idx) || self.sample_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
+                |idx| excluded.contains(&idx) || self.sample_roots.contains_member(world, idx),
                 &mut self.masks,
                 |idx, t, normal| {
                     if normal.z <= 0.1 {
@@ -232,7 +241,7 @@ fn layers(
     candidates: &mut Vec<usize>,
     hits: &mut Vec<SurfaceHit>,
     mode: SurfaceMode,
-    excluded_root: Option<usize>,
+    excluded: StagedRoots,
     masks: &mut crate::scene::picking::PlacementMasks,
 ) {
     hits.clear();
@@ -247,7 +256,7 @@ fn layers(
         far,
         mode.pick_policy(),
         candidates,
-        |idx| excluded_root.is_some_and(|root| world.objects.linkset_root(idx) == root),
+        |idx| excluded.contains_member(world, idx),
         masks,
         |idx, t, normal| {
             if t < nearest || (t == nearest && anchor.is_none_or(|hit: SurfaceHit| Some(idx) < hit.target)) {
@@ -269,13 +278,13 @@ fn layers(
     }
     let at = aimed.point;
     let start = at + Vec3::Z * LAYER_RANGE;
-    scene.placer_faces(
+    scene.placer_faces_excluding(
         world,
         (start, Vec3::NEG_Z),
         LAYER_RANGE * 2.,
-        true,
+        SupportPick::Layers,
         candidates,
-        excluded_root,
+        |idx| excluded.contains_member(world, idx),
         masks,
         |idx, t, normal| {
             if let Some(normal) = normal.try_normalize()
@@ -468,7 +477,7 @@ impl ParcelBudget {
     /// Pick the visible surface. Navmesh returns a provisional contact between
     /// simulator samples. Only surface_confirmed() authorizes an exact drop.
     #[allow(clippy::too_many_arguments)]
-    pub fn pick(
+    pub(super) fn pick(
         &mut self,
         world: &World,
         scene: &Scene,
@@ -477,7 +486,7 @@ impl ParcelBudget {
         mode: SurfaceMode,
         candidates: &mut Vec<usize>,
         now: Instant,
-        excluded_root: Option<Uuid>,
+        excluded: StagedRoots,
     ) -> Option<SurfaceHit> {
         if !far.is_finite() || far <= 0. || !ray.0.is_finite() || !ray.1.is_finite() {
             self.leave_surface();
@@ -505,7 +514,7 @@ impl ParcelBudget {
             candidates,
             &mut self.probe_layers,
             mode,
-            excluded_root.and_then(|id| world.objects.index_of_uuid(&id)),
+            excluded,
             &mut self.placement_masks,
         );
         let Some(&highest) = self.probe_layers.first() else {
@@ -851,6 +860,26 @@ impl ParcelBudget {
         self.invalidate();
     }
 
+    // A counted, unchanged-size birth can reuse the fresh authoritative
+    // report requested after identity was known, if it leaves ample headroom.
+    pub(super) fn observed_publication(
+        &self,
+        pool: (RegionHandle, Uuid, i32),
+        parcel: i32,
+        minimum: i32,
+        identified: Instant,
+        now: Instant,
+    ) -> bool {
+        let Some(report) = self.report.as_ref() else { return false };
+        self.reading(now).is_some_and(|(used, _)| used >= minimum)
+            && self
+                .admission(now)
+                .is_some_and(|(used, max)| max.saturating_sub(used) > super::object_placer::UNMEASURED_HEADROOM)
+            && report.pool() == pool
+            && report.info.local_id == parcel
+            && report.sampled >= identified
+    }
+
     /// A parcel bonus can advertise a larger pool than the host region can
     /// hold. The region capacity is one more ceiling, not a measurement of
     /// space consumed by other owners elsewhere on the simulator.
@@ -955,6 +984,29 @@ mod tests {
         assert!(budget.reading(now).is_none());
         assert_eq!(budget.display_reading(), Some((340, 800)));
         assert_eq!(budget.movement_budget(now), Some((340, 700)));
+    }
+
+    #[test]
+    fn scene_builder_publication_reuses_only_a_fresh_post_identity_reading_with_room() {
+        let start = Instant::now();
+        let cell = cell(2);
+        let t = start + Duration::from_millis(100);
+        let mut budget = ParcelBudget {
+            target: Some(cell),
+            requested: Some((3010, cell, start)),
+            ..Default::default()
+        };
+        budget.reply(cell.region, 3010, Arc::new(report(cell)), t);
+        let pool = budget.owner_pool(t).unwrap();
+        assert!(budget.observed_publication(pool, 1, 340, start, t));
+        assert!(!budget.observed_publication(pool, 1, 340, t, t));
+        assert!(!budget.observed_publication(pool, 1, 341, start, t));
+        assert!(!budget.observed_publication(pool, 2, 340, start, t));
+        budget.region_limit = Some(350);
+        assert!(!budget.observed_publication(pool, 1, 340, start, t));
+        budget.region_limit = None;
+        budget.invalidate();
+        assert!(!budget.observed_publication(pool, 1, 340, start, t));
     }
 
     #[test]

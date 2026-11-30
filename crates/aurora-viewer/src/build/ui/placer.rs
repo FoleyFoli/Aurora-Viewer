@@ -227,7 +227,6 @@ fn importer(ui: &mut egui::Ui, p: &Palette, inv: &mut Inventory, s: &mut model::
 fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory, scene: Option<&crate::scene::Scene>) {
     let cache = super::placer_tree::CacheBadges {
         scene,
-        preparing: tool.preparing_item(),
         preparation: &tool.preparation,
     };
     tool.ui.placer_tree.layer = Some(ui.layer_id());
@@ -346,7 +345,7 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
 pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, settings: &mut BuildSettings, env: &mut Env) {
     tool.poll_arrange_sample(world);
     if tool.object_placer.sources.picker.is_none() {
-        make_live::controls(ui, p, tool, world);
+        make_live::controls(ui, p, tool, world, &mut settings.placement_highlights);
         arrange_layout::layout(ui, p, tool, world);
         if tool.local_mode {
             if matches!(
@@ -365,7 +364,7 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 }
             }
         } else {
-            arrange_source::toolbar(ui, p, tool, world);
+            arrange_source::toolbar(ui, p, tool, world, &mut settings.placement_highlights);
         }
         if !tool.local_mode && arrange_source::chooser(ui, p, tool, world) {
             return;
@@ -452,7 +451,6 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
 fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Inventory, scene: Option<&crate::scene::Scene>) {
     let cache = super::placer_tree::CacheBadges {
         scene,
-        preparing: tool.preparing_item(),
         preparation: &tool.preparation,
     };
     let s = &mut tool.object_placer.sources;
@@ -785,6 +783,7 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
         }
     }
     let is_layout = tool.brush_enabled() || tool.arrange_line.is_some();
+    arrange_layout::mode_picker(ui, p, tool, world);
     let show_transforms = !tool.arrange_batch_active()
         && (!is_layout || tool.draft_inventory_input())
         && !tool.arrange_line.as_ref().is_some_and(|d| d.existing || d.frozen)

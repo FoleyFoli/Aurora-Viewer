@@ -1,13 +1,13 @@
 #requires -Version 5.1
 $ErrorActionPreference = 'Stop'
-$viewer = Join-Path (Join-Path $PSScriptRoot 'Viewer-26') 'aurora-viewer.exe'
+$viewer = Join-Path (Join-Path $PSScriptRoot 'Viewer-27') 'aurora-viewer.exe'
 if (-not (Test-Path -LiteralPath $viewer -PathType Leaf)) {
     Write-Host "The viewer executable is missing. Extract the complete portable ZIP, or run Build.cmd if you have the build kit."
     exit 1
 }
 
 $sessionId = [Guid]::NewGuid().ToString('D')
-$root = Join-Path ([IO.Path]::GetTempPath()) "Aurora-Arrange-Preview-$sessionId"
+$root = Join-Path ([IO.Path]::GetTempPath()) "Aurora-Scene-Builder-Preview-$sessionId"
 $session = Join-Path $root $sessionId
 $process = $null
 try {
@@ -18,7 +18,7 @@ try {
         pid = 0
         process_started = 0
         started_unix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        version = 'Arrange 26 (preview)'
+        version = 'Scene Builder 27 (preview)'
         profile = 'synthetic session'
         language = 'en'
         font = 'Inter'
@@ -47,7 +47,7 @@ try {
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $viewer
     $start.WorkingDirectory = Split-Path -Parent $viewer
-    $start.Arguments = '--crash-show ' + $sessionId + ' --title "Arrange 26 preview"'
+    $start.Arguments = '--crash-show ' + $sessionId + ' --title "Scene Builder 27 preview"'
     $start.UseShellExecute = $false
     $start.EnvironmentVariables['AURORA_DEMO'] = '1'
     $start.EnvironmentVariables['AURORA_DEMO_CRASH_DIR'] = $root

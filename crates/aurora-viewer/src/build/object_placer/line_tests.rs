@@ -19,8 +19,7 @@ fn arrange_complex_repeat_saves_the_visible_basic_or_straight_shape_and_remember
     let book = h.tool.draft_book.as_ref().unwrap();
     let basic = book.line(last_saved_line(&h.tool)).unwrap().clone();
     let positions: Vec<_> = basic.members.iter().map(|id| book.entry(*id).unwrap().position).collect();
-    // Repeat the exact coordinates on a clear canvas. An idle click on the
-    // original guide would open its editor.
+    // Repeat the exact coordinates without selecting or snapping to the first guide.
     h.tool.draft_book.as_mut().unwrap().undo().unwrap();
     h.tool.set_line_mode(&h.world, LineMode::Complex);
     h.tool.arrange_line.as_mut().unwrap().snap_lines = false;
@@ -303,8 +302,8 @@ fn arrange_line_back_stops_continuous_before_and_after_the_first_saved_span() {
 }
 
 #[test]
-fn arrange_idle_line_click_selects_a_guide_or_offset_member_and_empty_ground_starts_the_preferred_shape() {
-    use crate::build::arrange_line::LineMode;
+fn arrange_first_pin_snaps_before_selection_and_an_offset_member_still_opens_for_edit() {
+    use crate::build::arrange_line::{LineMode, LineSnapKind};
     let (mut h, mut scene, settings) = draft_gesture_fixture();
     h.tool.leave_arrange_select();
     h.tool.object_placer.sources.select(&h.world.inventory, h.first);
@@ -336,6 +335,20 @@ fn arrange_idle_line_click_selects_a_guide_or_offset_member_and_empty_ground_sta
     h.tool.suspend_arrange_pointer();
     h.tool.arrange_up(&h.world, &settings, Some(&scene), middle, Mods::default());
     assert!(h.tool.active_line_id().is_none());
+
+    for (cursor, kind) in [((b.0 + 3., b.1 + 2.), LineSnapKind::Endpoint), (middle, LineSnapKind::Path)] {
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), cursor, Mods::default(), false);
+        let preview = h.tool.arrange_line.as_ref().unwrap();
+        assert_eq!(preview.snapped, Some(kind));
+        let anchor = preview.tentative.unwrap();
+        click_line_guide(&mut h, &scene, &settings, cursor);
+        assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, vec![anchor]);
+        assert!(h.tool.active_line_id().is_none());
+        assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(h.second));
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(first), Some(&row));
+        assert!(h.tool.back_out_of_line(&h.world));
+    }
 
     click_line_guide(&mut h, &scene, &settings, body);
     assert_eq!(h.tool.active_line_id(), Some(first));

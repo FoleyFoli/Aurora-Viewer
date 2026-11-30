@@ -25,7 +25,7 @@ fn main() {
         None
     };
 
-    // The same Arrange release identity ships in the source archive and the fork.
+    // The same Scene Builder release identity ships in the source archive and the fork.
     let arrange_tag = include_str!("../../ARRANGE_VERSION").trim();
     let tag = std::env::var("AURORA_VERSION_TAG").ok();
     if let Some(requested) = tag.as_deref()
@@ -55,12 +55,12 @@ fn main() {
     let windows_version = if fixture.is_some() {
         version.login
     } else {
-        // Windows inventories compare the packed numeric fields. Use the Arrange
+        // Windows inventories compare the packed numeric fields. Use the Scene Builder
         // build in their final component while retaining Aurora's SL login number.
         let (_, build) = arrange_tag
-            .rsplit_once(".arrange.")
-            .expect("ARRANGE_VERSION must end in .arrange.<build>");
-        let build: u16 = build.parse().expect("the Arrange build must be a number from 0 to 65535");
+            .rsplit_once(".scene-builder.")
+            .expect("ARRANGE_VERSION must end in .scene-builder.<build>");
+        let build: u16 = build.parse().expect("the Scene Builder build must be a number from 0 to 65535");
         let (upstream, _) = version.login.rsplit_once('.').expect("four numeric login components");
         format!("{upstream}.{build}")
     };

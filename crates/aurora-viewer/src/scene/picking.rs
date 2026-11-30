@@ -623,6 +623,7 @@ impl Scene {
 
     /// Supports for the placement camera ray and the Navmesh layer sweep.
     /// Both rays ignore the staged linkset and use the same material policy.
+    #[cfg(test)]
     pub(crate) fn placer_faces(
         &self,
         world: &World,

@@ -1,18 +1,34 @@
-# Try Arrange 26
+# Try Scene Builder 27
 
-Extract the kit, run **Build Release.cmd**, and launch **Viewer-26-Release\aurora-viewer.exe**. In **About**, check that the version ends in **arrange.26**. For a session-only local workshop, run **Build.cmd**, then **Offline Demo.cmd**. Leave **Finalize after edits** off for the editing checks.
+Run **Build Release.cmd**, launch `Viewer-27-Release\aurora-viewer.exe`, and check **About** for `scene-builder.27`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+
+## Five-minute controls check
+
+1. In Place, confirm **Prefer stable ground** is on. Set Rotation to 37°, stamp three copies, then rotate once with Ctrl-drag and stamp a fourth and fifth. Each new preview should keep your last manual heading. Try random rotation, then turn it off to recover the manual heading.
+2. Click the eye immediately left of the eyedropper. Confirm the outline changes, the original eye/crossed-eye glyph switches, and the eyedropper stays unarmed. Click the dropper separately.
+3. Select two objects, drag one, and release over valid ground. Move the cursor again. Both objects should stay at the dropped position and remain selected. Undo once. Repeat with one object, then release over the Build panel and confirm the drag ends at the starting pose. Right-click **Move selection** separately to test click-to-drop.
+4. Open Line. The shape picker should be directly above Offset. Finish a straight line, enable **Snap to lines**, and start the next line on its visible endpoint marker. Verify two lines exist. Try an interior joint and a path marker, then click a member away from a marker and drag a handle to edit the existing line. Reopen a saved line with its stable-ground preference off and confirm that preference survives.
+5. In a draft session, select a movable live object you own and repeat the drag/release check. Verify its final position, undo, and test again with two selected live roots.
+
+## Timing a cold pack and Make Live
+
+Launch the optimized viewer with **Trace Scene Builder.cmd**. Choose a previously unused pack containing at least four distinct copyable objects. Record time to the selected object's usable preview, time to the last ready item, and time until the final sample disappears. Repeat with the same pack warm. Cancel a cold batch while several samples are active and verify cleanup.
+
+On the same parcel, compare a manual inventory drop, one Make Live placement, a row of 20 copies, and a mixed batch alternating two already measured originals. Record time to the first visible copy, time until the last appears, and time to final confirmation. Verify counts, rotations, sizes and remaining local markers. Repeat with limited parcel headroom and a resized item.
+
+In `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs`, open the matching `aurora-<pid>.log` and search for `Scene Builder`. Cache records identify queue/preflight, first response, verified identity, the first outstanding appearance requirement, time spent in local capture calls and removal acknowledgement. Publication records identify the request source, capacity waits, world update, identity, pose and LI. Times labeled **from send** are cumulative. The records for different objects can overlap. Use the same source and parcel for comparisons.
 
 ## Try the Build 26 controls
 
 1. Alt-cam to an object while in Place, click **Cancel**, then press **Esc** in the viewport. Check that the camera returns to your avatar. Repeat with an ordinary object selected. Press Esc once during a live line gesture and check that it cancels that input first.
 2. Prepare a copyable, modifiable single-root source. In Place, Line and Brush, compare **Offset**, **Rotation**, **Random rotation**, **Scale**, **Random scale**, and **X/Y/Z**. Lock **Z**, vary Scale, and place several copies. Compare their height in the local preview and after **Make Live**.
-3. Start two lines on empty ground with the same shape. Click the first guide or one of its objects to reopen it. Move the camera away and reopen it with **Find line…**. Press **Delete** on the selected line, then undo. Repeat with an explicitly selected point on a shape that permits its removal. Check that Delete on a protected point leaves the line intact.
+3. Start two lines on empty ground with the same shape. Click a member away from a visible snap marker, or turn off **Snap to lines** and click the first guide to reopen it. Move the camera away and reopen it with **Find line…**. Press **Delete** on the selected line, then undo. Repeat with an explicitly selected point on a shape that permits its removal. Check that Delete on a protected point leaves the line intact.
 4. Check **Selection options** across all four tools. Use **Pick object from scene** and **Use as placement source** on a world object and a local preview. An empty selection should leave no count or secondary eyedropper.
 5. With the viewport active, delete two selected local objects and undo once. Select an eligible live object you own that has no copy permission and check for the viewer’s usual Delete confirmation. With a text field focused, Delete should edit the text.
 
 ## Recheck the Build 24 failure
 
-1. Open the same regional draft and select a copyable inventory object whose local placement still shows a circle. Stand on buildable terrain and enable **Prepare previews on terrain**. Check that the sample appears, is removed after capture, and the existing circle acquires the object's appearance. Try a second object without reopening Arrange. Turning the option off restores overhead sampling.
+1. Open the same regional draft and select a copyable inventory object whose local placement still shows a circle. Stand on buildable terrain and enable **Prepare previews on terrain**. Check that the sample appears, is removed after capture, and the existing circle acquires the object's appearance. Try a second object without reopening Scene Builder. Turning the option off restores overhead sampling.
 2. With **Finalize after edits** off, place one original-size local object a few metres above ground. Use **Make Live** and confirm the selection. Verify one world copy at the saved height and rotation. Repeat with a row of three copies. Verify the world count and the disappearance of their local markers. To exercise a cold source with an unknown land impact, use a parcel with sufficient room and the appropriate unknown-impact setting.
 3. Open an existing draft from Build 24 with a previously unconfirmed placement. Choose **Review unconfirmed** next to **Make Live**. Check the parcel at the indicated position. If the copy exists, use **Found · Clear marker**. If it is absent, use **Missing · Return to draft**, then **Make Live**. A new submission may also show an initial terrain position or a vertical range on a supporting object. Check both the destination and the indicated area.
 4. In **Complex Curve**, left-click A, B and C. Quick right-click to remove C, place a different C and finish the curve. Repeat using Ctrl+left-click and the panel's **Undo last point**. In **Continuous**, finish one span, start the next, then quick right-click. The finished span should remain editable and the unfinished tail should disappear. Check that a right-drag still operates the camera and a right-click in idle Line still opens the usual menu.
@@ -21,7 +37,7 @@ Extract the kit, run **Build Release.cmd**, and launch **Viewer-26-Release\auror
 
 | Check | What to try |
 | --- | --- |
-| Overhead preparation | Stand with a second viewer nearby. Select a cold pack in Arrange, leave the tool in Select and watch both views. Record the first sample’s height, the first Ready indicator and the disappearance of the sample. Try a 64 m selection limit, then a limit below 32 m. Check that the last case leaves the sample deferred. A confirmed existing copy can provide the appearance without a new sample. |
+| Overhead preparation | Stand with a second viewer nearby. Select a cold pack in Scene Builder, leave the tool in Select and watch both views. Record the first sample’s height, the first Ready indicator and the disappearance of the sample. Try a 64 m selection limit, then a limit below 32 m. Check that the last case leaves the sample deferred. A confirmed existing copy can provide the appearance without a new sample. |
 | Browser state | Select a pack containing duplicate links and a subfolder, change the subfolder option, cycle the active object, then collapse the browser. Check the active object's name, object icon and readiness match. Warmed members should appear immediately on reuse. |
 | Mixed linkset and detail | Try a mesh root with a rotated hollow prim child, then a prim root with a mesh child. After the sample disappears, rotate each local preview and zoom close to its silhouette and cutouts. Try a rigid object with flexible parts and check the static preview badge. Compare the distant and close views of many trees. |
 | Switch line shape | Pin A and B in Curve, choose Complex and click C and D. The original pins and selected asset should survive. Try switching back before the next click. Then switch after pinning a bend in the second span of a Continuous chain. Check the first span's shape and hedge spacing, save, reopen and undo. |
@@ -32,16 +48,16 @@ Extract the kit, run **Build Release.cmd**, and launch **Viewer-26-Release\auror
 The viewer log records total Make Live time and the confirmed object count. To capture a failed test, launch from the extracted kit with the commands below. The log includes the failed sampling mode and reason, or the Make Live pause reason. Successful publications include the first network update, verified identity, final pose and land-impact timing.
 
 ```powershell
-$env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug'
-& '.\Viewer-26-Release\aurora-viewer.exe'
+$env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug,aurora_viewer::scene::arrange_preview=debug'
+& '.\Viewer-27-Release\aurora-viewer.exe'
 ```
 
 ## Earlier Arrange behavior
 
 | Check | What to try |
 | --- | --- |
-| Browser | Open **Build → Arrange**. Inventory starts collapsed. Search for a hedge, select a pack, and cycle between short and long object names. Collapse the tree and cycle again. The arrows should stay in place. **Find original** should open Inventory at the actual object. |
-| Hide and restore | Hide an Inventory item in Arrange, use **Show hidden** to restore it, then drag it into a pack. Move that link into another pack and remove it there. Confirm the Inventory original survives both operations. Use the Arrange prompt's “Don’t ask again” and check the main Inventory still uses its own preference. |
+| Browser | Open **Build → Scene Builder**. Inventory starts collapsed. Search for a hedge, select a pack, and cycle between short and long object names. Collapse the tree and cycle again. The arrows should stay in place. **Find original** should open Inventory at the actual object. |
+| Hide and restore | Hide an Inventory item in Scene Builder, use **Show hidden** to restore it, then drag it into a pack. Move that link into another pack and remove it there. Confirm the Inventory original survives both operations. Use the Scene Builder prompt's “Don’t ask again” and check the main Inventory still uses its own preference. |
 | Place and pick | With a source active in Select, click empty space once to enter Place. Click valid ground to place a copy. Return to Select with Esc, use the eyedropper on the local copy, and check its original becomes the active source. |
 | Draw and remember | In Complex Curve, click A, B, B for a straight line. Click A, B, C, C for a basic curve. Use four distinct points for the full curve. Switch to Select, then back to Line. Complex Curve should still be active. |
 | Smooth joins and Esc | In Continuous, draw one curved span. Aim the next handle along the direction the curve was traveling at its endpoint. Check the 180° guide, then move outside it to make a corner. Esc keeps completed spans locally and drops an unfinished tail. A second Esc goes to Select. Try **Finish chain** or repeat-click a shared endpoint to end the next chain. |

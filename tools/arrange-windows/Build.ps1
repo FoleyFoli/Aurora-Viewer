@@ -3,7 +3,7 @@
 param([switch]$Test, [string]$RustBin, [switch]$Release, [string]$WorkRoot)
 
 $ErrorActionPreference = 'Stop'
-$sourceZip = Join-Path $PSScriptRoot 'Aurora-Arrange-26-Source.zip'
+$sourceZip = Join-Path $PSScriptRoot 'Aurora-Scene-Builder-27-Source.zip'
 $target = 'x86_64-pc-windows-msvc'
 
 # Parse tool output without treating native stderr as a terminating PowerShell 5.1 error.
@@ -232,7 +232,7 @@ function Build-PlacerViewer {
         $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
         if (!(Test-Path -LiteralPath (Join-Path $root 'ARRANGE_VERSION') -PathType Leaf) -or
             !(Test-Path -LiteralPath (Join-Path $root 'Cargo.lock') -PathType Leaf)) {
-            throw 'Extract the entire Arrange 26 build kit, or run tools\arrange-windows\Build.cmd inside the Arrange 26 checkout.'
+            throw 'Extract the entire Scene Builder 27 build kit, or run tools\arrange-windows\Build.cmd inside the Scene Builder 27 checkout.'
         }
         # Keep each checkout's native build outputs in its own short directory.
         $sha = [Security.Cryptography.SHA256]::Create()
@@ -242,7 +242,7 @@ function Build-PlacerViewer {
         } finally { $sha.Dispose() }
     }
 
-    $cache = Join-Path $env:LOCALAPPDATA ('Arrange26\' + $key)
+    $cache = Join-Path $env:LOCALAPPDATA ('SceneBuilder27\' + $key)
     [IO.Directory]::CreateDirectory($cache) | Out-Null
     $lockPath = Join-Path $cache 'build.lock'
     try { $buildLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -270,11 +270,11 @@ function Build-PlacerViewer {
             $root = Find-SourceRoot $unpacked
         }
         $tag = ([IO.File]::ReadAllText((Join-Path $root 'ARRANGE_VERSION'))).Trim()
-        if ($tag -cne 'v0.9.14-beta.20261128.2+10.g455492caf.arrange.26') { throw "Expected Arrange 26 source. Found version '$tag' in $root." }
+        if ($tag -cne 'v0.9.14-beta.20261128.2+10.g455492caf.scene-builder.27') { throw "Expected Scene Builder 27 source. Found version '$tag' in $root." }
         $toolchainText = [IO.File]::ReadAllText((Join-Path $root 'rust-toolchain.toml'))
         if ($toolchainText -notmatch '(?m)^\s*channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') { throw 'The pinned Rust compiler version is missing.' }
         $version = $Matches[1]
-        $packageFolder = if ($Release) { 'Viewer-26-Release' } else { 'Viewer-26' }
+        $packageFolder = if ($Release) { 'Viewer-27-Release' } else { 'Viewer-27' }
         $profileFolder = if ($Release) { 'release' } else { 'debug' }
         $out = Join-Path $PSScriptRoot $packageFolder
         $running = Get-Process -Name 'aurora-viewer' -ErrorAction SilentlyContinue | Where-Object {
@@ -288,9 +288,9 @@ function Build-PlacerViewer {
         Remove-Item Env:AURORA_UPDATE_TEST_VERSION -ErrorAction SilentlyContinue
         # CMake creates a nested Visual Studio scratch project here. A workspace-
         # relative build directory exceeded FileTracker's path limit on Windows.
-        if (!$WorkRoot) { $WorkRoot = Join-Path $env:LOCALAPPDATA 'A26' }
+        if (!$WorkRoot) { $WorkRoot = Join-Path $env:LOCALAPPDATA 'A27' }
         $workPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkRoot)
-        $env:CARGO_BUILD_BUILD_DIR = Join-Path $workPath ('26' + $key.Substring(0,14))
+        $env:CARGO_BUILD_BUILD_DIR = Join-Path $workPath ('27' + $key.Substring(0,14))
         [IO.Directory]::CreateDirectory($env:CARGO_BUILD_BUILD_DIR) | Out-Null
         Write-Host "Cargo intermediates: $env:CARGO_BUILD_BUILD_DIR"
         Push-Location -LiteralPath $root
@@ -329,9 +329,9 @@ function Build-PlacerViewer {
             } finally { $peReader.Dispose() }
             if ($Test) {
                 if (!$env:RUST_MIN_STACK) { $env:RUST_MIN_STACK = '16777216' }
-                $filters = @('--', '--test-threads=1', 'arrange_', 'build::object_placer', 'build::local_draft', 'scene::arrange_preview', 'build::placement_', 'build::pack_edit', 'build::placer_', 'demo::placer::', 'placer_')
+                $filters = @('--', '--test-threads=1', 'scene_builder_', 'arrange_', 'build::object_placer', 'build::local_draft', 'scene::arrange_preview', 'build::placement_', 'build::pack_edit', 'build::placer_', 'demo::placer::', 'placer_')
                 $testArgs = @('test', '--locked', '--target', $target, '--workspace', '--bin', 'aurora-viewer') + $features + $filters
-                Invoke-PlacerCargo $cargo $testArgs 'Arrange and workshop regression tests'
+                Invoke-PlacerCargo $cargo $testArgs 'Scene Builder and workshop regression tests'
                 Invoke-PlacerCargo $cargo @('test', '--locked', '--target', $target, '-p', 'aurora-software-painter') 'Crash window painter regression tests'
             }
             & (Join-Path $root 'scripts\package.ps1') -Exe $builtExe -Out $out -Source $root
@@ -341,12 +341,12 @@ function Build-PlacerViewer {
                 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($packagedExe)
                 $fileVersion = $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart -join '.'
                 $productVersion = $info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart -join '.'
-                if ($fileVersion -ne '0.9.14.26' -or $productVersion -ne '0.9.14.26') {
-                    throw "Expected Windows revision 0.9.14.26. Found file $fileVersion and product $productVersion."
+                if ($fileVersion -ne '0.9.14.27' -or $productVersion -ne '0.9.14.27') {
+                    throw "Expected Windows revision 0.9.14.27. Found file $fileVersion and product $productVersion."
                 }
             }
             if ($archiveBuild) {
-                [IO.File]::WriteAllText((Join-Path $out 'source-sha256.txt'), "$hash  Aurora-Arrange-26-Source.zip`r`n")
+                [IO.File]::WriteAllText((Join-Path $out 'source-sha256.txt'), "$hash  Aurora-Scene-Builder-27-Source.zip`r`n")
             }
         } finally { Pop-Location }
         if ($Release) {

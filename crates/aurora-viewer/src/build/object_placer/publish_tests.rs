@@ -830,6 +830,41 @@ fn arrange_publish_only_overlaps_a_verified_duplicate_with_room_on_the_same_parc
 }
 
 #[test]
+fn scene_builder_overlaps_three_measured_placements_across_two_originals() {
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 6);
+    h.tool.publish_local_entries(&h.world, &ids[..2]);
+    for _ in 0..100 {
+        draft_frame(&mut h);
+    }
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 2);
+    h.tool.publish_local_entries(&h.world, &ids[2..]);
+    let mut costs = Vec::new();
+    let mut max_flight = 0;
+    for tick in 0..180 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+        if tick < 55 {
+            while let Some(i) = h
+                .tool
+                .out
+                .iter()
+                .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost"))
+            {
+                costs.push(h.tool.out.remove(i));
+            }
+        } else if tick == 55 {
+            h.tool.out.append(&mut costs);
+        }
+        max_flight = max_flight.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
+        h.pump(None);
+    }
+    assert_eq!(max_flight, 3, "two verified placements may settle beside a third birth");
+    let summary = h.tool.draft_book.as_ref().unwrap().summary();
+    assert_eq!((summary.in_flight, summary.published, h.sends, h.duplicates), (0, 6, 2, 4));
+}
+
+#[test]
 fn arrange_brush_repeated_strokes_respect_saved_spacing_and_right_release_restores_paint() {
     let (mut h, scene, settings) = draft_gesture_fixture();
     let center = (300., 300.);
