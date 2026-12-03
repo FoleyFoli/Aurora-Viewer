@@ -344,6 +344,25 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
 }
 
 pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, settings: &mut BuildSettings, env: &mut Env) {
+    tool.ui.scene_panel_layer = Some(ui.layer_id());
+    let held = ui.input(|i| i.pointer.primary_down());
+    let input = ui.input(|i| {
+        held || i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::Key { .. } | egui::Event::Text(_)
+            )
+        })
+    });
+    let editing = input
+        && tool.object_placer.sources.picker.is_none()
+        && (ui.ui_contains_pointer() || ui.ctx().egui_is_using_pointer() || ui.memory(|m| m.focused().is_some()));
+    let before = editing.then(|| tool.capture_scene_edit(world)).flatten();
+    panel_contents(ui, p, tool, world, settings, env);
+    tool.finish_panel_history(world, before, held);
+}
+
+fn panel_contents(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, settings: &mut BuildSettings, env: &mut Env) {
     tool.poll_arrange_sample(world);
     if tool.object_placer.sources.picker.is_none() {
         make_live::controls(ui, p, tool, world, &mut settings.placement_highlights);
@@ -415,12 +434,6 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
         .show(ui, |ui| {
             ui.set_max_width(width);
             if tool.local_mode {
-                if let Some(id) = tool.object_placer.sources.current_item(world)
-                    && !env.scene.has_arrange_template(id)
-                    && let Some(reason) = tool.auto_preview_problem(id)
-                {
-                    ui.colored_label(p.amber, reason);
-                }
                 arrange_source::selection_info(ui, tool, world);
             }
             show(ui, p, tool, world, settings, env);
@@ -1086,6 +1099,11 @@ fn transform_controls(
         if let Some((id, value)) = item.zip(edited_offset) {
             engine.set_current_offset(id, value as f32);
             engine.show_panel_guide(Guide::Offset);
+        }
+        if old != transform
+            && let Some(item) = item
+        {
+            engine.prime_panel_variation(item);
         }
         engine.apply_panel_transform(item, old, transform);
         if old.rotation_deg != transform.rotation_deg || old.random_rotation != transform.random_rotation {

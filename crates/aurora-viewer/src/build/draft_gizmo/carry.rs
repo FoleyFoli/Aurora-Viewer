@@ -7,12 +7,14 @@ use crate::build::{
     placer_surface::{GroupSurfaces, SurfaceMode},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::build) struct Formation {
     pivot: Vec3,
     delta: Vec3,
     yaw: f32,
     scale: f32,
+    surface: Option<SurfaceMode>,
+    height: f32,
 }
 
 impl Formation {
@@ -22,6 +24,8 @@ impl Formation {
             delta: Vec3::ZERO,
             yaw: 0.,
             scale: 1.,
+            surface: None,
+            height: 0.,
         }
     }
     fn point(self, p: Vec3) -> Vec3 {
@@ -48,6 +52,18 @@ impl<'a> PoseChange<'a> {
         match self {
             Self::Native(d) => d.local_point(p),
             Self::Formation(f) => f.point(p),
+        }
+    }
+    pub(in crate::build) fn surface(&self) -> Option<SurfaceMode> {
+        if let Self::Formation(f) = self { f.surface } else { None }
+    }
+    pub(in crate::build) fn height_delta(&self) -> f32 {
+        if let Self::Formation(f) = self
+            && f.surface.is_some()
+        {
+            f.height
+        } else {
+            self.translation().z
         }
     }
     pub(in crate::build) fn factor(&self) -> f32 {
@@ -88,6 +104,8 @@ struct Carry {
     drop_pressed: bool,
     valid: bool,
     suspended: bool,
+    surfaces: GroupSurfaces,
+    checked: Option<(Formation, bool, std::time::Instant)>,
 }
 
 impl DraftGizmo {
@@ -192,10 +210,11 @@ impl BuildTool {
             let g = &mut self.draft_gizmo;
             let c = g.selection_move.active.as_mut().unwrap();
             c.pose.delta.z = height;
+            c.height = height;
             c.pose.yaw = yaw;
             c.pose.scale = scale_percent * 0.01;
-            self.preview_local_carry(world, settings);
-            self.finish_local_carry(world, Some(scene), false);
+            self.preview_local_carry(world, settings, scene);
+            self.finish_local_carry(world, settings, Some(scene), false);
         }
     }
 
@@ -210,11 +229,12 @@ impl BuildTool {
         let Some(frame) = self.local_frame(world, scene, s) else {
             return false;
         };
+        let mut surfaces = GroupSurfaces::default();
+        surfaces.sample_roots = self.staged_root_indices(world);
+        let mode = self.placement_group_input.surface.unwrap_or(SurfaceMode::Scene);
         let contact = if hands_free {
-            let mut surfaces = GroupSurfaces::default();
-            surfaces.sample_roots = self.staged_root_indices(world);
             surfaces
-                .below(world, scene, frame.pivot, SurfaceMode::Scene, &Default::default())
+                .below(world, scene, frame.pivot, mode, &Default::default())
                 .map_or(frame.pivot, |h| h.point)
         } else {
             let Some(p) = self.selection_support(world, s, scene, cursor) else {
@@ -222,7 +242,7 @@ impl BuildTool {
             };
             p
         };
-        self.capture_draft_originals(world);
+        self.capture_draft_originals(world, scene);
         self.draft_gizmo.selection_move.active = Some(Carry {
             pose: Formation::at(frame.pivot),
             height: 0.,
@@ -233,6 +253,8 @@ impl BuildTool {
             drop_pressed: false,
             valid: false,
             suspended: false,
+            surfaces,
+            checked: None,
         });
         true
     }
@@ -324,18 +346,33 @@ impl BuildTool {
             };
             c.pose.delta = hit - c.contact + Vec3::Z * c.height;
         }
-        self.preview_local_carry(world, s);
+        self.preview_local_carry(world, s, scene);
     }
 
-    fn preview_local_carry(&mut self, world: &World, s: &BuildSettings) {
+    fn preview_local_carry(&mut self, world: &World, s: &BuildSettings, scene: &Scene) {
         let Some(off) = world.main_region.and_then(|region| world.region_offset(region)) else {
             self.cancel_draft_gizmo();
             return;
         };
         let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
+        let staged = self.staged_root_indices(world);
         let g = &mut self.draft_gizmo;
         let Some(c) = &mut g.selection_move.active else { return };
+        c.pose.surface = self.placement_group_input.surface;
+        c.pose.height = c.height;
         let pose = c.pose;
+        let follow = self.placement_group_input.follow_slope;
+        let now = std::time::Instant::now();
+        if c.valid
+            && c.checked.is_some_and(|(previous, slope, at)| {
+                previous == pose && slope == follow && now.duration_since(at) < std::time::Duration::from_millis(125)
+            })
+        {
+            return;
+        }
+        c.checked = Some((pose, follow, now));
+        c.surfaces.sample_roots = staged;
+        let excluded = Default::default();
         c.valid = false;
         g.preview.clear();
         if !pose.yaw.is_finite()
@@ -348,7 +385,35 @@ impl BuildTool {
         }
         for m in &g.originals {
             let before = &m.entry;
-            let target = pose.point(off + Vec3::from_array(before.position));
+            let mut target = pose.point(off + Vec3::from_array(before.position));
+            let original_rotation = Quat::from_array(before.rotation);
+            let mut rotation = (Quat::from_rotation_z(pose.yaw.to_radians()) * original_rotation).normalize();
+            if let Some(mode) = pose.surface {
+                let ratio = Vec3::from_array(before.scale) * pose.scale;
+                // Choose the layer nearest the predicted foot. Keep the root's
+                // formation XY, including for an asymmetrically modelled linkset.
+                let low = |turn: Quat, n: Vec3| {
+                    if m.native_plant {
+                        return 0.;
+                    }
+                    let axis = turn.inverse() * n;
+                    let (lo, hi) = m.bounds;
+                    axis.dot((lo + hi) * (0.5 * ratio)) - axis.abs().dot((hi - lo) * (0.5 * ratio))
+                };
+                let foot = target + Vec3::Z * (low(rotation, Vec3::Z) - c.height);
+                let Some(hit) = c.surfaces.below(world, scene, foot, mode, &excluded) else {
+                    g.preview.clear();
+                    return;
+                };
+                let normal = hit.normal.normalize_or(Vec3::Z);
+                let up = if follow { normal } else { Vec3::Z };
+                // Some assets are authored sideways. Align the placement frame
+                // while preserving their original modelling orientation.
+                let source_up = rotation * (m.authored.inverse() * Vec3::Z);
+                rotation = (Quat::from_rotation_arc(source_up.normalize_or(Vec3::Z), up) * rotation).normalize();
+                target.z = hit.point.z - low(rotation, normal) / normal.z.max(0.1);
+                target += up * c.height;
+            }
             if Self::region_at(world, target).map(|r| r.0) != world.main_region
                 || !world.rlva_can_place_at(target)
                 || reach.is_some_and(|d| target.distance(world.agent.position) > d)
@@ -359,10 +424,8 @@ impl BuildTool {
             }
             let mut e = before.clone();
             e.position = (target - off).to_array();
-            if pose.yaw != 0. {
-                e.rotation = (Quat::from_rotation_z(pose.yaw.to_radians()) * Quat::from_array(e.rotation))
-                    .normalize()
-                    .to_array();
+            if pose.surface.is_some() || pose.yaw != 0. {
+                e.rotation = rotation.to_array();
             }
             if pose.scale != 1. {
                 e.scale = (Vec3::from_array(e.scale) * pose.scale).to_array();
@@ -373,12 +436,23 @@ impl BuildTool {
         c.valid = true;
     }
 
-    pub(in crate::build) fn finish_local_carry(&mut self, world: &World, scene: Option<&Scene>, cancel: bool) -> bool {
-        let Some(c) = &self.draft_gizmo.selection_move.active else {
+    pub(in crate::build) fn finish_local_carry(&mut self, world: &World, s: &BuildSettings, scene: Option<&Scene>, cancel: bool) -> bool {
+        let Some(c) = &mut self.draft_gizmo.selection_move.active else {
             return false;
         };
-        if !cancel && c.valid {
-            self.commit_draft_gizmo(world, scene);
+        if !cancel
+            && c.valid
+            && let Some(scene) = scene
+        {
+            if c.pose.surface.is_some() {
+                // A floor or another member's terrain patch may change while
+                // the pointer stays still. Never commit a throttled hover pose.
+                c.checked = None;
+                self.preview_local_carry(world, s, scene);
+            }
+            if self.draft_gizmo.selection_move.active.as_ref().is_some_and(|c| c.valid) {
+                self.commit_draft_gizmo(world, Some(scene));
+            }
         }
         self.cancel_draft_gizmo();
         true

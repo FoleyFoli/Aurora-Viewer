@@ -123,6 +123,7 @@ impl BuildTool {
     /// A scope switch expires every uncommitted input gesture. The closed
     /// region's journal has already recorded every accepted stamp.
     pub(crate) fn reset_draft_gestures(&mut self) {
+        self.scene_history = Default::default();
         self.leave_arrange_select();
         self.reset_auto_preparation();
         self.arrange_line = None;

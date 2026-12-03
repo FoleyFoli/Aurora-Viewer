@@ -12,6 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -185,6 +186,9 @@ enum Event {
     DeleteLine(Uuid),
     RemoveSelection(Vec<Uuid>),
     ClearLocal,
+    ClearDraft {
+        completing: Vec<Uuid>,
+    },
     Update(DraftEntry),
     UpdateMany(Vec<DraftEntry>),
     TransformSelection {
@@ -204,6 +208,7 @@ enum Event {
     },
     Undo,
     Redo,
+    DiscardRedo,
     Submit(Uuid),
     SubmitAt {
         id: Uuid,
@@ -237,6 +242,8 @@ struct LineChange {
     after: Option<SavedLine>,
 }
 struct Edit {
+    serial: u64,
+    when: Instant,
     lines: Vec<LineChange>,
     local_clear: bool,
     group: Option<Uuid>,
@@ -251,6 +258,9 @@ pub(crate) struct DraftBook {
     birth_contacts: HashMap<Uuid, ([f32; 3], Option<f32>)>,
     // A verified creation may still be waiting for its final pose or land impact.
     identified_roots: HashMap<Uuid, Uuid>,
+    // Clear draft lets already-sent jobs finish. If a receipt is abandoned or
+    // the viewer restarts, the clear still owns its marker, never a fresh rez.
+    cleared_receipts: HashSet<Uuid>,
     // Grouped Add records in existing journals are brush stamps. The optional
     // snapshot records the children of each confirmed simulator root.
     brush: HashMap<Uuid, Option<Vec<Uuid>>>,
@@ -261,6 +271,7 @@ pub(crate) struct DraftBook {
     redo: Vec<Edit>,
     summary: DraftSummary,
     revision: u64,
+    pub(in crate::build) last_user_edit: Option<Instant>,
     file: Option<File>,
     write_failed: bool,
 }
@@ -351,6 +362,7 @@ impl DraftBook {
         }
         file.seek(SeekFrom::End(0))?;
         book.file = Some(file);
+        book.retire_cleared_receipts(|_| false)?;
         Ok(book)
     }
 
@@ -391,6 +403,18 @@ impl DraftBook {
     pub(crate) fn can_redo(&self) -> bool {
         self.redo.last().is_some_and(|edit| self.available(edit))
     }
+    fn history_edit(&self, redo: bool) -> Option<&Edit> {
+        if redo { self.redo.last() } else { self.undo.back() }
+    }
+
+    pub(in crate::build) fn history_head(&self, redo: bool) -> Option<(u64, Instant)> {
+        self.history_edit(redo).map(|e| (e.serial, e.when))
+    }
+
+    pub(in crate::build) fn history_touches(&self, redo: bool, mut blocked: impl FnMut(Uuid) -> bool) -> bool {
+        self.history_edit(redo).is_some_and(|e| e.changes.iter().any(|c| blocked(c.id)))
+    }
+
     pub(crate) fn lines(&self) -> impl Iterator<Item = &SavedLine> {
         self.lines.values()
     }
@@ -419,6 +443,25 @@ impl DraftBook {
             return Ok(());
         }
         self.record(Event::ClearLocal)
+    }
+
+    pub(crate) fn clear_draft(&mut self, completing: Vec<Uuid>) -> io::Result<()> {
+        if self.summary.in_flight == 0 {
+            return self.clear_local();
+        }
+        self.record(Event::ClearDraft { completing })
+    }
+
+    pub(crate) fn retire_cleared_receipts(&mut self, still_active: impl Fn(Uuid) -> bool) -> io::Result<()> {
+        if self.cleared_receipts.is_empty() {
+            return Ok(());
+        }
+        let mut retired: Vec<_> = self.cleared_receipts.iter().copied().filter(|id| !still_active(*id)).collect();
+        retired.sort_unstable();
+        for id in retired {
+            self.discard_uncertain(id)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn delete_line(&mut self, id: Uuid) -> io::Result<()> {
@@ -472,6 +515,13 @@ impl DraftBook {
     pub(crate) fn redo(&mut self) -> io::Result<()> {
         self.record(Event::Redo)
     }
+    pub(in crate::build) fn discard_redo(&mut self) -> io::Result<()> {
+        if self.redo.is_empty() {
+            return Ok(());
+        }
+        self.record(Event::DiscardRedo)
+    }
+
     pub(crate) fn begin_publish(&mut self, id: Uuid) -> io::Result<()> {
         self.record(Event::Submit(id))
     }
@@ -589,6 +639,9 @@ impl DraftBook {
                     })
             }
             Event::ClearLocal => self.summary.local > 0,
+            Event::ClearDraft { completing } => {
+                self.summary.in_flight > 0 && completing.iter().all(|id| status(*id) == Some(DraftStatus::InFlight))
+            }
             Event::RemoveSelection(ids) => self.can_remove_selection(ids),
             Event::DeleteLine(id) => self.line(*id).is_some_and(|line| self.line_editable(line)),
             Event::UpdateMany(entries) => {
@@ -654,6 +707,7 @@ impl DraftBook {
             Event::Remove(id) | Event::Submit(id) => status(*id) == Some(DraftStatus::Local),
             Event::Undo => self.can_undo(),
             Event::Redo => self.can_redo(),
+            Event::DiscardRedo => !self.redo.is_empty(),
             Event::Identify { id, world } => {
                 !world.is_nil() && status(*id) == Some(DraftStatus::InFlight) && self.identified_root(*id).is_none()
             }
@@ -694,6 +748,21 @@ impl DraftBook {
             }
             Event::SaveLine { line, entries } => {
                 self.change_line(line.id, Some(line), entries);
+            }
+            Event::ClearDraft { completing } => {
+                if self.summary.local > 0 {
+                    self.apply(Event::ClearLocal);
+                }
+                self.cleared_receipts = completing.into_iter().collect();
+                let discard: Vec<_> = self
+                    .entries
+                    .iter()
+                    .filter(|e| e.status == DraftStatus::InFlight && !self.cleared_receipts.contains(&e.id))
+                    .map(|e| e.id)
+                    .collect();
+                for id in discard {
+                    self.discard_marker(id);
+                }
             }
             Event::ClearLocal | Event::RemoveSelection(_) => {
                 let selected: Option<HashSet<Uuid>> = match event {
@@ -799,8 +868,10 @@ impl DraftBook {
                 }
             }
             Event::Update(entry) => self.edit_one(entry.id, Some(entry)),
+            Event::DiscardRedo => self.redo.clear(),
             Event::Undo => {
-                let edit = self.undo.pop_back().expect("validated undo");
+                let mut edit = self.undo.pop_back().expect("validated undo");
+                edit.when = Instant::now();
                 for c in edit.changes.iter().rev() {
                     self.replace(c.id, c.index, c.before.clone());
                 }
@@ -810,7 +881,8 @@ impl DraftBook {
                 self.redo.push(edit);
             }
             Event::Redo => {
-                let edit = self.redo.pop().expect("validated redo");
+                let mut edit = self.redo.pop().expect("validated redo");
+                edit.when = Instant::now();
                 for c in &edit.changes {
                     self.replace(c.id, c.index, c.after.clone());
                 }
@@ -827,6 +899,7 @@ impl DraftBook {
             Event::Identify { id, world } => {
                 self.identified_roots.insert(id, world);
             }
+            Event::ResetUnsubmitted(id) if self.cleared_receipts.contains(&id) => self.discard_marker(id),
             Event::ResetUnsubmitted(id) => self.set_status(id, DraftStatus::Local),
             Event::Confirm { id, world, children } => {
                 if let Some(recorded) = self.brush.get_mut(&id) {
@@ -835,14 +908,24 @@ impl DraftBook {
                 self.set_status(id, DraftStatus::Published(world));
                 self.forget(id);
             }
-            Event::DiscardUncertain(id) => {
-                self.identified_roots.remove(&id);
-                self.birth_contacts.remove(&id);
-                self.replace(id, self.index[&id], None);
-                self.forget(id);
-            }
+            Event::DiscardUncertain(id) => self.discard_marker(id),
         }
         self.revision += 1;
+    }
+
+    fn discard_marker(&mut self, id: Uuid) {
+        self.cleared_receipts.remove(&id);
+        self.identified_roots.remove(&id);
+        self.birth_contacts.remove(&id);
+        self.brush.remove(&id);
+        self.replace(id, self.index[&id], None);
+        self.forget(id);
+        // If the same line still has other outstanding members, keep its
+        // membership in sync as well as the inverse of the local clear.
+        if let Some(mut line) = self.line_for_member(id).cloned() {
+            line.members.retain(|member| *member != id);
+            self.replace_line(line.id, Some(line));
+        }
     }
 
     fn apply_transforms(&mut self, entries: Vec<DraftEntry>) {
@@ -976,6 +1059,7 @@ impl DraftBook {
     }
 
     fn set_status(&mut self, id: Uuid, status: DraftStatus) {
+        self.cleared_receipts.remove(&id);
         self.identified_roots.remove(&id);
         self.birth_contacts.remove(&id);
         let index = self.index[&id];
@@ -985,11 +1069,14 @@ impl DraftBook {
     }
 
     fn push_edit(&mut self, group: Option<Uuid>, changes: Vec<Change>) {
+        let when = Instant::now();
+        self.last_user_edit = Some(when);
         self.redo.clear();
         if group.is_some()
             && let Some(edit) = self.undo.back_mut()
             && edit.group == group
         {
+            edit.when = when;
             edit.changes.extend(changes);
             return;
         }
@@ -997,6 +1084,8 @@ impl DraftBook {
             self.undo.pop_front();
         }
         self.undo.push_back(Edit {
+            serial: self.revision,
+            when,
             group,
             changes,
             lines: Vec::new(),
@@ -1314,6 +1403,33 @@ mod tests {
         assert!(b.line(first.id).is_none());
         assert_eq!(b.summary().published, 2);
         assert_eq!(b.entry(entries[0].id).unwrap().status, DraftStatus::Published(root));
+    }
+
+    #[test]
+    fn local_draft_clear_all_reopens_without_work_or_an_ambiguous_replay() {
+        let dir = Directory::new();
+        let mut book = dir.open();
+        let entries: Vec<_> = (0..4).map(|_| entry(Some(1))).collect();
+        let row = line(1, &entries);
+        book.save_line(row.clone(), entries.clone()).unwrap();
+        let [local, orphan, late, abandoned] = std::array::from_fn(|i| entries[i].id);
+        for id in [orphan, late, abandoned] {
+            book.begin_publish(id).unwrap();
+        }
+        book.clear_draft(vec![late, abandoned]).unwrap();
+        assert_eq!((book.summary().local, book.summary().in_flight), (0, 2));
+        let world_root = Uuid::new_v4();
+        book.confirm_publish(late, world_root).unwrap();
+        drop(book);
+        let mut book = dir.open();
+        assert_eq!(book.summary().in_flight, 0);
+        assert!(book.entry(orphan).is_none() && book.entry(abandoned).is_none());
+        book.undo().unwrap();
+        assert_eq!(book.entry(local).unwrap().status, DraftStatus::Local);
+        assert_eq!(book.entry(late).unwrap().status, DraftStatus::Published(world_root));
+        assert!(book.line(row.id).unwrap().members.iter().all(|id| book.entry(*id).is_some()));
+        book.redo().unwrap();
+        assert_eq!((book.summary().local, book.summary().published), (0, 1));
     }
 
     #[test]

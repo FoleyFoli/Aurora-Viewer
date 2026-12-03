@@ -18,9 +18,13 @@ use glam::{Quat, Vec3};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+mod history;
 mod interaction;
+pub(in crate::build) use history::LineEdit;
 mod transformed;
 pub(crate) use interaction::LineSnapKind;
+
+use super::arrange_line_guide::{GuidePath, SavedGuide};
 
 type Pixel = (f32, f32);
 pub(crate) const MAX_ROOTS: usize = 128;
@@ -79,7 +83,7 @@ pub(crate) struct Draft {
     saved: Option<SavedLine>,
     // The opening recipe distinguishes a real edit from simply inspecting a row.
     opened_line: Option<SavedLine>,
-    cached_paths: Vec<(Uuid, Vec<Vec3>, Vec<Vec3>)>,
+    cached_paths: std::collections::BTreeMap<Uuid, SavedGuide>,
     paths_revision: Option<u64>,
     last_snap: Option<(interaction::SnapQuery, Option<(Vec3, LineSnapKind)>)>,
     restore_drag: bool,
@@ -103,7 +107,8 @@ pub(crate) struct Draft {
     pub(crate) selected: Option<usize>,
     pub(crate) valid: bool,
     pub(crate) length: f32,
-    poly: Vec<Vec3>,
+    poly: GuidePath,
+    guide_terrain_revision: Option<u64>,
     stops: Vec<Vec3>,
     dirty: bool,
     inputs: Option<super::object_placer::LayoutInputs>,
@@ -393,7 +398,7 @@ impl BuildTool {
             region: world.main_region,
             saved: None,
             opened_line: None,
-            cached_paths: vec![],
+            cached_paths: Default::default(),
             paths_revision: None,
             last_snap: None,
             restore_drag: false,
@@ -423,7 +428,8 @@ impl BuildTool {
             dirty: true,
             inputs: None,
             points: Vec::new(),
-            poly: Vec::new(),
+            poly: GuidePath::default(),
+            guide_terrain_revision: None,
             stops: Vec::new(),
             pressed: None,
         });
@@ -539,7 +545,7 @@ impl BuildTool {
         d.length = path.length();
         d.repeat_count = line.members.len();
         (d.stops, d.tangents) = repeat_stops(&path, d.repeat_count, d.spacing, d.mode);
-        d.poly = path.points;
+        d.poly = GuidePath::new(world, &path.points, &d.points, d.surface);
         // Recover each saved contact from its recorded pose without raycasting
         // the scene again just to display or select an existing line.
         d.hits = line
@@ -738,8 +744,8 @@ impl BuildTool {
             && let Some((id, _)) = d
                 .cached_paths
                 .iter()
-                .filter(|(id, _, _)| *id != active.id)
-                .filter_map(|(id, poly, _)| Some((*id, path_hit(&self.cam, poly, cursor, 5. * self.cam.ppp)?.1)))
+                .filter(|(id, _)| **id != active.id)
+                .filter_map(|(id, guide)| Some((*id, path_hit(&self.cam, &guide.path, cursor, 5. * self.cam.ppp)?.1)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
         {
             self.select_saved_line(world, id);
@@ -759,7 +765,7 @@ impl BuildTool {
         }
         let hit = self.line_hit(world, s, scene, cursor);
         let Some(d) = self.arrange_line.as_mut() else { return };
-        let radius = (10. * self.cam.ppp).max(8.);
+        let radius = (10. * s.gizmo_scale().max(1.) * self.cam.ppp).max(8.);
         let nearby = d
             .points
             .iter()
@@ -776,7 +782,8 @@ impl BuildTool {
         d.insertion = None;
         if nearby.is_none() {
             let nearest = path_hit(&self.cam, &d.poly, cursor, 5. * self.cam.ppp);
-            d.insertion = nearest.map(|(i, _)| {
+            d.insertion = nearest.map(|(edge, _)| {
+                let i = d.poly.edges[edge];
                 if d.smooth && d.points.len() >= 3 {
                     i / SUBDIVISIONS + 1
                 } else {
@@ -889,6 +896,25 @@ impl BuildTool {
             self.cancel_arrange_line();
             return;
         }
+        let terrain_revision = world.main_region.and_then(|h| world.regions.get(&h)).map(|r| r.terrain_revision);
+        if let Some(d) = &mut self.arrange_line
+            && d.guide_terrain_revision != terrain_revision
+        {
+            d.guide_terrain_revision = terrain_revision;
+            d.cached_paths.clear();
+            d.paths_revision = None;
+            d.last_snap = None;
+            // Only the display/hit geometry of a saved row needs refreshing.
+            // A streamed terrain patch must never rewrite its journal entries.
+            let controls = d.preview_points();
+            let path = Path::with_prefix(d.mode, &controls, d.smooth, d.leading_spans);
+            let mode = if d.existing {
+                self.placement_group_input.surface
+            } else {
+                Some(d.surface.unwrap_or(self.object_placer.mode))
+            };
+            d.poly = GuidePath::new(world, &path.points, &controls, mode);
+        }
         if !self.arrange_selecting()
             && let Some(d) = &mut self.arrange_line
             && !d.existing
@@ -896,28 +922,12 @@ impl BuildTool {
             && d.paths_revision != Some(book.revision())
             && let Some(off) = world.main_region.and_then(|r| world.region_offset(r))
         {
-            d.cached_paths = book
-                .lines()
-                .map(|line| {
-                    let anchors: Vec<_> = line.anchors.iter().map(|v| off + Vec3::from_array(*v)).collect();
-                    let nodes: Vec<_> = anchors
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| {
-                            *i == 0
-                                || *i + 1 == anchors.len()
-                                || line.mode == LineMode::Legacy
-                                || ((line.mode == LineMode::Continuous || *i <= usize::from(line.leading_spans) * 2) && *i % 2 == 0)
-                        })
-                        .map(|(_, p)| *p)
-                        .collect();
-                    (
-                        line.id,
-                        Path::with_prefix(line.mode, &anchors, line.smooth, line.leading_spans).points,
-                        nodes,
-                    )
-                })
-                .collect();
+            d.cached_paths.retain(|id, _| book.line(*id).is_some());
+            for line in book.lines() {
+                if d.cached_paths.get(&line.id).is_none_or(|guide| !guide.matches(line)) {
+                    d.cached_paths.insert(line.id, SavedGuide::new(world, off, line));
+                }
+            }
             d.paths_revision = Some(book.revision());
         }
         if let Some(d) = &self.arrange_line
@@ -975,10 +985,16 @@ impl BuildTool {
             return;
         }
         d.dirty = false;
-        let path = Path::with_prefix(d.mode, &d.preview_points(), d.smooth, d.leading_spans);
+        let controls = d.preview_points();
+        let path = Path::with_prefix(d.mode, &controls, d.smooth, d.leading_spans);
+        let mode = if d.existing {
+            self.placement_group_input.surface
+        } else {
+            Some(d.surface.unwrap_or(self.object_placer.mode))
+        };
+        d.poly = GuidePath::new(world, &path.points, &controls, mode);
         if d.existing {
             (d.length, d.stops) = distribute(&path.points, self.placement_group.count());
-            d.poly = path.points;
         } else {
             let length = path.length();
             d.length = length;
@@ -1012,7 +1028,6 @@ impl BuildTool {
             } else {
                 (Vec::new(), Vec::new())
             };
-            d.poly = path.points;
             if drafts {
                 let seed = d.seed;
                 let along = d.follow_path;
@@ -1190,6 +1205,8 @@ impl BuildTool {
             members: entries.iter().map(|e| e.id).collect(),
         };
         let finish = d.finish_after_save && self.local_mode;
+        let revision = book.revision();
+        let id = line.id;
         match book.save_line(line.clone(), entries) {
             Ok(()) => {
                 let d = self.arrange_line.as_mut().unwrap();
@@ -1199,6 +1216,9 @@ impl BuildTool {
                 d.revision = book.revision();
                 d.surface = Some(d.surface.unwrap_or(self.object_placer.mode));
                 d.preview_members.clear();
+                if book.revision() != revision {
+                    self.attach_deferred_line_edit(id, revision);
+                }
                 self.clear_draft_aims();
                 self.status.clear();
                 if finish {
@@ -1285,7 +1305,7 @@ impl BuildTool {
             return;
         };
         if self.draft_inventory_input() && !d.existing {
-            if self.draft_publishing() || d.frozen || world.teleporting || !self.draft_context_matches(world) {
+            if self.active_line_publishing() || d.frozen || world.teleporting || !self.draft_context_matches(world) {
                 return;
             }
             let needs_save = d.saved.is_none() || !d.preview_members.is_empty();
@@ -1313,19 +1333,19 @@ impl BuildTool {
         }
     }
 
-    pub(super) fn line_draw(&self, p: &Painter3d) {
+    pub(super) fn line_draw(&self, p: &Painter3d, size: f32) {
         if self.arrange_selecting() {
             return; // The Select overlay draws selected and hovered guides with the native gizmo.
         }
         let Some(d) = self.arrange_line.as_ref() else { return };
         // These are screen overlays. Project the same world coordinates used for picking.
-        for (_, poly, _) in d
+        for (_, guide) in d
             .cached_paths
             .iter()
-            .filter(|(id, _, _)| d.saved.as_ref().is_none_or(|line| line.id != *id))
+            .filter(|(id, _)| d.saved.as_ref().is_none_or(|line| line.id != **id))
         {
-            for seg in poly.windows(2) {
-                p.line(seg[0], seg[1], p.pal.ink.gamma_multiply(0.55), 1.);
+            for seg in guide.path.windows(2) {
+                p.line_cased(seg[0], seg[1], p.pal.ink.gamma_multiply(0.72), 1.7 * size);
             }
         }
         // The control polygon explains where to drag without making the bend
@@ -1333,20 +1353,20 @@ impl BuildTool {
         if d.leading_spans > 0 || matches!(d.mode, LineMode::Curve | LineMode::Complex | LineMode::Continuous) {
             let controls = d.points.iter().chain(d.tentative.iter());
             for (a, b) in controls.clone().zip(controls.skip(1)) {
-                p.line(*a, *b, p.pal.violet_light.gamma_multiply(0.65), 1.);
+                p.line(*a, *b, p.pal.violet_light.gamma_multiply(0.65), 1.25 * size);
             }
         }
         for seg in d.poly.windows(2) {
-            p.line_cased(seg[0], seg[1], p.pal.ink, 1.5);
+            p.line_cased(seg[0], seg[1], p.pal.ink, 2.75 * size);
         }
         if d.valid {
             if !d.existing && self.draft_inventory_input() {
                 for hit in &d.hits {
-                    p.square(hit.point, 4., p.pal.success, egui::Stroke::NONE);
+                    p.square(hit.point, 5.5 * size, p.pal.success, egui::Stroke::new(1., p.pal.navy));
                 }
             } else {
                 for point in &d.stops {
-                    p.square(*point, 4., p.pal.success, egui::Stroke::NONE);
+                    p.square(*point, 5.5 * size, p.pal.success, egui::Stroke::new(1., p.pal.navy));
                 }
             }
         }
@@ -1358,7 +1378,7 @@ impl BuildTool {
                 LineMode::Complex => i == prefix_end + 1 || i == prefix_end + 2,
                 _ => false,
             };
-            let size = if d.selected == Some(i) { 11. } else { 8. };
+            let size = size * if d.selected == Some(i) { 15. } else { 11.5 };
             if handle {
                 p.square(*at, size, p.pal.navy, egui::Stroke::new(1.5, p.pal.violet_light));
             } else if let Some(pos) = p.cam.project(*at) {
@@ -1375,8 +1395,8 @@ impl BuildTool {
                 && let Some(pos) = p.cam.project(at)
             {
                 let color = if d.snapped.is_some() { p.pal.success } else { p.pal.ink };
-                p.painter.circle_stroke(pos, 7., egui::Stroke::new(3., p.pal.navy));
-                p.painter.circle_stroke(pos, 7., egui::Stroke::new(1.5, color));
+                p.painter.circle_stroke(pos, 9. * size, egui::Stroke::new(4., p.pal.navy));
+                p.painter.circle_stroke(pos, 9. * size, egui::Stroke::new(2.25, color));
                 if let Some(kind) = d.snapped {
                     let label = match kind {
                         LineSnapKind::Straight => aurora_i18n::tr!("arrange-line-finish-straight"),

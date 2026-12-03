@@ -68,6 +68,10 @@ impl Default for GroupInput {
 }
 
 impl GroupInput {
+    pub(super) fn panel_editing(&self) -> bool {
+        self.gesture == Gesture::Panel
+    }
+
     pub(crate) fn carrying(&self) -> bool {
         matches!(
             self.gesture,
@@ -249,6 +253,7 @@ impl BuildTool {
                 self.placement_group_input.gesture = Confirming;
                 return;
             }
+            Panel if target.is_some_and(|i| self.placement_group.contains(world, i)) && !mods.shift && !mods.ctrl => {}
             Panel | Dragging | Confirming | AwaitingCarry => return,
             Idle | Pressed { .. } => {}
         }
@@ -307,6 +312,7 @@ impl BuildTool {
         if self.placement_group_input.gesture == Gesture::AwaitingCarry {
             self.begin_group_carry(world);
         }
+        self.placement_group.set_staged_roots(self.staged_root_indices(world));
         let input = &mut self.placement_group_input;
         if let Gesture::Pressed { cursor: start, hit } = input.gesture {
             let slop = 4.0 * self.cam.ppp.max(0.1);
@@ -350,6 +356,7 @@ impl BuildTool {
 
     fn group_sample(&mut self, world: &World, scene: &Scene, aim: Aim, far: f32, force: bool) -> bool {
         let now = Instant::now();
+        self.placement_group.set_staged_roots(self.staged_root_indices(world));
         let input = &mut self.placement_group_input;
         if !input.should_sample(aim, self.placement_group.count(), now, force) {
             return input.sample.is_some_and(|(previous, _, valid)| aim == previous && valid);
@@ -371,6 +378,7 @@ impl BuildTool {
         self.arrange_drop_press();
         let input = &mut self.placement_group_input;
         input.gesture = match input.gesture {
+            Gesture::Pressed { .. } if self.placement_group.active() => Gesture::Panel,
             Gesture::Pressed { .. } => Gesture::Idle,
             Gesture::Dragging => {
                 self.placement_group.cancel();
@@ -401,6 +409,10 @@ impl BuildTool {
         }
         let valid = scene.is_some_and(|scene| self.group_pointer(world, settings, scene, cursor, true));
         let gesture = self.placement_group_input.gesture;
+        if matches!(gesture, Gesture::Pressed { .. }) && self.placement_group.active() {
+            self.placement_group_input.gesture = Gesture::Panel;
+            return;
+        }
         if matches!(gesture, Gesture::Dragging | Gesture::Confirming) && !(valid && self.commit_placement_group(world)) {
             if gesture == Gesture::Confirming {
                 // An explicit Move selection command can be dropped again.

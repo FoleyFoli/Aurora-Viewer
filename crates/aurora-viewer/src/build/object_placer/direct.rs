@@ -446,6 +446,7 @@ impl BuildTool {
             return;
         }
         if mods.ctrl && !mods.shift && self.begin_line_back_click(cursor) {
+            self.begin_line_history(world);
             return;
         }
         if self.arrange_selection_down(world, s, scene, cursor, mods) {
@@ -775,16 +776,16 @@ impl BuildTool {
         }
     }
 
-    pub(crate) fn arrange_marker(&self, p: &Painter3d) {
+    pub(crate) fn arrange_marker(&self, p: &Painter3d, world: &World, size: f32) {
         if self.arrange_batch_active() {
             return;
         }
         if self.brush_enabled() {
-            self.brush_draw(p);
+            self.brush_draw(p, world, size);
             return;
         }
         if self.arrange_line.is_some() {
-            self.line_draw(p);
+            self.line_draw(p, size);
             return;
         }
         let Some(hit) = self.object_placer.direct.marker else { return };
@@ -792,10 +793,10 @@ impl BuildTool {
         let u = normal.any_orthonormal_vector();
         let v = normal.cross(u);
         let at = hit.point + normal * 0.012;
-        let radius = p.cam.meters_for_points(at, 6.).max(0.012);
+        let radius = p.cam.meters_for_points(at, 9. * size).max(0.012);
         let color = p.pal.ink;
         for axis in [u, v] {
-            p.line_cased(at - axis * radius, at + axis * radius, color, 1.0);
+            p.line_cased(at - axis * radius, at + axis * radius, color, 2. * size);
         }
     }
 }

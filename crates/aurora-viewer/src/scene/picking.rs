@@ -1031,8 +1031,16 @@ impl Scene {
         }
         let key = g.geom?;
         let geom = self.geom_ready(&key)?;
-        let (pos, rot, _) = Self::object_transform(world, idx, now, 0)?;
-        Some((self.drawn_model(g, o, world.visual_scale_at(idx, now), Some(key), pos, rot), geom))
+        // A Scene Surface panel edit can move a selected linkset before the
+        // simulator sees it. Pick its visible triangles, including each child.
+        let (pos, rot, scale) = match self.group_outline_pose(idx, o.full_id) {
+            Some(pose) => pose,
+            None => {
+                let (pos, rot, _) = Self::object_transform(world, idx, now, 0)?;
+                (pos, rot, world.visual_scale_at(idx, now))
+            }
+        };
+        Some((self.drawn_model(g, o, scale, Some(key), pos, rot), geom))
     }
 
     /// The world triangles object `idx` shows: its drawn faces, without those

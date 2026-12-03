@@ -19,6 +19,9 @@ pub(super) use carry::PoseChange;
 struct Member {
     entry: DraftEntry,
     original_size: Vec3,
+    bounds: (Vec3, Vec3),
+    authored: Quat,
+    native_plant: bool,
 }
 
 pub(super) struct DraftGizmo {
@@ -30,8 +33,10 @@ pub(super) struct DraftGizmo {
     original_lines: Vec<SavedLine>,
     scale_range: (f32, f32),
     preview: HashMap<Uuid, DraftEntry>,
-    guide_revision: Option<u64>,
-    guides: HashMap<Uuid, Vec<Vec3>>,
+    guide_revision: Option<(u64, u64)>,
+    guide_region: Option<(u64, u64)>,
+    guides: HashMap<Uuid, super::arrange_line_guide::SavedGuide>,
+    carried_guides: HashMap<Uuid, (carry::Formation, super::arrange_line_guide::GuidePath)>,
 }
 impl Default for DraftGizmo {
     fn default() -> Self {
@@ -45,7 +50,9 @@ impl Default for DraftGizmo {
             scale_range: (1., 1.),
             preview: HashMap::new(),
             guide_revision: None,
+            guide_region: None,
             guides: HashMap::new(),
+            carried_guides: HashMap::new(),
         }
     }
 }
@@ -66,6 +73,7 @@ impl BuildTool {
         self.draft_gizmo.manip.cancel();
         self.draft_gizmo.originals.clear();
         self.draft_gizmo.original_lines.clear();
+        self.draft_gizmo.carried_guides.clear();
         self.draft_gizmo.preview.clear();
     }
 
@@ -194,7 +202,7 @@ impl BuildTool {
         let Some(part) = g.manip.pick(&self.cam, &f, self.draft_gizmo_mode(), cursor) else {
             return false;
         };
-        self.capture_draft_originals(world);
+        self.capture_draft_originals(world, scene);
         let Some(first) = self.draft_gizmo.originals.first() else {
             return false;
         };
@@ -213,16 +221,27 @@ impl BuildTool {
         false
     }
 
-    fn capture_draft_originals(&mut self, world: &World) {
+    fn capture_draft_originals(&mut self, world: &World, scene: &Scene) {
         let book = self.draft_book.as_ref().unwrap();
         let members: Vec<_> = self
             .selected_draft_ids()
             .into_iter()
             .filter_map(|id| {
                 let e = book.entry(id)?;
+                let pose = scene
+                    .arrange_template_pose(world, e.item)
+                    .or_else(|| self.object_info.get(world.inventory.items.get(&e.item)?)?.pose());
+                let original_size = pose
+                    .map(|(_, size, ..)| size)
+                    .or_else(|| self.object_placer.draft_original_size(world, e.item))
+                    .unwrap_or(Vec3::ONE);
+                let half = original_size * 0.5;
                 Some(Member {
                     entry: e.clone(),
-                    original_size: self.object_placer.draft_original_size(world, e.item).unwrap_or(Vec3::ONE),
+                    original_size,
+                    bounds: pose.map(|(_, _, lo, hi, _)| (lo, hi)).unwrap_or((-half, half)),
+                    authored: pose.map_or(Quat::IDENTITY, |(rot, ..)| rot),
+                    native_plant: pose.is_some_and(|(_, _, _, _, plant)| plant),
                 })
             })
             .collect();
@@ -387,7 +406,7 @@ impl BuildTool {
         }
     }
 
-    fn draw_selected_guides(&mut self, p: &Painter3d, world: &World) {
+    fn draw_selected_guides(&mut self, p: &Painter3d, world: &World, scene: &Scene, size: f32) {
         if !self.arrange_selecting()
             || !self.draft_context_matches(world)
             || world.rlva_drops_picks()
@@ -412,32 +431,65 @@ impl BuildTool {
         {
             lines.push((id, p.pal.ink));
         }
+        let mut surfaces = super::placer_surface::GroupSurfaces::default();
+        surfaces.sample_roots = self.staged_root_indices(world);
         let g = &mut self.draft_gizmo;
-        if g.guide_revision != Some(book.revision()) {
+        let revision = (
+            book.revision(),
+            world
+                .main_region
+                .and_then(|h| world.regions.get(&h))
+                .map_or(0, |r| r.terrain_revision),
+        );
+        let region = world.main_region.map(|handle| (handle, revision.1));
+        if g.guide_region != region {
             g.guides.clear();
-            g.guide_revision = Some(book.revision());
+            g.carried_guides.clear();
+            g.guide_region = region;
+        } else if g.guide_revision != Some(revision) {
+            g.guides.retain(|id, guide| book.line(*id).is_some_and(|row| guide.matches(row)));
         }
+        g.guide_revision = Some(revision);
         let change = PoseChange::from_parts(&g.manip, &g.selection_move);
         for (id, color) in lines {
             let Some(row) = book.line(id).filter(|row| book.line_editable(row)) else {
                 continue;
             };
-            let curve = g.guides.entry(id).or_insert_with(|| {
-                let anchors = row.anchors.iter().copied().map(Vec3::from_array).collect::<Vec<_>>();
-                super::arrange_line_geometry::Path::with_prefix(row.mode, &anchors, row.smooth, row.leading_spans).points
-            });
             let change = change
                 .as_ref()
                 .filter(|_| !g.preview.is_empty() && g.original_lines.iter().any(|line| line.id == id));
-            let point = |local| change.map_or(off + local, |change| change.point(off + local));
-            for segment in curve.windows(2) {
-                p.line_cased(point(segment[0]), point(segment[1]), color, 1.5);
+            if let Some(change @ PoseChange::Formation(formation)) = change
+                && let Some(mode) = change.surface()
+            {
+                let cached = g.carried_guides.entry(id).or_insert_with(|| (*formation, Default::default()));
+                if cached.0 != *formation || cached.1.is_empty() {
+                    let Some(anchors) = row.transformed_anchors(world, scene, change, off, &mut surfaces) else {
+                        continue;
+                    };
+                    let path = super::arrange_line_geometry::Path::with_prefix(row.mode, &anchors, row.smooth, row.leading_spans);
+                    *cached = (
+                        *formation,
+                        super::arrange_line_guide::GuidePath::new(world, &path.points, &anchors, Some(mode)),
+                    );
+                }
+                for segment in cached.1.windows(2) {
+                    p.line_cased(segment[0], segment[1], color, 2.75 * size);
+                }
+            } else {
+                let curve = g
+                    .guides
+                    .entry(id)
+                    .or_insert_with(|| super::arrange_line_guide::SavedGuide::new(world, off, row));
+                let point = |p| change.map_or(p, |change| change.point(p));
+                for segment in curve.path.windows(2) {
+                    p.line_cased(point(segment[0]), point(segment[1]), color, 2.75 * size);
+                }
             }
         }
     }
 
     pub(super) fn draw_draft_gizmo(&mut self, p: &mut Painter3d, world: &World, scene: &Scene, s: &BuildSettings) {
-        self.draw_selected_guides(p, world);
+        self.draw_selected_guides(p, world, scene, s.gizmo_scale());
         self.draw_selection_box_feedback(p, world);
         if let Some(frame) = self.local_frame(world, scene, s) {
             self.draft_gizmo.manip.draw_handles(p, s, &frame, self.draft_gizmo_mode());

@@ -1,23 +1,23 @@
-# Aurora Scene Builder 29 for Windows x64
+# Aurora Scene Builder 30 for Windows x64
 
-Build 29 continues Scene Builder 28 on Aurora `455492caf`. Open **Build → Scene Builder** to use the tool. Regional drafts and asset packs keep their existing locations.
+Build 30 continues Scene Builder 29 on Aurora `455492caf`. Open **Build → Scene Builder** to use the tool. Regional drafts and asset packs keep their existing locations.
 
 ## Build and launch
 
-Extract the full ZIP to a short path such as `C:\Aurora\SceneBuilder29`. Leave `Aurora-Scene-Builder-29-Source.zip` and its adjacent SHA-256 file in place. From a Git checkout, the same launchers are in `tools\arrange-windows`.
+Extract the full ZIP to a short path such as `C:\Aurora\SceneBuilder30`. Leave `Aurora-Scene-Builder-30-Source.zip` and its adjacent SHA-256 file in place. From a Git checkout, the same launchers are in `tools\arrange-windows`.
 
 | What you want | Run | Then open |
 | --- | --- | --- |
-| Optimized viewer for normal use and timing comparisons | **Build Release.cmd** | `Viewer-29-Release\aurora-viewer.exe` |
+| Optimized viewer for normal use and timing comparisons | **Build Release.cmd** | `Viewer-30-Release\aurora-viewer.exe` |
 | Cache and Make Live timing logs | **Build Release.cmd** once | **Trace Scene Builder.cmd** |
 | Local development or the offline workshop | **Build.cmd** | **Run.cmd** or **Offline Demo.cmd** |
 | Focused regression tests during the build | `Build.cmd -Test` | See the transcript under `build-logs` |
 
-Use Windows x64, the Visual Studio C++ x64 build tools, a Windows SDK, Git, and Rust with rustup. Install CMake for the bundled OpenXR loader in Release. The first build downloads dependencies and selects Rust 1.100.0. A long Windows profile path can use a shorter writable intermediate directory, for example `Build.cmd -Release -WorkRoot D:\A29`.
+Use Windows x64, the Visual Studio C++ x64 build tools, a Windows SDK, Git, and Rust with rustup. Install CMake for the bundled OpenXR loader in Release. The first build downloads dependencies and selects Rust 1.100.0. A long Windows profile path can use a shorter writable intermediate directory, for example `Build.cmd -Release -WorkRoot D:\A30`.
 
-After compilation, the launcher packages the viewer and checks its version and x64 stack reserve. **About** ends in `scene-builder.29`, and the executable’s Windows file and product versions are `0.9.14.29`. The ZIP's source hash is checked with SHA-256. Each profile writes to its own Build 29 output folder.
+After compilation, the launcher packages the viewer and checks its version and x64 stack reserve. **About** ends in `scene-builder.30`, and the executable’s Windows file and product versions are `0.9.14.30`. The ZIP's source hash is checked with SHA-256. Each profile writes to its own Build 30 output folder.
 
-The included **TRY.md** starts with a cold-pack and Make Live regression check and explains how to record a cold pack and a Make Live run. Compare optimized builds on the same parcel using the same objects. The viewer writes performance records to `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`. The build transcript records compilation.
+The included **TRY.md** covers undo, surface placement, draft clearing, brush input during publication and a timed 300-placement Make Live run. Compare optimized builds on the same parcel using the same objects. The viewer writes performance records to `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`. The build transcript records compilation.
 
 ## Placement settings
 
@@ -38,6 +38,6 @@ Open **Build → Scene Builder**. If the region reports that it cannot calculate
 | **Line** | Choose Straight, Curve, Complex Curve, or Continuous. A quick right-click or Ctrl+left-click removes the last unfinished point. In Continuous it stops drawing and retains completed spans locally. A repeat left-click on the last handle can finish a simpler shape. Continuous snaps the next handle along the previous span’s tangent. Finish a chain by clicking its last endpoint again or choosing **Finish chain**. Esc abandons unfinished work and leaves Line ready. Esc from an idle Line returns to Select. With **Snap to lines** on, click a visible marker to pin a new point. Click a member away from a snap marker to reopen its line. Click empty buildable space to start another line with your last shape. **Find line…** lists offscreen lines by number. |
 | **Brush** | Paint a stroke by pressing and dragging. Right-click erases one dab and right-drag erases a stroke. Shift adjusts height, Ctrl spacing, and Ctrl+Shift radius. Avoid crowding checks earlier brush strokes. |
 
-**Finalize after edits** starts off. Turn it on to publish a completed Place click, new line, finished chain, brush stroke or saved-line edit. For a saved line, trying several source objects or adjusting its handles leaves it editable until **Finish edit**. **Make Live** offers selected or all local objects when a subset is selected. **Clear draft** removes unsent local placements and reports any unconfirmed placements. Finished live objects use ordinary viewer permissions and transforms.
+**Finalize after edits** starts off. Turn it on to publish a completed Place click, new line, finished chain, brush stroke or saved-line edit. For a saved line, trying several source objects or adjusting its handles leaves it editable until **Finish edit**. **Make Live** offers selected or all local objects when a subset is selected. **Clear draft** removes unsent placements and dismisses unconfirmed draft markers with one click. An already-sent request can finish in the world. Undo restores the unsent local placements. Finished live objects use ordinary viewer permissions and transforms.
 
 After a development build, **Offline Demo.cmd** opens a synthetic region in Select with two paving objects and a session-only local draft. See **TRY.md** for the Windows walkthrough. The full interaction map is in **docs/ARRANGE_INTERACTIONS.md** inside the source archive.

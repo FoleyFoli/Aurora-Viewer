@@ -335,7 +335,6 @@ impl BuildTool {
 
     pub(super) fn erase_brush_point(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, hit: SurfaceHit, down: bool) {
         if !self.draft_context_matches(world)
-            || (self.local_mode && self.draft_publishing())
             || world.rlva_drops_picks()
             || world.rlva.has("showinv")
             || Self::region_at(world, hit.point).map(|p| p.0) != world.main_region
@@ -429,10 +428,14 @@ impl BuildTool {
                 local.push(entry.id);
             }
         }
-        if !local.is_empty()
-            && let Err(e) = book.erase_brush(brush.group, local)
-        {
-            self.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = e.to_string());
+        if !local.is_empty() {
+            let erased = local.iter().copied().collect();
+            match book.erase_brush(brush.group, local) {
+                Ok(()) => {
+                    self.cancel_erased_submissions(&erased);
+                }
+                Err(e) => self.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = e.to_string()),
+            }
         }
         self.advance_brush_removals(world, settings, now);
     }
@@ -630,17 +633,36 @@ impl BuildTool {
         }
     }
 
-    pub(super) fn brush_draw(&self, p: &Painter3d) {
+    pub(super) fn brush_draw(&self, p: &Painter3d, world: &World, size: f32) {
         let b = &self.arrange_brush;
         if let Some(hit) = b.cursor {
-            let at = hit.point + Vec3::Z * 0.035;
-            let u = hit.normal.any_orthonormal_vector() * b.radius;
-            let v = hit.normal.cross(u);
-            let mut last = at + u;
-            for i in 1..=32 {
-                let (sn, cs) = (i as f32 * std::f32::consts::TAU / 32.).sin_cos();
-                let next = at + u * cs + v * sn;
-                p.line_cased(last, next, if b.erasing { p.pal.danger } else { p.pal.ink }, 1.);
+            let (u, v) = if !b.erasing && hit.normal.z > 0.1 {
+                // Paint scatters a horizontal disk and drops each sample onto
+                // support. Keep its projected XY radius even on a steep bank.
+                let n = hit.normal;
+                (Vec3::new(1., 0., -n.x / n.z) * b.radius, Vec3::new(0., 1., -n.y / n.z) * b.radius)
+            } else {
+                // The eraser measures distance in the actual contact plane.
+                let u = hit.normal.any_orthonormal_vector() * b.radius;
+                (u, hit.normal.cross(u))
+            };
+            let color = if b.erasing { p.pal.danger } else { p.pal.ink };
+            let segments = ((b.radius * std::f32::consts::TAU / 0.6).ceil() as usize).clamp(48, 160);
+            let vertex = |i| {
+                let (sn, cs) = (i as f32 * std::f32::consts::TAU / segments as f32).sin_cos();
+                let hint = hit.point + u * cs + v * sn;
+                if hit.target.is_none()
+                    && let Some(ground) = super::placer_surface::terrain(world, hint)
+                {
+                    ground.point
+                } else {
+                    hint
+                }
+            };
+            let mut last = vertex(0);
+            for i in 1..=segments {
+                let next = vertex(i);
+                p.line_cased(last, next, color, 2.5 * size);
                 last = next;
             }
         }

@@ -126,6 +126,7 @@ struct Drag {
     // A click on the side of a tall object can project several metres away
     // on the floor. Measure pointer displacement on the floor from the start.
     first_hit: Option<Vec3>,
+    resuming: bool,
     free_plane_z: f32,
     attach: bool,
     delta: Vec3,
@@ -359,9 +360,14 @@ impl PlacementGroup {
         self.scale = 1.;
         self.issue = None
     }
+    pub(super) fn set_staged_roots(&mut self, roots: super::placer_surface::StagedRoots) {
+        self.surfaces.sample_roots = roots;
+    }
+
     pub(crate) fn attach_to_cursor(&mut self) {
         if let Some(d) = self.drag.as_mut() {
             d.attach = true;
+            d.resuming = false;
             d.first_hit = None;
             d.valid = false;
         }
@@ -422,6 +428,14 @@ impl PlacementGroup {
         self.start(world, now, None)
     }
     pub(crate) fn begin_at(&mut self, world: &World, now: Instant, picked: Vec3) -> bool {
+        if let Some(d) = &mut self.drag {
+            // A panel preview may already carry an XY translation. Rebase
+            // pointer displacement at this press, retaining the preview pose.
+            d.attach = false;
+            d.resuming = true;
+            d.free_plane_z = picked.z;
+            return true;
+        }
         self.start(world, now, Some(picked))
     }
     fn start(&mut self, world: &World, now: Instant, hit: Option<Vec3>) -> bool {
@@ -466,6 +480,7 @@ impl PlacementGroup {
             excluded,
             pivot,
             first_hit: None,
+            resuming: false,
             free_plane_z: hit.map_or(pivot.z, |p| p.z),
             attach: false,
             delta: Vec3::ZERO,
@@ -514,7 +529,9 @@ impl PlacementGroup {
             self.issue = Some(GroupIssue::Surface);
             return false;
         };
-        if d.attach && d.first_hit.is_none() {
+        if std::mem::take(&mut d.resuming) {
+            d.first_hit = Some(point - d.delta);
+        } else if d.attach && d.first_hit.is_none() {
             let base = if let Some(mode) = mode {
                 let foot = d.pivot + Vec3::Z * (d.roots.iter().map(|r| r.foot).sum::<f32>() / d.roots.len() as f32);
                 self.surfaces.below(world, scene, foot, mode, &d.excluded).map_or(foot, |s| s.point)

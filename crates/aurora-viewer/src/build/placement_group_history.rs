@@ -109,6 +109,7 @@ impl Step {
 
 #[derive(Default)]
 pub(super) struct GroupHistory {
+    pub(in crate::build) last_edit: Option<Instant>,
     undo: VecDeque<Step>,
     redo: VecDeque<Step>,
 }
@@ -298,6 +299,7 @@ impl BuildTool {
                         .collect();
                     self.object_placer.discard_placement_redo();
                     self.object_placer.clear_preview_redo();
+                    self.object_placer.history.groups.last_edit = Some(now);
                     self.object_placer.history.groups.undo.push_back(Step {
                         when: now,
                         agent: world.agent_id,
@@ -315,6 +317,17 @@ impl BuildTool {
         }
     }
 
+    pub(in crate::build) fn selected_live_history_time(&self, redo: bool) -> Option<Instant> {
+        if !self.selecting_live_group() {
+            return None;
+        }
+        let history = &self.object_placer.history.groups;
+        let step = (if redo { &history.redo } else { &history.undo }).back()?;
+        let roots: HashSet<_> = step.members.iter().filter(|m| m.parent == 0).map(|m| m.id).collect();
+        (roots.len() == self.placement_group.count() && self.placement_group.roots().iter().all(|id| roots.contains(id)))
+            .then_some(step.when)
+    }
+
     pub(in crate::build) fn undo_selected_live_group(&mut self, world: &World, redo: bool) -> bool {
         if !self.selecting_live_group() {
             return false;
@@ -322,12 +335,7 @@ impl BuildTool {
         if self.cancel_group_gesture() {
             return true;
         }
-        let history = &self.object_placer.history.groups;
-        let Some(step) = (if redo { &history.redo } else { &history.undo }).back() else {
-            return false;
-        };
-        let roots: HashSet<_> = step.members.iter().filter(|m| m.parent == 0).map(|m| m.id).collect();
-        if roots.len() != self.placement_group.count() || !self.placement_group.roots().iter().all(|id| roots.contains(id)) {
+        if self.selected_live_history_time(redo).is_none() {
             return false;
         }
         self.placement_group_undo(world, redo, Instant::now());

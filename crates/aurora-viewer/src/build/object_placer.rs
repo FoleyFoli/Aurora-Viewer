@@ -38,6 +38,7 @@ pub(super) mod prepare;
 pub(crate) use prepare::MAX_CACHE_SAMPLES;
 mod preview_history;
 pub(super) mod publish;
+pub(in crate::build) mod scene_history;
 
 const ORIGINAL: u16 = 100;
 pub(crate) const MIN_SCALE_PERCENT: u16 = 1;
@@ -58,6 +59,7 @@ fn same_dimensions(actual: Vec3, requested: Vec3) -> bool {
 }
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const COPY_CONTACT_RADIUS: f32 = 0.05;
 const PROBE_INTERVAL: Duration = Duration::from_millis(160);
 
 /// Absolute local dimensions entered in Edit. Record their overall percentage at
@@ -308,7 +310,7 @@ struct ReleasedPose {
 
 /// A position lock belongs to one verified simulator copy. It holds just
 /// the picked contact, normal and support; the transform is still editable.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct LockedPosition {
     ray: (Vec3, Vec3),
     point: Vec3,
@@ -429,6 +431,8 @@ struct Receipt {
     queried: HashSet<Uuid>,
     probed_properties: usize,
     baseline: i32,
+    publication_reserve: Option<i32>,
+    journaled_publication: bool,
     origin_parcel: i32,
     foreign_visual: bool,
     origin_pool: (RegionHandle, Uuid, i32),
@@ -442,6 +446,9 @@ struct Receipt {
     source: Option<Uuid>,
     inventory_revision: u64,
     alert_serial: u64,
+    // Generic simulator refusal alerts carry no request identifier.
+    ambiguous_alerts: bool,
+    require_item_id: bool,
     /// Only temporary cache samples use this bounded wait for an unidentified late arrival.
     cache_cleanup_until: Option<Instant>,
     root: Option<Uuid>,
@@ -459,7 +466,7 @@ struct Receipt {
 
 impl Receipt {
     fn fresh_rez_refusal<'a>(&self, world: &'a World) -> Option<&'a str> {
-        if self.root.is_some() || self.disputed || !self.queried.is_empty() {
+        if self.root.is_some() || self.disputed || self.ambiguous_alerts || !self.queried.is_empty() {
             return None;
         }
         world.recent_alerts.iter().rev().find_map(|(serial, text)| {
@@ -985,6 +992,10 @@ impl ObjectPlacer {
         if let Some(v) = &mut self.variation {
             v.edits.size = Some(percent.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT));
         }
+    }
+
+    pub(in crate::build) fn prime_panel_variation(&mut self, item: Uuid) {
+        self.sample_angle(item);
     }
 
     pub(crate) fn panel_transform(&self, item: Option<Uuid>) -> LayoutTransform {
@@ -2050,7 +2061,9 @@ impl BuildTool {
                     .parcel
                     .observed_publication(r.origin_pool, r.origin_parcel, minimum, at, now)
             });
-            if !accounted {
+            if !accounted && r.publication_reserve.is_some_and(|quoted| reserve <= quoted) {
+                self.object_placer.parcel.reserve_publication(r.origin_pool, minimum, now);
+            } else if !accounted {
                 self.object_placer.parcel.record_commit(minimum, now);
             }
         }
@@ -2087,7 +2100,7 @@ impl BuildTool {
         if self.preparing_previews() {
             return;
         }
-        self.send_placement_birth(world, s, aim, handle, now, birth);
+        self.send_placement_birth(world, s, aim, handle, now, birth, None);
     }
 
     // Automatic cache sampling owns the single unresolved birth lane and may
@@ -2101,6 +2114,7 @@ impl BuildTool {
         handle: RegionHandle,
         now: Instant,
         birth: PlacementBirth,
+        publication_peak: Option<i32>,
     ) {
         let id = aim.item;
         let p = &self.object_placer;
@@ -2158,11 +2172,16 @@ impl BuildTool {
             PlacementBirth::Duplicate(copy) => Some(copy),
         };
         let asset = world.inventory.items[&id].asset_id;
-        let (Some((baseline, _)), Some(origin_pool), Some(origin_parcel)) =
+        let (Some((baseline, maximum)), Some(origin_pool), Some(origin_parcel)) =
             (p.parcel.admission(now), p.parcel.owner_pool(now), p.parcel.parcel_id(now))
         else {
             return;
         };
+        let publication_reserve = publication_peak.filter(|cost| {
+            p.max_li.is_none()
+                && p.parcel.fresh_for_publication(now)
+                && maximum.saturating_sub(baseline) >= cost.saturating_add(UNMEASURED_HEADROOM)
+        });
         let old = world
             .objects
             .iter()
@@ -2200,6 +2219,8 @@ impl BuildTool {
                 .map_or(rez.item.creator, |p| p.creator_id),
             copy_birth,
             baseline,
+            publication_reserve,
+            journaled_publication: false,
             origin_parcel,
             foreign_visual: false,
             origin_pool,
@@ -2221,10 +2242,18 @@ impl BuildTool {
             source: self.object_placer.sources.selected,
             inventory_revision: world.inventory.items.revision(),
             alert_serial: world.recent_alerts.back().map_or(0, |(serial, _)| *serial),
+            ambiguous_alerts: false,
+            require_item_id: copy_birth.is_none() && self.preparation.alias_needs_item_id(handle, id, rez.item.creator, &rez.item.name),
             cache_cleanup_until: None,
         });
         rez.group = self.object_placer.parcel.rez_group(world, now, s.rez_under_land_group);
-        self.object_placer.parcel.invalidate();
+        if let Some(peak) = publication_reserve {
+            self.object_placer
+                .parcel
+                .reserve_publication(origin_pool, baseline.saturating_add(peak), now);
+        } else {
+            self.object_placer.parcel.invalidate();
+        }
         let command = if let Some(copy) = copy_birth {
             BuildCmd::Duplicate {
                 placement_source: Some(copy.source),
@@ -2330,10 +2359,14 @@ impl BuildTool {
         } else {
             cost.or(profile.quote(profile.shown_size))
         };
-        if !crossing && (used > limit || p.max_li.is_some_and(|cap| movement_cost.is_none_or(|c| c > cap))) {
+        // A confirmed, same-parcel Make Live root already occupies its LI.
+        // Completing its rigid transform consumes no additional capacity even
+        // when a subsequent report finds another resident has filled the land.
+        let over_capacity = used > limit && !existing_size;
+        if !crossing && (over_capacity || p.max_li.is_some_and(|cap| movement_cost.is_none_or(|c| c > cap))) {
             // A measured over-limit preview should release its capacity. A
             // pending measurement can still arrive and admit the known source.
-            if used > limit || p.max_li.zip(cost).is_some_and(|(cap, cost)| cost > cap) {
+            if over_capacity || p.max_li.zip(cost).is_some_and(|(cap, cost)| cost > cap) {
                 self.object_placer.retry_on_click = Some((r.source, r.item, r.handle, r.aim.contact));
                 self.object_placer.receipt.as_mut().unwrap().cancelled = true;
             }
@@ -2648,6 +2681,13 @@ impl BuildTool {
         if r.root.is_none() && !r.disputed {
             self.bind_preview(world, &mut r, now);
         }
+        // These copies are user-authorized permanent placements. A failure
+        // leaves their durable row for reconciliation, never preview cleanup.
+        if r.journaled_publication && (r.cancelled || !world.regions.contains_key(&r.handle)) {
+            r.cancelled = true;
+            self.object_placer.receipt = Some(r);
+            return;
+        }
         if let Some(uuid) = r.root {
             // A submitted transfer may already have succeeded. Even a circuit
             // loss or kill while waiting must never schedule a later DeRez.
@@ -2753,7 +2793,9 @@ impl BuildTool {
                 self.costs.objects.remove(&uuid);
                 r.cost_tag = Some(self.ask_costs(r.handle, vec![uuid]));
                 r.retry_cost_at = now + Duration::from_secs(4);
-                self.object_placer.parcel.invalidate();
+                if r.publication_reserve.is_none() {
+                    self.object_placer.parcel.invalidate();
+                }
             } else if r.resize_sent.is_some_and(|t| now.saturating_duration_since(t) >= REPLY_TIMEOUT) {
                 r.cancelled = true;
                 self.wait_for_placer_retry(&r);
@@ -2771,6 +2813,13 @@ impl BuildTool {
                     self.object_info.cost(row, profile.authored_size, root.scale, resource_cost);
                 }
                 r.measured_resource_cost = Some(resource_cost);
+                if let Some(reserved) = r.publication_reserve {
+                    let actual = i32::try_from(cost).unwrap_or(i32::MAX);
+                    if actual > reserved {
+                        self.object_placer.parcel.raise_reservation(r.origin_pool, actual - reserved, now);
+                        r.publication_reserve = Some(actual);
+                    }
+                }
                 r.confirmed_cost = Some(cost);
                 profile.quotes.insert(dimension_key(profile.shown_size), cost);
             } else if r.awaiting_size.is_none() && now >= r.retry_cost_at && r.cost_tag.is_none_or(|tag| !self.caps.contains_key(&tag)) {
@@ -2816,6 +2865,12 @@ impl BuildTool {
             if !r.queried.contains(&id) && !object.created_selected.is_some_and(|at| at >= r.sent_at) {
                 continue;
             }
+            // ObjectDuplicate's offset is a fixed region-local translation.
+            // An update outside its exact destination can belong to a concurrent
+            // copy; requesting its properties would hold this receipt hostage.
+            if r.copy_birth.is_some() && !r.queried.contains(&id) && (object.position + off).distance(r.aim.contact) > COPY_CONTACT_RADIUS {
+                continue;
+            }
             let first = r.queried.insert(id);
             if !self.props.get(&id).is_some_and(|p| p.full) {
                 if first || now.saturating_duration_since(r.started) >= Duration::from_secs(1) {
@@ -2829,7 +2884,8 @@ impl BuildTool {
             }
             let props = &self.props[&id];
             let provenance = props.item_id == r.item
-                || (props.item_id.is_nil()
+                || (!r.require_item_id
+                    && props.item_id.is_nil()
                     && !r.creator.is_nil()
                     && props.creator_id == r.creator
                     && !r.name.is_empty()
@@ -2856,7 +2912,9 @@ impl BuildTool {
             }
             let separation = position.distance(contact);
             let matches_birth = r.copy_birth.map_or(separation <= reach.clamp(2., 128.), |copy| {
-                separation <= 0.05 && same_dimensions(object.scale, copy.size) && object.rotation.dot(copy.rotation).abs() >= 0.9999
+                separation <= COPY_CONTACT_RADIUS
+                    && same_dimensions(object.scale, copy.size)
+                    && object.rotation.dot(copy.rotation).abs() >= 0.9999
             });
             if matches_birth {
                 if matched.is_some() {
@@ -2905,7 +2963,9 @@ impl BuildTool {
         } else if !r.cancelled {
             r.cost_tag = Some(self.ask_costs(r.handle, vec![id]));
             r.retry_cost_at = now + Duration::from_secs(4);
-            self.object_placer.parcel.invalidate();
+            if r.publication_reserve.is_none() {
+                self.object_placer.parcel.invalidate();
+            }
             self.status.clear();
         }
     }
@@ -2914,12 +2974,19 @@ impl BuildTool {
         if self.arrange_selecting() {
             return;
         }
-        self.arrange_marker(p);
+        self.arrange_marker(p, world, settings.gizmo_scale());
         let placer = &self.object_placer;
         let Some(aim) = placer.aim else { return };
         let now = Instant::now();
         if settings.placement_highlights {
-            self.placer_contact_guide(p, world, aim, now, !mods.ctrl && placer.press.is_some_and(|press| press.adjusting));
+            self.placer_contact_guide(
+                p,
+                world,
+                aim,
+                now,
+                settings.gizmo_scale(),
+                !mods.ctrl && placer.press.is_some_and(|press| press.adjusting),
+            );
         }
         if mods.alt || placer.sources.picker.is_some() || placer.released.is_some() {
             return;
@@ -2976,7 +3043,7 @@ impl BuildTool {
         .draw(p, guide, settings.gizmo_scale());
     }
 
-    fn placer_contact_guide(&self, p: &Painter3d, world: &World, aim: Aim, now: Instant, fine_move: bool) {
+    fn placer_contact_guide(&self, p: &Painter3d, world: &World, aim: Aim, now: Instant, size: f32, fine_move: bool) {
         let n = aim.normal;
         let a = n.any_orthonormal_vector();
         let b = n.cross(a);
@@ -2986,14 +3053,14 @@ impl BuildTool {
         } else {
             self.apply_placer_gate(world, aim.item, now)
         };
-        let color = super::draw::fade(if valid { p.pal.muted } else { p.pal.danger }, if valid { 0.58 } else { 0.8 });
-        let r = p.cam.meters_for_points(c, 8.0).max(0.015);
+        let color = if valid { p.pal.ink } else { p.pal.danger };
+        let r = p.cam.meters_for_points(c, 11.5 * size).max(0.015);
         for i in 0..24 {
             let vertex = |k: usize| {
                 let angle = k as f32 * std::f32::consts::TAU / 24.0;
                 c + (a * angle.cos() + b * angle.sin()) * r
             };
-            p.line(vertex(i), vertex(i + 1), color, 1.0);
+            p.line_cased(vertex(i), vertex(i + 1), color, 2. * size);
         }
 
         if fine_move {
@@ -3782,6 +3849,161 @@ mod tests {
         assert_eq!(h.tool.draft_book.as_ref().unwrap().line(first), Some(&changed));
         assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(h.second));
         assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn scene_builder_history_unwinds_each_pin_and_reopens_the_completed_curve() {
+        use crate::build::arrange_line::LineMode;
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        h.tool.begin_arrange_line(&h.world);
+        h.tool.set_line_mode(&h.world, LineMode::Complex);
+        let mut pins = vec![vec![]];
+        for px in [(246., 303.), (278., 219.), (367., 243.), (401., 326.)] {
+            h.tool.arrange_down(&h.world, &settings, &scene, px, Mods::default());
+            h.tool.arrange_up(&h.world, &settings, Some(&scene), px, Mods::default());
+            pins.push(h.tool.arrange_line.as_ref().unwrap().points.clone());
+        }
+        let complete = h.tool.draft_book.as_ref().unwrap().lines().next().unwrap().clone();
+        assert_eq!(complete.anchors.len(), 4);
+        for n in (0..4).rev() {
+            h.tool.scene_history_shortcut(&h.world, false);
+            h.tool.line_refresh(&h.world, &scene);
+            assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins[n]);
+            assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+        }
+        for n in 1..=4 {
+            h.tool.scene_history_shortcut(&h.world, true);
+            h.tool.line_refresh(&h.world, &scene);
+            assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins[n]);
+        }
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().line(complete.id), Some(&complete));
+        assert!(h.tool.out.is_empty());
+    }
+
+    #[test]
+    fn scene_builder_history_interleaves_persistent_place_edits_stamps_and_brush_drags() {
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        let before = h.tool.capture_scene_edit(&h.world);
+        let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
+        h.tool.object_placer.set_current_offset(item, 12.);
+        h.tool.object_placer.set_current_heading(123.);
+        h.tool.object_placer.prime_panel_variation(item);
+        h.tool.object_placer.set_current_scale_percent(150);
+        h.tool.finish_panel_history(&h.world, before, false);
+        let at = (300., 300.);
+        h.tool.arrange_down(&h.world, &settings, &scene, at, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), at, Mods::default());
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+        h.tool.set_brush_enabled(&h.world, true);
+        let initial = h.tool.arrange_brush.radius;
+        for radius in [8., 12., 24.] {
+            let before = h.tool.capture_scene_edit(&h.world);
+            h.tool.arrange_brush.radius = radius;
+            h.tool.finish_panel_history(&h.world, before, true);
+        }
+        h.tool.finish_panel_history(&h.world, None, false);
+        h.tool.scene_history_shortcut(&h.world, false);
+        assert_eq!(h.tool.arrange_brush.radius, initial);
+        h.tool.scene_history_shortcut(&h.world, false);
+        assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+        h.tool.scene_history_shortcut(&h.world, false);
+        assert_eq!(h.tool.object_placer.current_heading(), 0.);
+        assert_eq!(h.tool.object_placer.current_offset(item), 0.);
+        assert_eq!(h.tool.object_placer.current_scale_percent(), 100);
+        h.tool.scene_history_shortcut(&h.world, true);
+        assert_eq!(h.tool.object_placer.current_heading(), 123.);
+        assert_eq!(h.tool.object_placer.current_offset(item), 12.);
+        assert_eq!(h.tool.object_placer.current_scale_percent(), 150);
+        let before = h.tool.capture_scene_edit(&h.world);
+        h.tool.arrange_brush.height = -2.;
+        h.tool.finish_panel_history(&h.world, before, false);
+        h.tool.scene_history_shortcut(&h.world, true);
+        assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+        assert_eq!(h.tool.arrange_brush.radius, initial);
+    }
+
+    #[test]
+    fn scene_builder_history_keys_work_after_a_focused_control_in_both_modes() {
+        let (mut h, _, mut settings) = draft_gesture_fixture();
+        let ctx = egui::Context::default();
+        let mut text = "Search".to_owned();
+        for local in [true, false] {
+            h.tool.local_mode = local;
+            h.tool.set_brush_enabled(&h.world, true);
+            let before = h.tool.capture_scene_edit(&h.world);
+            h.tool.arrange_brush.radius = 11.;
+            h.tool.finish_panel_history(&h.world, before, false);
+            for (key, shift, typing, expected) in [
+                (egui::Key::Z, false, true, 11.),
+                (egui::Key::Z, false, false, 3.),
+                (egui::Key::Z, true, false, 11.),
+                (egui::Key::Z, false, false, 3.),
+                (egui::Key::Y, false, false, 11.),
+                (egui::Key::Z, false, false, 3.),
+            ] {
+                let modifiers = egui::Modifiers {
+                    ctrl: true,
+                    shift,
+                    ..Default::default()
+                };
+                let key_event = |pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                // Focus the intended widget before delivering its keyboard gesture,
+                // like a click followed by Ctrl+Z in the actual panel.
+                for events in [
+                    vec![],
+                    vec![egui::Event::ModifiersChanged(modifiers), key_event(true), key_event(false)],
+                ] {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            h.tool.ui.scene_panel_layer = Some(ui.layer_id());
+                            let search = ui.text_edit_singleline(&mut text);
+                            let step = ui.button("Offset");
+                            if typing {
+                                search.request_focus();
+                            } else {
+                                step.request_focus();
+                            }
+                            crate::build::ui::shortcuts(ui.ctx(), &mut h.tool, &mut h.world, &mut settings);
+                        },
+                    );
+                    output.textures_delta.clear();
+                }
+                assert_eq!(
+                    h.tool.arrange_brush.radius, expected,
+                    "local={local} {key:?} shift={shift} typing={typing}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scene_builder_history_queued_rows_are_protected_but_brush_settings_stay_editable() {
+        let (mut h, scene, settings) = draft_gesture_fixture();
+        let at = (300., 300.);
+        h.tool.arrange_down(&h.world, &settings, &scene, at, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), at, Mods::default());
+        h.tool.publish_region_draft(&h.world);
+        h.tool.set_brush_enabled(&h.world, true);
+        let before = h.tool.capture_scene_edit(&h.world);
+        let initial = h.tool.arrange_brush.spacing;
+        h.tool.arrange_brush.spacing = 10.;
+        h.tool.finish_panel_history(&h.world, before, false);
+        h.tool.scene_history_shortcut(&h.world, false);
+        assert_eq!(h.tool.arrange_brush.spacing, initial);
+        h.tool.scene_history_shortcut(&h.world, false);
+        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
+        h.tool.scene_history_shortcut(&h.world, true);
+        assert_eq!(h.tool.arrange_brush.spacing, 10.);
     }
 
     #[test]

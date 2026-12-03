@@ -195,6 +195,9 @@ fn projected_path_hit(cam: &Cam, poly: &[Vec3], cursor: (f32, f32), radius: f32)
         .enumerate()
         .filter_map(|(i, edge)| {
             let [mut a, mut b] = [edge[0], edge[1]];
+            if !a.is_finite() || !b.is_finite() {
+                return None;
+            }
             let (mut ca, mut cb) = (cam.clip(a), cam.clip(b));
             // A long straight may pass through the camera plane. Its entire visible
             // portion remains selectable even if one control point is behind the eye.

@@ -1,12 +1,22 @@
-# Try Scene Builder 29
+# Try Scene Builder 30
 
-Run **Build Release.cmd**, launch `Viewer-29-Release\aurora-viewer.exe`, and check **About** for `scene-builder.29`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+Run **Build Release.cmd**, launch `Viewer-30-Release\aurora-viewer.exe`, and check **About** for `scene-builder.30`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
 
-## Check Build 29 on your parcel
+## Check Build 30
+
+1. In Place, set Offset high, release the control, press **Ctrl+Z**, then **Ctrl+Y**. Repeat for rotation and scale. In Brush, drag Radius and undo once. In Line, pin two points in Complex Curve, undo one point, redo it and finish the line. Make a new edit after Undo and check the old redo is gone.
+2. Draw a long straight line across a ridge and hollow, then try Curve and Continuous. Inspect the line from a low, oblique camera angle. Try clicking a visible segment and an anchor at two zoom levels. Compare Place and Brush on dark ground and light rock.
+3. In Select, move two independent local objects of different heights from level ground onto a slope or steps using **Scene surface**. Inspect each object's contact and spacing. Repeat the body drag with two eligible world roots. Check Free, Terrain, Follow slope, release and undo.
+4. Start **Trace Scene Builder.cmd**, then open a cold pack containing the Mossy Rock variants, if available. If a sample stalls, look for another named item advancing during the wait. Select the failed row and hover its warning. The settings below the browser should stay in position.
+5. Use a repeatable draft of about 300 placements on the same parcel. Record how many are distinct originals, resized or tightly spaced. Time Make Live to the first visible copy, the last visible copy and the final confirmation. For a clean timing comparison leave this run alone. Check the published count, duplicate copies, transforms and remaining markers.
+6. In a separate run, mix brush and Place entries. Begin Make Live, then right-click and right-drag over unsent brush placements. Check the erase colour throughout the drag, that the erased entries disappear from the queue, and that a hand-placed object survives. Release and paint another stroke.
+7. When there is an unconfirmed placement, click **Clear draft** once, including when only the marker remains. Check that the marker disappears after reopening. If the simulator had already created a copy, it can still be present in the world. Undo should restore only unsent local entries.
+
+## Build 29 regression checks
 
 1. Launch **Trace Scene Builder.cmd** after building Release. Select a cold pack with a prim linkset and a mesh. Compare time to first usable item and time until the pack is ready on the same parcel as your earlier build. Inspect the individual object names and stages in debug history.
 2. Place several local entries. Include an unscaled copy and a rescaled copy of a modifiable single prim. Use **Make Live** during pack preparation. Compare time to first world object, time to the last visible placement and time to confirmation. Check the number of real copies, their positions and their dimensions.
-3. If a placement is unconfirmed, use **Clear draft** and compare the summary with the objects you can select in the ordinary Build tool. Check for a surviving temporary object before asking the viewer to rez the same item again.
+3. If a placement is unconfirmed, use **Clear draft** and compare the remaining world copies with the objects you can select in the ordinary Build tool. Check for a surviving temporary object before asking the viewer to rez the same item again.
 4. In Place, Line and Brush, fold **Object options**, **Placement**, and **Transform**. Check the mode controls, switch modes and restart the viewer. Confirm your choices persist and the selected object and Make Live controls are still reachable.
 
 ## Previous release regression checks
@@ -62,7 +72,7 @@ The viewer log records total Make Live time and the confirmed object count. To c
 
 ```powershell
 $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug,aurora_viewer::scene::arrange_preview=debug'
-& '.\Viewer-29-Release\aurora-viewer.exe'
+& '.\Viewer-30-Release\aurora-viewer.exe'
 ```
 
 ## Earlier Arrange behavior

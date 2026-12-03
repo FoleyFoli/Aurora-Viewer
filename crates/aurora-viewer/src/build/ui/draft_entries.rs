@@ -56,6 +56,7 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
     if lines > 0 {
         ui.label(tr!("arrange-selection-line-scope", lines = lines, objects = ids.len()));
     }
+    super::group::surface_options(ui, p, tool);
     tool.draft_gizmo_controls(ui, p, world, scene);
     if widgets::flat_button(ui, p, tr!("arrange-local-move-selection")).clicked() {
         tool.arm_arrange_local_move();
@@ -77,21 +78,36 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
     else {
         return;
     };
-    let key = egui::Id::unique(("arrange-draft-field-edit", world.agent_id, world.main_region, entry.id));
     widgets::collapsing(ui, p, "arrange-local-precision", tr!("arrange-local-precision"), false, |ui| {
-        let mut editor = ui
-            .data(|d| d.get_temp::<Editor>(key))
-            .filter(|old| old.original == entry)
-            .unwrap_or_else(|| Editor::new(&entry));
+        let mut editor = Editor::new(&entry);
+        if let Some((original, values)) = tool.scene_history.fields.absolute.get(id)
+            && *original == entry
+        {
+            [editor.position, editor.angles, editor.scale_percent] = *values;
+        }
+        let before = [editor.position, editor.angles, editor.scale_percent];
         let scalable = tool.object_placer.draft_scalable(world, entry.item);
         if let Some(result) = edit_local(ui, p, world, tool.draft_book.as_mut().unwrap(), &mut editor, scalable) {
             match result {
-                Ok(()) if tool.draft_book.as_ref().and_then(|b| b.entry(*id)).is_some() => tool.finalize_local_edit(world, &[*id]),
+                Ok(()) => {
+                    std::sync::Arc::make_mut(&mut tool.scene_history.fields).absolute.remove(id);
+                    if tool.draft_book.as_ref().and_then(|b| b.entry(*id)).is_some() {
+                        tool.finalize_local_edit(world, &[*id]);
+                    }
+                    return;
+                }
                 Err(error) => tool.status = tr!("arrange-draft-edit-error", error = error.to_string()),
-                _ => {}
             }
         }
-        ui.data_mut(|d| d.insert_temp(key, editor));
+        let after = [editor.position, editor.angles, editor.scale_percent];
+        if before != after {
+            let fields = std::sync::Arc::make_mut(&mut tool.scene_history.fields);
+            if editor.changed().is_some() {
+                fields.absolute.insert(*id, (entry.clone(), after));
+            } else {
+                fields.absolute.remove(id);
+            }
+        }
     });
 }
 
@@ -109,7 +125,8 @@ fn relative_fields(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: 
         mixed[2] |= entry.scale.iter().zip(first.scale).any(|(a, b)| (*a - b).abs() >= 0.0001);
     }
     let scalable = tool.local_selection_scalable(world);
-    let mut values = ui.data(|d| d.get_temp::<[f32; 3]>(key)).unwrap_or([0., 0., 100.]);
+    let before = tool.scene_history.fields.relative.get(&key).copied().unwrap_or([0., 0., 100.]);
+    let mut values = before;
     let fields = [
         (tr!("arrange-local-height-change"), Unit::Metres, -4096.0..=4096.0, true),
         (tr!("arrange-local-yaw-change"), Unit::Degrees, -360.0..=360.0, true),
@@ -145,7 +162,14 @@ fn relative_fields(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: 
     {
         values = [0., 0., 100.];
     }
-    ui.data_mut(|d| d.insert_temp(key, values));
+    if before != values {
+        let fields = std::sync::Arc::make_mut(&mut tool.scene_history.fields);
+        if values == [0., 0., 100.] {
+            fields.relative.remove(&key);
+        } else {
+            fields.relative.insert(key, values);
+        }
+    }
 }
 
 pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {

@@ -146,6 +146,14 @@ fn scene_builder_select_body_drag_commits_existing_roots_on_release_in_a_draft_s
         tool.cam = Cam::new(eye, at, proj * view, 1., 600., 600., 1.);
         let settings = BuildSettings::default();
         let mods = Mods::default();
+        if count == 2 {
+            // Choosing Scene Surface in the panel leaves an alignment preview
+            // open. The next drag on the selected body must still be accepted.
+            tool.placement_group_input.surface = Some(SurfaceMode::Scene);
+            assert!(tool.begin_group_panel_edit(&world));
+            tool.placement_group.align();
+            tool.placement_group_hover(&world, &settings, Some(&scene), (300., 300.), false);
+        }
         tool.placement_group_press(&world, &settings, Some(indices[0]), Some(at), (300., 300.), mods);
         tool.placement_group_hover(&world, &settings, Some(&scene), (325., 300.), false);
         assert!(tool.placement_group.active());

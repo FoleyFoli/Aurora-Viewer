@@ -151,17 +151,8 @@ impl Shortcut {
                         }
                     }
                 } else if tool.tool == Tool::ObjectPlacer {
-                    if tool.local_mode {
-                        if !tool.draft_publishing()
-                            && tool.draft_context_matches(world)
-                            && !tool.undo_selected_live_group(world, history == EditHistory::Redo)
-                            && let Some(book) = &mut tool.draft_book
-                        {
-                            let result = if history == EditHistory::Redo { book.redo() } else { book.undo() };
-                            if let Err(error) = result {
-                                tool.status = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string());
-                            }
-                        }
+                    if tool.draft_context_matches(world) {
+                        tool.scene_history_shortcut(world, history == EditHistory::Redo);
                     } else if !tool.draft_publishing() {
                         tool.placement_history_shortcut(world, history, std::time::Instant::now());
                     }
@@ -183,13 +174,22 @@ impl Shortcut {
             // Esc first turns "Place on surface" off
             Self::Close if tool.arrange_escape_idle() => {}
             Self::Close if tool.tool == Tool::ObjectPlacer => {
-                if !tool.arrange_sample_cancel() && !tool.cancel_arrange_local_gesture() && !tool.escape_line(world) {
-                    tool.enter_arrange_select(world);
+                if !tool.arrange_sample_cancel() && !tool.cancel_arrange_local_gesture() {
+                    let before = tool.capture_scene_edit(world);
+                    if tool.escape_line(world) {
+                        tool.finish_panel_history(world, before, false);
+                    } else {
+                        tool.enter_arrange_select(world);
+                    }
                 }
             }
             Self::Close if tool.place.active => tool.toggle_place(world),
             Self::Close => tool.close(world, settings),
-            Self::Delete if tool.tool == Tool::ObjectPlacer => tool.delete_arrange_selection(world, settings),
+            Self::Delete if tool.tool == Tool::ObjectPlacer => {
+                let before = tool.capture_scene_edit(world);
+                tool.delete_arrange_selection(world, settings);
+                tool.finish_panel_history(world, before, false);
+            }
             Self::Duplicate | Self::Link | Self::Unlink | Self::EditLinked | Self::SnapXy | Self::SelectPart { .. }
                 if tool.tool == Tool::ObjectPlacer => {}
             Self::Delete => tool.delete(world),

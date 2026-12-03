@@ -165,7 +165,13 @@ impl BuildTool {
         cursor: Pixel,
     ) -> Option<glam::Vec3> {
         let ray = self.cam.ray(cursor.0, cursor.1);
-        self.arrange_scene_contact(world, s, scene, ray).map(|h| h.point)
+        let mode = self.placement_group_input.surface.unwrap_or(super::SurfaceMode::Scene);
+        let excluded = self.staged_root_indices(world);
+        let far = s.select_limit().map_or(512., |d| d + ray.0.distance(world.agent.position));
+        let p = &mut self.object_placer;
+        p.parcel
+            .pick(world, scene, ray, far, mode, &mut p.candidates, Instant::now(), excluded)
+            .map(|h| h.point)
     }
 
     pub(super) fn has_selection_press(&self) -> bool {
@@ -481,7 +487,18 @@ impl BuildTool {
                 return true;
             }
             if self.placement_group.active() || self.placement_group_input.carrying() {
-                self.placement_group_press(world, s, None, None, cursor, mods);
+                // A selection can already have a panel preview just from
+                // switching to Scene Surface. Its body is still draggable.
+                let hit = if self.placement_group_input.panel_editing() {
+                    self.selection_hit(world, s, scene, cursor).and_then(|(target, at)| {
+                        let Target::World(root) = target else { return None };
+                        let idx = world.objects.index_of_uuid(&root)?;
+                        self.placement_group.contains(world, idx).then_some((idx, at))
+                    })
+                } else {
+                    None
+                };
+                self.placement_group_press(world, s, hit.map(|(i, _)| i), hit.map(|(_, p)| p), cursor, mods);
                 self.arrange_select.group_press = true;
                 return true;
             }
@@ -659,7 +676,7 @@ impl BuildTool {
                 if let Some(scene) = scene {
                     self.update_local_carry(world, s, scene, cursor, mods, false);
                 }
-                self.finish_local_carry(world, scene, scene.is_none());
+                self.finish_local_carry(world, s, scene, scene.is_none());
             }
             self.drop_selection_press();
             return true;
@@ -689,7 +706,7 @@ impl BuildTool {
         if dragged {
             // A full body drag may arrive between two render ticks.
             if self.begin_selected_body_drag(world, s, scene, press, cursor, mods) {
-                self.finish_local_carry(world, Some(scene), false);
+                self.finish_local_carry(world, s, Some(scene), false);
                 return true;
             }
             let hits = self.selection_box_hits(world, s, scene, press, cursor);

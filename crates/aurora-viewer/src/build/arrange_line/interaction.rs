@@ -36,7 +36,7 @@ fn pixel_distance(cam: &Cam, point: Vec3, cursor: Pixel) -> Option<f32> {
 
 /// Keep the entered handles until the next actual edit. Trying a simpler
 /// construction and switching back can therefore restore a complex bend exactly.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ShapeChoice {
     mode: LineMode,
     points: Vec<Vec3>,
@@ -174,13 +174,13 @@ impl Draft {
         (pixel_distance(cam, last, cursor)? <= 8. * cam.ppp).then_some((last, kind))
     }
 
-    fn nearby_handle(&self, cam: &Cam, cursor: Pixel) -> Option<usize> {
+    fn nearby_handle(&self, cam: &Cam, cursor: Pixel, size: f32) -> Option<usize> {
         self.points
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
                 let dist = pixel_distance(cam, *p, cursor)?;
-                (dist <= 10. * cam.ppp).then_some((i, dist))
+                (dist <= 10. * size.max(1.) * cam.ppp).then_some((i, dist))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
@@ -230,10 +230,10 @@ impl Draft {
     }
 
     fn closest_path_target(&self, cam: &Cam, cursor: Pixel, excluded: Option<Uuid>) -> Option<(Vec3, LineSnapKind)> {
-        let others = self.cached_paths.iter().filter(|(id, _, _)| excluded != Some(*id));
+        let others = self.cached_paths.iter().filter(|(id, _)| excluded != Some(**id));
         let endpoint = others
             .clone()
-            .flat_map(|(_, _, nodes)| nodes.first().into_iter().chain(nodes.last()))
+            .flat_map(|(_, g)| g.nodes.first().into_iter().chain(g.nodes.last()))
             .filter_map(|p| Some((*p, pixel_distance(cam, *p, cursor)?)))
             .filter(|(_, dist)| *dist <= 10. * cam.ppp)
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -242,7 +242,7 @@ impl Draft {
         }
         let node = others
             .clone()
-            .flat_map(|(_, _, nodes)| nodes.iter().skip(1).take(nodes.len().saturating_sub(2)))
+            .flat_map(|(_, g)| g.nodes.iter().skip(1).take(g.nodes.len().saturating_sub(2)))
             .filter_map(|p| Some((*p, pixel_distance(cam, *p, cursor)?)))
             .filter(|(_, dist)| *dist <= 10. * cam.ppp)
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -250,7 +250,7 @@ impl Draft {
             return Some((point, LineSnapKind::Node));
         }
         others
-            .filter_map(|(_, path, _)| snap_path(cam, path, cursor, 7. * cam.ppp))
+            .filter_map(|(_, g)| snap_path(cam, &g.path, cursor, 7. * cam.ppp))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(p, _)| (p, LineSnapKind::Path))
     }
@@ -477,8 +477,8 @@ impl BuildTool {
         let active = self.active_line_id();
         d.cached_paths
             .iter()
-            .filter_map(|(id, poly, _)| {
-                let distance = path_hit(&self.cam, poly, cursor, 7. * self.cam.ppp)?.1;
+            .filter_map(|(id, g)| {
+                let distance = path_hit(&self.cam, &g.path, cursor, 7. * self.cam.ppp)?.1;
                 let line = book.line(*id)?;
                 (book.line_editable(line)
                     && !line.members.iter().any(|id| self.entry_queued_for_publish(*id))
@@ -495,9 +495,10 @@ impl BuildTool {
 
     pub(in crate::build) fn line_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
         self.line_refresh(world, scene);
+        self.begin_line_history(world);
         let Some(d) = &self.arrange_line else { return };
         let legacy = d.mode == LineMode::Legacy;
-        let handle = (!d.drawing).then(|| d.nearby_handle(&self.cam, cursor)).flatten();
+        let handle = (!d.drawing).then(|| d.nearby_handle(&self.cam, cursor, s.gizmo_scale())).flatten();
         let saved = d.saved.is_some();
         let idle = (d.drawing && d.points.is_empty()) || (!d.drawing && saved);
         if self.local_mode && idle && handle.is_none() {
@@ -595,6 +596,12 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn line_up(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+        let edit = !matches!(self.arrange_line.as_ref().and_then(|d| d.pressed), None | Some(LinePress::Open(..)));
+        self.release_line_point(world, s, scene, cursor);
+        self.end_line_history(world, edit);
+    }
+
+    fn release_line_point(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
         let Some(d) = &mut self.arrange_line else { return };
         match d.pressed {
             Some(LinePress::Back(start)) => {

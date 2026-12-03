@@ -116,9 +116,11 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     let busy = tool.draft_publishing();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled_ui(totals.local > 0, |ui| widgets::flat_button(ui, p, tr!("arrange-clear-draft")))
+            .add_enabled_ui(totals.local + totals.in_flight > 0, |ui| {
+                widgets::flat_button(ui, p, tr!("arrange-clear-draft"))
+            })
             .inner
-            .on_hover_text(tr!("arrange-clear-local-help"))
+            .on_hover_text(tr!("arrange-clear-draft-help"))
             .clicked()
         {
             tool.enter_arrange_select(world);

@@ -443,7 +443,24 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
         let sibling = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
         let settings = BuildSettings::default();
         let delayed = hold_cache_rez(&mut h, &scene, &settings);
-        for _ in 0..72 {
+        let sent = h.now;
+        let next = hold_cache_rez(&mut h, &scene, &settings);
+        assert!(
+            h.now.duration_since(sent) < Duration::from_secs(8),
+            "cold sibling waited for both timeout windows"
+        );
+        assert!(matches!(&next, NetCommand::Build(BuildCmd::RezInventory(rez)) if rez.item.id == sibling));
+        assert!(
+            h.tool.auto_preparing_item(selected),
+            "a slow original can still finish in the background"
+        );
+        assert!(h.tool.auto_preview_problem(selected).is_none());
+        // Confirm the sibling immediately while the missing original continues
+        // through its normal identity window, then exercise post-timeout cleanup.
+        h.tool.out.push(next);
+        h.pump(None);
+        let (_, sibling_local) = wait_for_auto_sample(&mut h, &scene, sibling);
+        while h.now.duration_since(sent) < Duration::from_secs(18) {
             auto_preparation_frame(&mut h, &scene);
         }
         assert_eq!(
@@ -460,15 +477,38 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
                 .iter()
                 .any(|(_, line)| line.contains(name) && line.contains(aurora_i18n::tr!("arrange-cache-birth-unconfirmed")))
         );
+        // Deliver the new sibling first. Its birth must not be claimed or
+        // deleted by the old receipt when the original update then appears.
         if late_birth {
             h.tool.out.push(delayed);
-            h.pump(None);
         }
-        let next = hold_cache_rez(&mut h, &scene, &settings);
-        assert!(matches!(next, NetCommand::Build(BuildCmd::RezInventory(rez)) if rez.item.id == sibling));
+        h.pump(None);
+        for _ in 0..16 {
+            auto_preparation_frame(&mut h, &scene);
+        }
         assert_eq!(h.deletes.len(), usize::from(late_birth));
-        assert_eq!(h.sends, usize::from(late_birth));
+        assert!(!h.deletes.contains(&sibling_local));
+        assert_eq!(h.sends, 1 + usize::from(late_birth));
     }
+}
+
+#[test]
+fn scene_builder_slow_cache_keeps_indistinguishable_names_out_of_the_birth_window() {
+    let (mut h, scene, _) = batch_fixture();
+    let mut row = h.world.inventory.items[&h.second].clone();
+    row.name = h.world.inventory.items[&h.first].name.clone();
+    h.world.inventory.add_items(vec![row]);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let first = hold_cache_rez(&mut h, &scene, &Default::default());
+    let sent = h.now;
+    let second = hold_cache_rez(&mut h, &scene, &Default::default());
+    let (NetCommand::Build(BuildCmd::RezInventory(a)), NetCommand::Build(BuildCmd::RezInventory(b))) = (first, second) else {
+        unreachable!()
+    };
+    assert_ne!(a.item.id, b.item.id);
+    assert!(h.now.duration_since(sent) >= REPLY_TIMEOUT * 2);
 }
 
 #[test]

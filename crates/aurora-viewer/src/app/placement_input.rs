@@ -150,6 +150,7 @@ impl App {
     }
 
     fn start_placement_adjustment(&mut self, mode: PlacementAdjustment) -> bool {
+        self.build.begin_adjustment_history(&self.world);
         if self.build.brush_enabled() && !self.build.arrange_sample_busy() {
             self.placement_input.brush_edit = self.build.begin_brush_adjustment(mode);
             return self.placement_input.brush_edit;
@@ -176,6 +177,7 @@ impl App {
         } else {
             self.build.object_placer.finish_adjustment(cancel);
         }
+        self.build.finish_adjustment_history(&self.world, cancel);
     }
 
     pub(super) fn end_placement_gesture(&mut self, cancel: bool, lost_focus: bool) {
@@ -527,19 +529,13 @@ impl App {
                 }
                 if !ke.repeat {
                     self.down.remove(&input);
-                    let placer = &mut self.build.object_placer;
-                    match action {
-                        Action::PlacementLockPosition => {
-                            placer.toggle_position_lock(&self.world);
-                        }
-                        Action::PlacementPreviousAsset | Action::PlacementNextAsset => {
-                            let inv = &self.world.inventory;
-                            if let Some(next) = placer.sources.next_asset(inv, action == Action::PlacementNextAsset) {
-                                placer.sources.choose_member(inv, next);
-                            }
-                        }
+                    let cycle = match action {
+                        Action::PlacementLockPosition => None,
+                        Action::PlacementPreviousAsset => Some(false),
+                        Action::PlacementNextAsset => Some(true),
                         _ => return false,
-                    }
+                    };
+                    self.build.placement_source_key(&self.world, cycle);
                     self.egui_ctx.request_repaint();
                 }
                 true

@@ -300,3 +300,58 @@ fn arrange_existing_selection_carry_uses_place_adjustments_and_drops_once() {
     book.undo().unwrap();
     assert_eq!(book.entry(before.id), Some(&before));
 }
+
+#[test]
+fn scene_builder_local_group_scene_surface_lands_each_member_on_its_own_slope() {
+    let (mut h, mut scene, settings) = draft_gesture_fixture();
+    let click = |h: &mut Harness, scene: &Scene, p, mods| {
+        h.tool.arrange_down(&h.world, &settings, scene, p, mods);
+        h.tool.arrange_up(&h.world, &settings, Some(scene), p, mods);
+    };
+    let plain = Mods::default();
+    let a = (266., 333.);
+    let b = (358., 333.);
+    click(&mut h, &scene, a, plain);
+    click(&mut h, &scene, b, plain);
+    h.tool.enter_arrange_select(&h.world);
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    click(&mut h, &scene, a, plain);
+    click(&mut h, &scene, b, Mods { shift: true, ..plain });
+    let ids = h.tool.selected_draft_ids();
+    assert_eq!(ids.len(), 2);
+    let original = h.tool.draft_book.as_ref().unwrap().entries().to_vec();
+    let map = &mut h.world.regions.get_mut(&h.world.main_region.unwrap()).unwrap().heightmap;
+    for y in 112..160 {
+        for x in 112..160 {
+            map.heights[(y * map.size_x + x) as usize] = 32. + (x as f32 - 146.).max(0.) * 0.5;
+        }
+    }
+    h.tool.placement_group_input.surface = Some(SurfaceMode::Scene);
+    h.tool.placement_group_input.follow_slope = true;
+    assert!(h.tool.begin_local_carry(&h.world, &settings, &scene, a, false));
+    let dest = (a.0 + 82., a.1);
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), dest, plain, false);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), &original);
+    // The far member's support changes while the pointer remains on flat land.
+    // Release must sample it again even inside the stationary hover interval.
+    let map = &mut h.world.regions.get_mut(&h.world.main_region.unwrap()).unwrap().heightmap;
+    for y in 112..160 {
+        for x in 147..160 {
+            map.heights[(y * map.size_x + x) as usize] += 3.;
+        }
+    }
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), dest, plain);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let first = book.entry(ids[0]).unwrap();
+    let second = book.entry(ids[1]).unwrap();
+    assert!(first.position[0] < 146. && second.position[0] > 147.);
+    assert!(second.position[2] - first.position[2] > 3.5);
+    assert!((Quat::from_array(first.rotation) * Vec3::Z).abs_diff_eq(Vec3::Z, 1e-4));
+    let uphill = Vec3::new(-0.5, 0., 1.).normalize();
+    assert!((Quat::from_array(second.rotation) * Vec3::Z).abs_diff_eq(uphill, 1e-4));
+    let span = original[1].position[0] - original[0].position[0];
+    assert!((second.position[0] - first.position[0] - span).abs() < 0.01);
+    book.undo().unwrap();
+    assert_eq!(book.entries(), &original);
+    assert!(h.tool.out.is_empty());
+}

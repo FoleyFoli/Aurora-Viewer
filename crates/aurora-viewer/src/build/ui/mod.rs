@@ -248,6 +248,7 @@ impl FloaterState {
 #[derive(Default)]
 pub struct FloaterState {
     placer_tree: placer_tree::State,
+    pub(in crate::build) scene_panel_layer: Option<egui::LayerId>,
     pub(crate) placement_cycle_keys: [String; 2],
     pub(crate) placement_lock_key: String,
     pub(crate) placement_offset_key: String,
@@ -528,7 +529,17 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
     if contents_selection::shortcuts(ctx, tool, world) {
         return;
     }
-    if ctx.egui_wants_keyboard_input()
+    // A clicked Scene Builder button or stepper keeps egui focus. Only actual
+    // text editors own Ctrl+Z/Y there. Other windows keep all their shortcuts.
+    let control_focused = ctx.egui_wants_keyboard_input();
+    let scene_control = tool.open
+        && tool.tool == Tool::ObjectPlacer
+        && !ctx.text_edit_focused()
+        && ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|r| Some(r.layer_id) == tool.ui.scene_panel_layer);
+    if control_focused && !scene_control
         || egui::Popup::is_any_open(ctx)
         || (tool.tool == Tool::ObjectPlacer && ctx.memory(|m| m.top_modal_layer()).is_some())
     {
@@ -561,6 +572,9 @@ pub fn shortcuts(ctx: &egui::Context, tool: &mut BuildTool, world: &mut World, s
         // Position for 1–5; consume the logical key so AZERTY's `'` is taken.
         let shortcut_key = keyboard::position_key(key, physical_key);
         if let Some(command) = Shortcut::from_key(shortcut_key, mods, tool.open) {
+            if control_focused && !matches!(command, Shortcut::History(_)) {
+                continue;
+            }
             // The picker owns Escape in stages (pipette, then dialog).
             // Leave its event intact instead of consuming a no-op Close.
             if command == Shortcut::Close

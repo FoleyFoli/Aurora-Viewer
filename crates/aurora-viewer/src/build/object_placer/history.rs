@@ -204,6 +204,7 @@ struct Restoring {
 
 #[derive(Default)]
 pub(in crate::build) struct History {
+    pub(super) latest_edit: Option<Instant>,
     pub(in crate::build) groups: crate::build::placement_group_history::GroupHistory,
     undo: VecDeque<Entry>,
     redo: VecDeque<Entry>,
@@ -276,6 +277,7 @@ impl History {
         });
     }
     fn record(&mut self, entry: Entry) {
+        self.latest_edit = Some(entry.when);
         self.redo.clear();
         self.groups.discard_redo();
         self.undo.push_back(entry);
@@ -294,6 +296,9 @@ impl History {
         } else {
             self.undo.pop_front();
         }
+    }
+    pub(super) fn newest_placement(&self, redo: bool) -> Option<Instant> {
+        (if redo { &self.redo } else { &self.undo }).back().map(|e| e.when)
     }
     fn stack(&mut self, direction: EditHistory) -> &mut VecDeque<Entry> {
         match direction {
@@ -400,6 +405,19 @@ impl BuildTool {
             self.placement_group_undo(world, redo, now);
             return;
         }
+        self.replay_world_placement(world, direction, now);
+    }
+
+    pub(super) fn replay_world_placement(&mut self, world: &World, direction: EditHistory, now: Instant) {
+        if self.draft_publishing()
+            || self.arrange_batch_active()
+            || self.arrange_sample_busy()
+            || self.object_placer.history.busy()
+            || !self.object_placer.history.brush_deletes.is_empty()
+        {
+            return;
+        }
+        let p = &mut self.object_placer;
         let Some(entry) = p.history.stack(direction).back().cloned() else {
             return;
         };

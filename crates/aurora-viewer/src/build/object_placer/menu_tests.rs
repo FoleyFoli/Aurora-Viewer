@@ -378,6 +378,9 @@ fn arrange_delete_removes_only_the_selected_continuous_junction_and_undo_restore
     let junction = h.tool.cam.project_px(h.tool.arrange_line.as_ref().unwrap().points[2]).unwrap();
     click_line_guide(&mut h, &scene, &s, junction);
     assert_eq!(h.tool.arrange_line.as_ref().unwrap().selected, Some(2));
+    let prior = h.tool.capture_scene_edit(&h.world);
+    h.tool.arrange_line.as_mut().unwrap().snap_lines = true;
+    h.tool.finish_panel_history(&h.world, prior, false);
     press_arrange_key(&mut h.tool, &mut h.world, &mut s, egui::Key::Delete, false);
     h.tool.line_refresh(&h.world, &scene);
     let book = h.tool.draft_book.as_mut().unwrap();
@@ -385,8 +388,16 @@ fn arrange_delete_removes_only_the_selected_continuous_junction_and_undo_restore
         book.line(id).unwrap().anchors,
         vec![before.anchors[0], before.anchors[3], before.anchors[4]]
     );
-    book.undo().unwrap();
-    assert_eq!(book.line(id), Some(&before));
+    h.tool.scene_history_shortcut(&h.world, false);
+    h.tool.line_refresh(&h.world, &scene);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&before));
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().points.len(), 5);
+    h.tool.scene_history_shortcut(&h.world, false);
+    assert!(!h.tool.arrange_line.as_ref().unwrap().snap_lines, "one Undo per action");
+    h.tool.scene_history_shortcut(&h.world, true);
+    assert!(h.tool.arrange_line.as_ref().unwrap().snap_lines);
+    h.tool.scene_history_shortcut(&h.world, true);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap().anchors.len(), 3);
 }
 
 #[test]

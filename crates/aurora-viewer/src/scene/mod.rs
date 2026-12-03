@@ -8773,6 +8773,8 @@ mod tests {
             let drawn = scene.xf_cache.get(idx).expect("group preview transform");
             assert!(drawn.0.abs_diff_eq(m.w_axis.truncate(), 0.001));
             assert!(scene.placement.scale(idx, id).unwrap().abs_diff_eq(Vec3::splat(2.), 0.001));
+            let (pick, _) = scene.drawn_geometry(&world, idx, now).expect("visible group geometry");
+            assert!(pick.abs_diff_eq(m, 0.001), "body picks must follow the visible panel preview");
         }
         assert_eq!(world.objects.get(root).unwrap().position, original);
         scene.sets.placement_changed.clear();

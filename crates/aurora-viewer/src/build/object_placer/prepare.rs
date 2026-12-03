@@ -1,4 +1,4 @@
-//! Bounded sampling of copyable inventory objects. Only one unresolved birth may be in flight. The offer
+//! Bounded sampling of copyable inventory objects. One new birth is identified at a time. The offer
 //! freezes item IDs; moving the pointer or browsing a different source cannot
 //! redirect a live sample. The existing UUID-checked cleanup owns every rez.
 use super::*;
@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 // Leave room inside the interest/reach boundary, and never fall back to feet.
 pub(crate) const MAX_CACHE_SAMPLES: usize = 3;
 const MAX_CACHE_ATTEMPTS: u8 = 3;
+// A slow birth releases its turn in a pack but can still deliver the template
+// throughout its normal identity/appearance deadlines.
+const SLOW_CACHE_BIRTH: Duration = Duration::from_secs(4);
 const TARGET_HEIGHT: f32 = 100.;
 const MIN_HEIGHT: f32 = 32.;
 fn overhead_site(position: Vec3, draw_distance: f32, reach: Option<f32>) -> Option<Vec3> {
@@ -67,7 +70,7 @@ struct Run {
 struct FailedSample {
     asset: Uuid,
     attempts: u8,
-    unresolved_birth: bool,
+    uncertain_origin: Option<(RegionHandle, Uuid, String)>,
     retry_at: Option<Instant>,
     message: String,
 }
@@ -110,6 +113,9 @@ pub(in crate::build) struct Preparation {
     streaming: Vec<Run>,
     retiring: Vec<Receipt>,
     cleanup: Option<Receipt>,
+    // Timed-out, unconfirmed cache requests keep their own isolated receipt.
+    // A distinct original may proceed on the same sufficiently roomy parcel.
+    late: Vec<Box<ObjectPlacer>>,
     automatic: Automatic,
     account: Option<(Uuid, Uuid)>,
     measurement_error: Option<(Uuid, String)>,
@@ -167,16 +173,17 @@ impl Preparation {
             .filter_map(|run| run.stage.excluded_root())
             .chain(self.retiring.iter().filter_map(|r| r.root))
             .chain(self.cleanup.iter().filter_map(|r| r.root))
+            .chain(self.late.iter().filter_map(|p| p.excluded_root()))
     }
 
     fn cleanup_count(&self) -> usize {
-        usize::from(self.cleanup.is_some()) + self.retiring.len()
+        usize::from(self.cleanup.is_some()) + self.retiring.len() + self.late.len()
     }
 
     // Once a verified removal was sent, its root stays reserved until its kill
     // arrives. Publication can share the same capacity pool across that wait.
     pub(super) fn retiring_cost_for_publish(&self, pool: Option<(RegionHandle, Uuid, i32)>) -> Option<i32> {
-        if self.run.is_some() || !self.streaming.is_empty() || self.cleanup.is_some() {
+        if self.run.is_some() || !self.streaming.is_empty() || self.cleanup.is_some() || !self.late.is_empty() {
             return None;
         }
         self.retiring.iter().try_fold(0i32, |sum, receipt| {
@@ -194,9 +201,36 @@ impl Preparation {
 
     // A fresh report can already count active samples. Reserving them again
     // is conservative and lets a crowded parcel fall back to serial caching.
-    fn room_for_overlap(&self, pool: Option<(RegionHandle, Uuid, i32)>, free: i32, wanted: i32) -> bool {
+    fn room_for_overlap(&self, budget: &ParcelBudget, now: Instant, free: i32, wanted: i32) -> bool {
+        let pool = budget.owner_pool(now);
         let mut remaining = free;
-        for r in self.streaming.iter().filter_map(|r| r.stage.receipt.as_ref()).chain(&self.retiring) {
+        let warming = self.streaming.iter().map(|run| run.stage.as_ref());
+        for (stage, receipt) in self
+            .late
+            .iter()
+            .map(|p| p.as_ref())
+            .chain(warming.clone())
+            .filter_map(|stage| Some((stage, stage.receipt.as_ref()?)))
+            .filter(|(_, r)| r.root.is_none())
+        {
+            if Some(receipt.origin_pool) != pool || !budget.sampled_since(receipt.started, now) {
+                return false;
+            }
+            // The simulator can report a parcel total before a late root arrives.
+            // Charge the same unmeasured allowance as an independent cold sample.
+            let known = stage
+                .samples
+                .get(&receipt.item)
+                .filter(|s| s.fresh_rez && s.asset == receipt.asset)
+                .and_then(|s| s.quote(s.authored_size))
+                .map_or(0, |cost| i32::try_from(cost).unwrap_or(i32::MAX));
+            remaining = remaining.saturating_sub(UNMEASURED_HEADROOM.max(known));
+        }
+        for r in warming
+            .filter_map(|p| p.receipt.as_ref())
+            .filter(|r| r.root.is_some())
+            .chain(&self.retiring)
+        {
             if Some(r.origin_pool) != pool {
                 return false;
             }
@@ -216,8 +250,30 @@ impl Preparation {
         )
     }
 
+    // A late update can arrive after the cleanup window. An alias must then
+    // supply the actual inventory item ID, never just the failed row's name.
+    pub(super) fn alias_needs_item_id(&self, region: RegionHandle, item: Uuid, creator: Uuid, name: &str) -> bool {
+        self.automatic.attempted.iter().any(|(id, failed)| {
+            *id != item
+                && failed
+                    .uncertain_origin
+                    .as_ref()
+                    .is_some_and(|(h, c, n)| (*h, *c, n.as_str()) == (region, creator, name))
+        })
+    }
+
     pub(in crate::build) fn item_problem(&self, item: Uuid) -> Option<&str> {
-        self.automatic.attempted.get(&item).map(|failure| failure.message.as_str())
+        self.automatic
+            .attempted
+            .get(&item)
+            .map(|failure| failure.message.as_str())
+            .or_else(|| {
+                if self.automatic.paused {
+                    Some(aurora_i18n::tr!("arrange-prepare-stopped"))
+                } else {
+                    self.automatic.blocked_site.as_ref().map(|(_, _, why)| why.as_str())
+                }
+            })
     }
 
     pub(in crate::build) fn retry_pending(&self, item: Uuid) -> bool {
@@ -255,10 +311,10 @@ impl BuildTool {
     }
     pub(in crate::build) fn prepare_waits_for_identity(&self) -> bool {
         self.preparation
-            .run
-            .as_ref()
-            .and_then(|r| r.stage.receipt.as_ref())
-            .is_some_and(|r| r.root.is_none() && !r.disputed)
+            .runs()
+            .filter_map(|run| run.stage.receipt.as_ref())
+            .chain(self.preparation.late.iter().filter_map(|stage| stage.receipt.as_ref()))
+            .any(|r| r.root.is_none() && !r.disputed)
     }
     pub(in crate::build) fn prepare_accepts_cost(&self, id: Uuid, tag: u64) -> bool {
         self.preparation.runs().all(|r| r.stage.accepts_cost_reply(id, tag))
@@ -304,7 +360,7 @@ impl BuildTool {
             && self.preparation.cleanup.is_none()
             && self.object_placer.receipt.is_none()
             && self.object_placer.history.replay_receipt().is_none()
-            && self.preparation.streaming.len() + self.preparation.retiring.len() < MAX_CACHE_SAMPLES
+            && self.preparation.streaming.len() + self.preparation.retiring.len() + self.preparation.late.len() < MAX_CACHE_SAMPLES
             && self.object_placer.next_preview.is_none_or(|until| Instant::now() >= until)
             && self.pending_create.is_none()
             && !self.object_placer.history.busy()
@@ -358,7 +414,7 @@ impl BuildTool {
         let Some(region) = world.main_region else {
             return Err(aurora_i18n::tr!("arrange-prepare-stopped").into());
         };
-        let Some(source) = crate::app::inventory_drag::placer_cargo(world, item).filter(|s| s.id == item) else {
+        if crate::app::inventory_drag::placer_cargo(world, item).is_none_or(|s| s.id != item) {
             return Err(aurora_i18n::tr!("arrange-prepare-stopped").into());
         };
         if let Some(failure) = self
@@ -366,7 +422,7 @@ impl BuildTool {
             .automatic
             .attempted
             .get(&item)
-            .filter(|f| f.asset == source.asset_id && f.unresolved_birth)
+            .filter(|f| f.uncertain_origin.is_some())
         {
             return Err(failure.message.clone());
         }
@@ -482,6 +538,12 @@ impl BuildTool {
             };
             receipt.cache_cleanup_until = Some(now + grace);
         }
+        if run.offer.purpose == Purpose::Warm && receipt.root.is_none() {
+            run.stage.receipt = Some(receipt);
+            self.preparation.late.push(std::mem::take(&mut run.stage));
+            self.object_placer.parcel.invalidate();
+            return;
+        }
         if run.offer.automatic() && receipt.root.is_some() {
             self.preparation.retiring.push(receipt);
             return;
@@ -559,6 +621,22 @@ impl BuildTool {
     }
 
     fn resume_prepare_cleanup(&mut self, world: &World, now: Instant) {
+        let mut late = std::mem::take(&mut self.preparation.late);
+        late.retain_mut(|stage| {
+            let status = std::mem::take(&mut self.status);
+            std::mem::swap(&mut self.object_placer, stage);
+            self.update_placer_receipt(world, now);
+            std::mem::swap(&mut self.object_placer, stage);
+            self.status = status;
+            self.object_placer.deferred.append(&mut stage.deferred);
+            if stage.receipt.as_ref().is_some_and(|r| r.root.is_some()) {
+                // Full properties, unique provenance and matching contact are
+                // now known. The standard UUID-checked removal owns this root.
+                self.preparation.retiring.push(stage.receipt.take().unwrap());
+            }
+            stage.receipt.is_some()
+        });
+        self.preparation.late = late;
         let mut retiring = std::mem::take(&mut self.preparation.retiring);
         retiring.retain_mut(|receipt| self.keep_retiring_sample(receipt, world, now));
         self.preparation.retiring = retiring;
@@ -600,6 +678,17 @@ impl BuildTool {
         self.resume_prepare_cleanup(world, Instant::now());
     }
     pub(in crate::build) fn dispute_prepare_identity(&mut self) {
+        for r in self
+            .preparation
+            .late
+            .iter_mut()
+            .filter_map(|stage| stage.receipt.as_mut())
+            .chain(self.preparation.streaming.iter_mut().filter_map(|run| run.stage.receipt.as_mut()))
+        {
+            if r.root.is_none() {
+                r.disputed = true;
+            }
+        }
         if let Some(r) = self.preparation.cleanup.as_mut().filter(|r| r.root.is_none()) {
             r.disputed = true;
         }
@@ -615,23 +704,16 @@ impl BuildTool {
         // A panel, region or source switch cannot prove that a submitted rez
         // failed. Keep that original blocked until this viewer session ends.
         let mut uncertain = std::mem::take(&mut self.preparation.automatic.attempted);
-        uncertain.retain(|_, failure| failure.unresolved_birth);
+        uncertain.retain(|_, failure| failure.uncertain_origin.is_some());
         self.preparation.automatic = Automatic {
             attempted: uncertain,
             ..Default::default()
         };
     }
 
+    #[cfg(test)]
     pub(in crate::build) fn auto_preview_problem(&self, item: Uuid) -> Option<&str> {
-        let automatic = &self.preparation.automatic;
-        if automatic.paused {
-            return Some(aurora_i18n::tr!("arrange-prepare-stopped"));
-        }
-        automatic
-            .blocked_site
-            .as_ref()
-            .map(|(_, _, why)| why.as_str())
-            .or_else(|| self.preparation.item_problem(item))
+        self.preparation.item_problem(item)
     }
 
     pub(in crate::build) fn auto_preparing(&self) -> bool {
@@ -665,7 +747,7 @@ impl BuildTool {
             // whether a previously unanswered creation left a copy on the land.
             let automatic = &mut self.preparation.automatic;
             let mut unresolved = std::mem::take(&mut automatic.attempted);
-            unresolved.retain(|_, failure| failure.unresolved_birth);
+            unresolved.retain(|_, failure| failure.uncertain_origin.is_some());
             *automatic = Automatic {
                 scope: automatic.scope,
                 attempted: unresolved,
@@ -688,7 +770,11 @@ impl BuildTool {
                 .0
                 .and_then(|row| super::super::object_placer_source::object(&world.inventory, row))
             {
-                if !automatic.attempted.get(&item).is_some_and(|failure| failure.unresolved_birth) {
+                if !automatic
+                    .attempted
+                    .get(&item)
+                    .is_some_and(|failure| failure.uncertain_origin.is_some())
+                {
                     automatic.attempted.remove(&item);
                 }
             }
@@ -790,8 +876,22 @@ impl BuildTool {
         }
     }
 
+    // Match bind_preview's two provenance paths. A hidden inventory UUID is
+    // attributable only by non-empty creator/name; never race two aliases.
+    fn distinct_cache_source<'a>(mut receipts: impl Iterator<Item = &'a Receipt>, world: &World, id: Uuid) -> bool {
+        let Some(row) = world.inventory.items.get(&id) else { return false };
+        receipts.all(|r| r.item != id && (r.name != row.name || r.creator != row.creator))
+    }
+
     fn next_missing_original(&mut self, world: &World, scene: &Scene, now: Instant, skipped: &[Uuid]) -> Option<Uuid> {
         let sources = &self.object_placer.sources;
+        let late = self.preparation.late.iter().filter_map(|p| p.receipt.as_ref()).chain(
+            self.preparation
+                .streaming
+                .iter()
+                .filter_map(|run| run.stage.receipt.as_ref())
+                .filter(|r| r.root.is_none()),
+        );
         let automatic = &mut self.preparation.automatic;
         let attempted = &automatic.attempted;
         let active = self.preparation.run.iter().chain(&self.preparation.streaming);
@@ -805,9 +905,13 @@ impl BuildTool {
             available(id)
                 && attempted
                     .get(id)
-                    .is_none_or(|failure| world.inventory.items[id].asset_id != failure.asset)
+                    .is_none_or(|failure| failure.uncertain_origin.is_none() && world.inventory.items[id].asset_id != failure.asset)
         };
-        let next = |id: &Uuid| !skipped.contains(id) && automatic.passive.get(id).is_none_or(|p| now >= p.until);
+        let next = |id: &Uuid| {
+            !skipped.contains(id)
+                && automatic.passive.get(id).is_none_or(|p| now >= p.until)
+                && Self::distinct_cache_source(late.clone(), world, *id)
+        };
         let selected = sources.current_item(world);
         if let Some(id) = selected
             .into_iter()
@@ -865,7 +969,7 @@ impl BuildTool {
                 FailedSample {
                     asset: world.inventory.items[&item].asset_id,
                     attempts: 1,
-                    unresolved_birth: false,
+                    uncertain_origin: None,
                     retry_at: None,
                     message: reason.into(),
                 },
@@ -941,7 +1045,14 @@ impl BuildTool {
                 FailedSample {
                     asset,
                     attempts,
-                    unresolved_birth: matches!(end, SampleEnd::Unconfirmed),
+                    uncertain_origin: matches!(end, SampleEnd::Unconfirmed).then(|| {
+                        let (creator, name) = run
+                            .stage
+                            .receipt
+                            .as_ref()
+                            .map_or((row.creator, row.name.clone()), |r| (r.creator, r.name.clone()));
+                        (run.offer.region, creator, name)
+                    }),
                     retry_at,
                     message: reason.clone(),
                 },
@@ -983,8 +1094,8 @@ impl BuildTool {
         if let Some(scene) = scene {
             self.start_missing_preview(world, s, scene, now);
         }
-        // Only one unidentified birth is allowed. A verified root can wait
-        // for render data and clean up independently of subsequent births.
+        // Every parked receipt is polled, including a slow original whose
+        // distinct siblings can be attributed by their own provenance.
         for _ in 0..self.preparation.streaming.len() {
             let run = self.preparation.streaming.remove(0);
             if let Some(run) = self.advance_cache_run(run, world, s, scene, now) {
@@ -995,14 +1106,22 @@ impl BuildTool {
             && let Some(run) = self.advance_cache_run(run, world, s, scene, now)
         {
             if run.offer.automatic()
-                && run
-                    .stage
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|r| r.root.is_some() && !r.cancelled && !r.disputed)
+                && run.stage.receipt.as_ref().is_some_and(|r| {
+                    !r.cancelled
+                        && !r.disputed
+                        && (r.root.is_some()
+                            || (run.offer.purpose == Purpose::Warm && now.saturating_duration_since(r.started) >= SLOW_CACHE_BIRTH))
+                })
             {
+                if run.stage.receipt.as_ref().is_some_and(|r| r.root.is_none()) {
+                    log::info!(
+                        "Scene Builder preview {} still awaiting identity after {} ms; allowing distinct pack originals",
+                        run.offer.items[0],
+                        SLOW_CACHE_BIRTH.as_millis()
+                    );
+                }
                 self.preparation.streaming.push(run);
-                // The identity lane is available on the next viewer tick.
+                // A slow matching signature remains reserved until reconciliation.
                 self.preparation.automatic.next_poll = None;
             } else {
                 self.preparation.run = Some(run);
@@ -1191,10 +1310,10 @@ impl BuildTool {
                     .filter(|s| s.fresh_rez)
                     .and_then(|s| s.quote(s.authored_size))
                     .map_or(UNMEASURED_HEADROOM, |cost| i32::try_from(cost).unwrap_or(i32::MAX));
-                if (!self.preparation.streaming.is_empty() || !self.preparation.retiring.is_empty())
+                if (!self.preparation.streaming.is_empty() || !self.preparation.retiring.is_empty() || !self.preparation.late.is_empty())
                     && !self
                         .preparation
-                        .room_for_overlap(current.parcel.owner_pool(now), maximum.saturating_sub(used), wanted)
+                        .room_for_overlap(&current.parcel, now, maximum.saturating_sub(used), wanted)
                 {
                     std::mem::swap(&mut self.object_placer, &mut run.stage);
                     std::mem::swap(&mut self.object_placer.parcel, &mut run.stage.parcel);
@@ -1230,7 +1349,19 @@ impl BuildTool {
                 } else {
                     PlacementBirth::AtPosition
                 };
-                self.send_placement_birth(world, s, aim, run.offer.region, now, birth);
+                self.send_placement_birth(world, s, aim, run.offer.region, now, birth, None);
+                if let Some(current) = self.object_placer.receipt.as_mut() {
+                    let prior = self
+                        .preparation
+                        .streaming
+                        .iter_mut()
+                        .filter_map(|run| run.stage.receipt.as_mut())
+                        .chain(self.preparation.late.iter_mut().filter_map(|stage| stage.receipt.as_mut()));
+                    for other in prior.filter(|r| r.root.is_none()) {
+                        other.ambiguous_alerts = true;
+                        current.ambiguous_alerts = true;
+                    }
+                }
                 stop = self.object_placer.receipt.is_none();
                 if stop && !self.status.is_empty() {
                     reason = Some(self.status.clone());

@@ -31,25 +31,8 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 tool.arrange_cursor_hint()
             });
             widgets::divider(ui, p);
-            let mut surface = tool.placement_group_input.surface;
-            ui.horizontal_wrapped(|ui| {
-                widgets::radio_value(ui, p, &mut surface, None, tr!("placer-group-free"));
-                widgets::radio_value(ui, p, &mut surface, Some(SurfaceMode::Scene), tr!("placer-scene"));
-                widgets::radio_value(ui, p, &mut surface, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
-            });
-            let mut follow = tool.placement_group_input.follow_slope;
-            ui.add_enabled_ui(surface.is_some(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    widgets::radio_value(ui, p, &mut follow, false, tr!("placer-upright"));
-                    widgets::radio_value(ui, p, &mut follow, true, tr!("placer-slope"));
-                });
-            });
-            if surface != tool.placement_group_input.surface || follow != tool.placement_group_input.follow_slope {
-                tool.placement_group_input.surface = surface;
-                tool.placement_group_input.follow_slope = follow;
-                if count > 0 && tool.begin_group_panel_edit(world) {
-                    tool.placement_group.align();
-                }
+            if surface_options(ui, p, tool) && count > 0 && tool.begin_group_panel_edit(world) {
+                tool.placement_group.align();
             }
             let selected = tool.placement_group.count() > 0;
             let can_scale = selected && can_scale;
@@ -135,6 +118,28 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 ui.weak(tr!("placer-group-apply-hint"));
             }
         });
+}
+
+pub(super) fn surface_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) -> bool {
+    let mut surface = tool.placement_group_input.surface;
+    ui.horizontal_wrapped(|ui| {
+        widgets::radio_value(ui, p, &mut surface, None, tr!("placer-group-free"));
+        widgets::radio_value(ui, p, &mut surface, Some(SurfaceMode::Scene), tr!("placer-scene"));
+        widgets::radio_value(ui, p, &mut surface, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
+    });
+    let mut follow = tool.placement_group_input.follow_slope;
+    ui.add_enabled_ui(surface.is_some(), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::radio_value(ui, p, &mut follow, false, tr!("placer-upright"));
+            widgets::radio_value(ui, p, &mut follow, true, tr!("placer-slope"));
+        });
+    });
+    if surface != tool.placement_group_input.surface || follow != tool.placement_group_input.follow_slope {
+        tool.placement_group_input.surface = surface;
+        tool.placement_group_input.follow_slope = follow;
+        return true;
+    }
+    false
 }
 
 /// Reserve each button's full width before egui decides whether it fits this row.

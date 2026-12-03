@@ -22,7 +22,9 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
     } else {
         1
     };
-    let ongoing = tool.arrange_batch_active() || tool.arrange_sample_busy() || (tool.preparing_previews() && !tool.auto_preparing());
+    let ongoing = tool.arrange_batch_active()
+        || tool.arrange_sample_busy()
+        || (!tool.local_mode && tool.preparing_previews() && !tool.auto_preparing());
     let can_switch = !tool.arrange_placing() || tool.draft_inventory_input();
     let options = [
         (tr!("arrange-tool-select"), true),

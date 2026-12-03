@@ -60,22 +60,39 @@ pub(super) fn terrain(world: &World, at: Vec3) -> Option<SurfaceHit> {
     if map.size_x < 2 || map.size_y < 2 {
         return None;
     }
-    let x = (at.x - off.x).clamp(0., map.size_x as f32 - 1.001);
-    let y = (at.y - off.y).clamp(0., map.size_y as f32 - 1.001);
+    let x = at.x - off.x;
+    let y = at.y - off.y;
     let (i, j) = (x.floor() as u32, y.floor() as u32);
-    // A Heightmap has zeroes before a patch arrives. An unreceived patch
-    // is not a real surface, even on another region by the border.
-    let a = map.received_height(i, j)?;
-    let b = map.received_height(i + 1, j)?;
-    let c = map.received_height(i, j + 1)?;
-    let d = map.received_height(i + 1, j + 1)?;
+    let vertex = |ix: u32, iy: u32| {
+        if ix < map.size_x && iy < map.size_y {
+            return map.received_height(ix, iy);
+        }
+        // The mesh extends to the region boundary. Its final vertex borrows
+        // the neighbour's received edge height or repeats the last local one.
+        let point = off + Vec3::new(ix as f32, iy as f32, 0.);
+        BuildTool::region_at(world, point)
+            .and_then(|(handle, origin)| {
+                world.regions[&handle]
+                    .heightmap
+                    .received_height((point.x - origin.x) as u32, (point.y - origin.y) as u32)
+            })
+            .or_else(|| map.received_height(ix.min(map.size_x - 1), iy.min(map.size_y - 1)))
+    };
+    // Match world::terrain::build_chunk's A-B-D and A-D-C triangles. A
+    // bilinear saddle can be visually separated from either rendered face.
+    let a = vertex(i, j)?;
+    let d = vertex(i + 1, j + 1)?;
     let fx = x.fract();
     let fy = y.fract();
-    let lower = a + (b - a) * fx;
-    let upper = c + (d - c) * fx;
-    let z = lower + (upper - lower) * fy;
-    let dx = (b - a) + ((d - c) - (b - a)) * fy;
-    let normal = Vec3::new(-dx, lower - upper, 1.).try_normalize()?;
+    let (dx, dy) = if fx >= fy {
+        let b = vertex(i + 1, j)?;
+        (b - a, d - b)
+    } else {
+        let c = vertex(i, j + 1)?;
+        (d - c, c - a)
+    };
+    let z = a + fx * dx + fy * dy;
+    let normal = Vec3::new(-dx, -dy, 1.).try_normalize()?;
     z.is_finite().then_some(SurfaceHit {
         point: Vec3::new(at.x, at.y, z),
         normal,
@@ -457,6 +474,9 @@ pub struct ParcelBudget {
     /// A rez, size change or removal requires newer counters. The previous
     /// parcel's bitmap and last reported figures still describe the display.
     dirty: bool,
+    // A measured Make Live copy already reserves its full peak LI locally.
+    // Refresh its parcel in the background, retaining narrowly fresh admission.
+    reserved_refresh: bool,
     region_limit: Option<i32>,
     /// Minimum usage already committed locally while simulator parcel counters catch up.
     floors: HashMap<(RegionHandle, Uuid, i32), (i32, Instant)>,
@@ -670,6 +690,11 @@ impl ParcelBudget {
         }
     }
 
+    // Reuse a parcel query already on the wire when only its age is at issue.
+    pub(super) fn await_refresh(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn invalidate(&mut self) {
         self.dirty = true;
         self.requested = None;
@@ -689,7 +714,10 @@ impl ParcelBudget {
 
     fn track_cell(&mut self, cell: Cell, now: Instant) -> Option<BuildCmd> {
         let report = self.report.as_ref();
-        if !self.dirty && report.is_some_and(|r| r.covers(cell) && now.saturating_duration_since(r.at) < PARCEL_REFRESH) {
+        if !self.dirty
+            && !self.reserved_refresh
+            && report.is_some_and(|r| r.covers(cell) && now.saturating_duration_since(r.at) < PARCEL_REFRESH)
+        {
             return None;
         }
         // While sliding across unknown cells, let the outstanding parcel
@@ -748,6 +776,7 @@ impl ParcelBudget {
         }
         self.report = Some(report);
         self.dirty = false;
+        self.reserved_refresh = false;
     }
 
     /// Apply the viewer's normal land build rules to the destination.
@@ -808,6 +837,10 @@ impl ParcelBudget {
         let cell = Cell::at(world, point)?;
         Some(self.report.as_ref()?.covers(cell))
     }
+    pub(super) fn sampled_since(&self, since: Instant, now: Instant) -> bool {
+        self.reading(now).is_some() && self.report.as_ref().is_some_and(|r| r.sampled >= since)
+    }
+
     pub fn reading(&self, now: Instant) -> Option<(i32, i32)> {
         if self.dirty {
             return None;
@@ -852,12 +885,35 @@ impl ParcelBudget {
     }
 
     pub(super) fn record_pool_commit(&mut self, pool: (RegionHandle, Uuid, i32), minimum_used: i32, now: Instant) {
+        self.reserve_publication(pool, minimum_used, now);
+        self.invalidate();
+    }
+
+    pub(super) fn reserve_publication(&mut self, pool: (RegionHandle, Uuid, i32), minimum_used: i32, now: Instant) {
         self.floors.retain(|_, (_, until)| *until > now);
         self.floors
             .entry(pool)
             .and_modify(|v| *v = (v.0.max(minimum_used), now + Duration::from_secs(15)))
             .or_insert((minimum_used, now + Duration::from_secs(15)));
-        self.invalidate();
+        self.reserved_refresh = true;
+    }
+
+    pub(super) fn raise_reservation(&mut self, pool: (RegionHandle, Uuid, i32), extra: i32, now: Instant) {
+        let floor = self.floors.get(&pool).map_or(0, |&(minimum, _)| minimum);
+        let observed = self
+            .report
+            .as_ref()
+            .filter(|r| r.pool() == pool)
+            .map_or(0, |r| r.info.sim_total_prims);
+        self.record_pool_commit(pool, floor.max(observed).saturating_add(extra), now);
+    }
+
+    pub(super) fn fresh_for_publication(&self, now: Instant) -> bool {
+        self.reading(now).is_some()
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|r| now.saturating_duration_since(r.sampled) < Duration::from_secs(1))
     }
 
     // A counted, unchanged-size birth can reuse the fresh authoritative
@@ -884,6 +940,9 @@ impl ParcelBudget {
     /// hold. The region capacity is one more ceiling, not a measurement of
     /// space consumed by other owners elsewhere on the simulator.
     pub fn admission(&self, now: Instant) -> Option<(i32, i32)> {
+        if self.reserved_refresh && !self.fresh_for_publication(now) {
+            return None;
+        }
         let (used, allowance) = self.reading(now)?;
         let report = self.report.as_ref()?;
         let minimum = self

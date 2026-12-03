@@ -197,6 +197,43 @@ fn arrange_local_draft_no_rez_retry_after_lost_reply() {
 }
 
 #[test]
+fn scene_builder_clear_during_a_lost_birth_retires_the_marker_when_its_receipt_expires() {
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 2);
+    h.tool.publish_region_draft(&h.world);
+    let mut sent = false;
+    for _ in 0..24 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+        h.tool.out.retain(|cmd| {
+            if matches!(cmd, NetCommand::Build(BuildCmd::RezInventory(_))) {
+                sent = true;
+                false
+            } else {
+                true
+            }
+        });
+        h.pump(None);
+        if sent {
+            break;
+        }
+    }
+    assert!(sent && h.tool.draft_publishing());
+    assert!(h.tool.clear_local_placements(&h.world));
+    assert!(h.tool.draft_publishing(), "an already-sent receipt may still finish");
+    for _ in 0..320 {
+        draft_frame(&mut h);
+    }
+    assert!(!h.tool.draft_publishing());
+    assert!(h.tool.draft_session.notice.is_empty());
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert!(book.entries().is_empty());
+    book.undo().unwrap();
+    assert!(book.entry(ids[0]).is_none() && book.entry(ids[1]).is_some());
+    assert_eq!((h.sends, h.duplicates, h.deletes.len()), (0, 0, 0));
+}
+
+#[test]
 fn arrange_local_draft_interrupted_on_region_change_never_places_remaining_objects() {
     let mut h = Harness::new();
     saved_entries(&mut h, 3);
@@ -244,6 +281,44 @@ fn arrange_local_draft_external_rez_before_parcel_reply_keeps_all_entries_local(
     let summary = h.tool.draft_book.as_ref().unwrap().summary();
     assert_eq!((summary.local, summary.in_flight, summary.published), (2, 0, 0));
     assert_eq!((h.sends, h.transforms.len(), h.deletes.len()), (0, 0, 0));
+}
+
+#[test]
+fn scene_builder_brush_erase_during_make_live_cancels_unsent_placements() {
+    use crate::build::{local_draft::DraftEntry, placer_surface::SurfaceHit};
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    let entry = |point: Vec3| DraftEntry::new(h.first, point.to_array(), Quat::IDENTITY.to_array(), [1.; 3], None);
+    let erased = entry(h.point);
+    let other = entry(h.point + 7. * Vec3::X);
+    h.tool
+        .draft_book
+        .as_mut()
+        .unwrap()
+        .add_grouped(Uuid::new_v4(), vec![erased.clone(), other.clone()])
+        .unwrap();
+    h.tool.set_brush_enabled(&h.world, true);
+    h.tool.publish_local_entries(&h.world, &[erased.id, other.id]);
+    h.tool.advance_draft_publish(&h.world, &settings, Some(&scene), h.now);
+    assert!(h.tool.draft_publishing());
+    assert!(h.tool.begin_brush_erase());
+    let hit = SurfaceHit {
+        point: h.point,
+        normal: Vec3::Z,
+        target: None,
+    };
+    h.tool.erase_brush_point(&h.world, &settings, &scene, hit, true);
+    assert!(h.tool.arrange_brush.erasing);
+    assert!(!h.tool.entry_queued_for_publish(erased.id));
+    assert!(h.tool.entry_queued_for_publish(other.id));
+    h.tool.end_brush_erase();
+    for _ in 0..200 {
+        draft_frame(&mut h);
+    }
+    assert_eq!(h.sends + h.duplicates, 1);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert!(book.entry(erased.id).is_none());
+    assert_eq!(book.summary().published, 1);
+    assert!(h.deletes.is_empty());
 }
 
 #[test]
@@ -489,7 +564,7 @@ fn arrange_local_duplicate_lost_reply_keeps_marker_and_never_resubmits_from_inve
     assert!(h.tool.clear_local_placements(&h.world));
     let book = h.tool.draft_book.as_mut().unwrap();
     let summary = book.summary();
-    assert_eq!((summary.published, summary.in_flight, summary.local), (1, 1, 0));
+    assert_eq!((summary.published, summary.in_flight, summary.local), (1, 0, 0));
     book.undo().unwrap();
     assert_eq!(book.summary().local, 1);
     assert!(h.deletes.is_empty());
@@ -966,7 +1041,7 @@ fn scene_builder_make_live_overlaps_repeated_verified_scale_but_serializes_a_new
 }
 
 #[test]
-fn scene_builder_overlaps_three_measured_placements_across_two_originals() {
+fn scene_builder_overlaps_four_measured_placements_across_two_originals() {
     let mut h = Harness::new();
     let ids = saved_entries(&mut h, 6);
     h.tool.publish_local_entries(&h.world, &ids[..2]);
@@ -995,9 +1070,160 @@ fn scene_builder_overlaps_three_measured_placements_across_two_originals() {
         max_flight = max_flight.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
         h.pump(None);
     }
-    assert_eq!(max_flight, 3, "two verified placements may settle beside a third birth");
+    assert_eq!(
+        max_flight, 4,
+        "all four measured placements can make progress before the first LI reply"
+    );
     let summary = h.tool.draft_book.as_ref().unwrap().summary();
     assert_eq!((summary.in_flight, summary.published, h.sends, h.duplicates), (0, 6, 2, 4));
+}
+
+#[test]
+fn scene_builder_three_hundred_entries_pipeline_disjoint_duplicates_and_confirm_exact_poses() {
+    use crate::build::local_draft::{DraftEntry, DraftStatus};
+    let (mut h, _scene, _) = batch_fixture();
+    h.tool.use_memory_draft(&h.world);
+    let mut entries = Vec::new();
+    for n in 0..300 {
+        let position = h.point + Vec3::new((n % 20) as f32 * 0.5, (n / 20) as f32 * 0.5, 0.);
+        entries.push(DraftEntry::new(
+            if n % 2 == 0 { h.first } else { h.second },
+            position.to_array(),
+            Quat::from_rotation_z((n % 5) as f32 * 0.25).to_array(),
+            [1.; 3],
+            None,
+        ));
+    }
+    h.tool.draft_book.as_mut().unwrap().add(entries).unwrap();
+    h.tool.publish_region_draft(&h.world);
+    let mut deferred = std::collections::VecDeque::new();
+    let mut outstanding = 0;
+    let mut parcel_queries = 0;
+    let mut elapsed = 0;
+    for tick in 0..5000 {
+        // A synthetic 20 Hz viewer; return the duplicate's first world update
+        // after 600 ms. Reverse each frame's available events for independent
+        // ordering; all identity/property, transform and cost code is real.
+        h.now += Duration::from_millis(50);
+        let mut ready = Vec::new();
+        while deferred.front().is_some_and(|(at, _)| *at <= tick) {
+            let (_, events) = deferred.pop_front().unwrap();
+            ready.push(events);
+        }
+        for events in ready.into_iter().rev() {
+            for event in events {
+                h.world.apply(event);
+            }
+        }
+        h.tool.advance_draft_publish(&h.world, &Default::default(), None, h.now);
+        for cmd in std::mem::take(&mut h.tool.out) {
+            match cmd {
+                NetCommand::Build(
+                    copy @ BuildCmd::Duplicate {
+                        placement_source: Some(_), ..
+                    },
+                ) => {
+                    assert!(h.tool.dispatch_draft_copy(&h.world, &Default::default(), &copy, true));
+                    h.duplicates += 1;
+                    deferred.push_back((tick + 12, h.sim.reply(&h.world, &copy)));
+                }
+                other => {
+                    parcel_queries += usize::from(matches!(&other, NetCommand::Build(BuildCmd::ParcelRequest { .. })));
+                    h.tool.out.push(other);
+                }
+            }
+        }
+        outstanding = outstanding.max(deferred.len());
+        h.pump(None);
+        elapsed = tick + 1;
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(
+        (h.sends, h.duplicates, book.summary().published),
+        (2, 298, 300),
+        "{}",
+        h.tool.draft_session.notice
+    );
+    let mut roots = HashSet::new();
+    for e in book.entries() {
+        let DraftStatus::Published(root) = e.status else {
+            panic!("missing confirmation")
+        };
+        assert!(roots.insert(root));
+        let o = h.world.objects.get(h.world.objects.index_of_uuid(&root).unwrap()).unwrap();
+        assert!(o.position.abs_diff_eq(Vec3::from_array(e.position), 0.002));
+        assert!(o.rotation.dot(Quat::from_array(e.rotation)).abs() >= 0.99999);
+    }
+    assert_eq!(
+        outstanding, 6,
+        "six landed sends should await independent simulator births together"
+    );
+    eprintln!("300-item DemoSim: {elapsed} x 50 ms ticks, {outstanding} peak unanswered births, {parcel_queries} parcel requests");
+}
+
+#[test]
+fn scene_builder_delayed_duplicate_and_reversed_replies_keep_each_root_at_its_saved_pose() {
+    use crate::build::local_draft::DraftStatus;
+    for coincident in [false, true] {
+        let mut h = Harness::new();
+        let ids = saved_entries(&mut h, 5);
+        if coincident {
+            let book = h.tool.draft_book.as_mut().unwrap();
+            let mut near = book.entry(ids[4]).unwrap().clone();
+            near.position = book.entry(ids[2]).unwrap().position;
+            near.position[0] += 0.075; // overlapping 5 cm birth tolerances
+            book.update(near).unwrap();
+        }
+        h.tool.publish_local_entries(&h.world, &ids[..1]);
+        for _ in 0..60 {
+            draft_frame(&mut h);
+        }
+        h.tool.publish_local_entries(&h.world, &[ids[2], ids[4]]);
+        let mut delayed = None;
+        let mut release = 0;
+        let mut delayed_root = None;
+        for tick in 0..120 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+            if delayed_root.is_none()
+                && let Some(i) = h
+                    .tool
+                    .out
+                    .iter()
+                    .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Duplicate { .. })))
+                && let NetCommand::Build(copy) = h.tool.out.remove(i)
+            {
+                assert!(h.tool.dispatch_draft_copy(&h.world, &Default::default(), &copy, true));
+                let events = h.sim.reply(&h.world, &copy);
+                let NetEvent::ObjectUpdates { objects, .. } = &events[0] else {
+                    panic!("missing duplicate birth")
+                };
+                delayed_root = Some(objects[0].full_id);
+                h.duplicates += 1;
+                delayed = Some(events);
+                release = tick + 12;
+            }
+            h.pump(None);
+            if tick == release
+                && let Some(events) = delayed.take()
+            {
+                assert_eq!(h.duplicates, if coincident { 1 } else { 2 }, "coincident births must serialize");
+                for event in events {
+                    h.world.apply(event);
+                }
+            }
+        }
+        let book = h.tool.draft_book.as_ref().unwrap();
+        assert_eq!(book.entry(ids[2]).unwrap().status, DraftStatus::Published(delayed_root.unwrap()));
+        let DraftStatus::Published(other) = book.entry(ids[4]).unwrap().status else {
+            panic!("missing second birth")
+        };
+        assert_ne!(Some(other), delayed_root);
+        assert_eq!((h.sends, h.duplicates), (1, 2));
+    }
 }
 
 #[test]
@@ -1069,6 +1295,7 @@ fn arrange_publish_overlap_stop_teleport_and_external_land_use_preserve_in_fligh
         h.tool.publish_local_entries(&h.world, &[ids[2], ids[4], ids[6]]);
         let mut cost_request = None;
         let mut acted = false;
+        let mut sent_before_fill = 0;
         for _ in 0..220 {
             h.now += Duration::from_millis(100);
             h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
@@ -1083,9 +1310,16 @@ fn arrange_publish_overlap_stop_teleport_and_external_land_use_preserve_in_fligh
                 cost_request = Some(h.tool.out.remove(i));
                 if action == Action::Fill {
                     let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
-                    // Other residents occupy every slot except the two roots
-                    // already in the world (added to this reading by DemoSim).
-                    parcel.sim_total_prims = parcel.sim_max_prims - 2;
+                    // Land is already one LI over capacity once the simulator
+                    // counts all commands that have passed admission this tick.
+                    let dispatched = h
+                        .tool
+                        .out
+                        .iter()
+                        .filter(|c| matches!(c, NetCommand::Build(BuildCmd::Duplicate { .. } | BuildCmd::RezInventory(_))))
+                        .count();
+                    sent_before_fill = h.sends + h.duplicates + dispatched;
+                    parcel.sim_total_prims = parcel.sim_max_prims - sent_before_fill as i32 + 1;
                     h.tool.object_placer.parcel.invalidate();
                     acted = true;
                     h.tool.out.push(cost_request.take().unwrap());
@@ -1128,13 +1362,21 @@ fn arrange_publish_overlap_stop_teleport_and_external_land_use_preserve_in_fligh
             assert_eq!((h.sends, h.duplicates), (1, 2));
             assert!(h.tool.draft_book.is_none());
         } else if action == Action::LostSecondReply {
-            let summary = h.tool.draft_book.as_ref().unwrap().summary();
-            assert_eq!((summary.published, summary.in_flight, summary.local), (2, 1, 4));
-            assert_eq!((h.sends, h.duplicates), (1, 1));
+            use crate::build::local_draft::DraftStatus;
+            let book = h.tool.draft_book.as_ref().unwrap();
+            let summary = book.summary();
+            // The next disjoint copy was already committed to the wire before
+            // its predecessor timed out. Each retains its independent journal row.
+            assert_eq!(book.entry(ids[4]).unwrap().status, DraftStatus::InFlight);
+            for slot in [0, 2, 6] {
+                assert!(matches!(book.entry(ids[slot]).unwrap().status, DraftStatus::Published(_)));
+            }
+            assert_eq!((summary.published, summary.in_flight, summary.local), (3, 1, 3));
+            assert_eq!((h.sends, h.duplicates), (1, 2));
         } else {
             let summary = h.tool.draft_book.as_ref().unwrap().summary();
             assert_eq!(summary.in_flight, 0);
-            let published = if action == Action::Fill { 2 } else { 3 };
+            let published = if action == Action::Fill { sent_before_fill } else { 3 };
             assert_eq!(summary.published, published);
             assert_eq!(summary.local, 7 - published);
             assert_eq!(h.sends + h.duplicates, published);
@@ -1414,7 +1656,7 @@ fn scene_builder_cold_resized_source_is_measured_after_ready_sibling_then_publis
 }
 
 #[test]
-fn scene_builder_clear_leaves_only_a_review_marker_for_unconfirmed_entries() {
+fn scene_builder_clear_dismisses_unconfirmed_entries_without_a_world_command() {
     let mut h = Harness::new();
     let ids = saved_entries(&mut h, 2);
     let book = h.tool.draft_book.as_mut().unwrap();
@@ -1424,10 +1666,10 @@ fn scene_builder_clear_leaves_only_a_review_marker_for_unconfirmed_entries() {
     assert!(h.tool.clear_local_placements(&h.world));
     let mut drawn = Vec::new();
     h.tool.arrange_preview_instances(&h.world, &mut drawn);
-    assert_eq!(drawn.len(), 1);
-    assert!(drawn[0].review_marker && !drawn[0].saved_local);
+    assert!(drawn.is_empty());
     let book = h.tool.draft_book.as_ref().unwrap();
-    assert_eq!(book.identified_root(ids[1]), Some(root));
+    assert!(book.entry(ids[1]).is_none());
+    assert_eq!(book.summary().in_flight, 0);
     assert_eq!(book.summary().local, 0);
     assert!(!h.tool.can_make_live(&h.world));
     assert_eq!((h.sends, h.duplicates, h.deletes.len()), (0, 0, 0));
