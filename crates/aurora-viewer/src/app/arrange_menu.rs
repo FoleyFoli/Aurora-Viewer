@@ -51,16 +51,18 @@ impl App {
                     self.build.edit_selected_local_line(&self.world, line);
                     return;
                 }
-                if menu::item_if(
+            }
+            if local
+                && menu::item_if(
                     ui,
                     palette,
                     "world-filled",
                     tr!("arrange-make-live"),
-                    editable && self.build.can_make_live(&self.world),
-                ) {
-                    self.build.menu_make_live(ctx, &self.world);
-                    return;
-                }
+                    self.build.can_make_live(&self.world),
+                )
+            {
+                self.build.menu_make_live(ctx, &self.world);
+                return;
             }
             if let Some(item) = scope.source
                 && local

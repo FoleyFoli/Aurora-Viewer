@@ -784,6 +784,9 @@ pub struct ObjectStore {
     free: Vec<usize>,
     by_key: FastMap<ObjKey, usize>,
     by_uuid: FastMap<Uuid, usize>,
+    /// Sparse index of simulator CREATE_SELECTED arrivals, including cached
+    /// announcements. Placement receipts ask only for births since their send.
+    selected_creations: BTreeSet<(Instant, usize)>,
     /// Local BP display choices for this region visit; not saved in caches.
     blinn_phong_previews: HashSet<Uuid>,
     /// parent key -> child indices
@@ -1391,7 +1394,9 @@ impl ObjectStore {
         } else {
             Quat::IDENTITY
         };
+        let old_creation = o.created_selected;
         o.apply_full_at(u, received.unwrap_or(now));
+        let creation = o.created_selected;
         o.angular_rotation = angular_rotation;
         o.parent_region = region;
         if let Some(sent) = sent {
@@ -1427,6 +1432,14 @@ impl ObjectStore {
         }
         if (pose_active || o.scale_correction.is_some()) && !self.correcting.contains(&idx) {
             self.correcting.push(idx);
+        }
+        if creation != old_creation {
+            if let Some(old) = old_creation {
+                self.selected_creations.remove(&(old, idx));
+            }
+            if let Some(stamp) = creation {
+                self.selected_creations.insert((stamp, idx));
+            }
         }
     }
 
@@ -1843,6 +1856,11 @@ impl ObjectStore {
             self.arrival.resize(idx + 1, false);
         }
         self.arrival[idx] = !obj.is_avatar();
+        if !obj.is_client_preview()
+            && let Some(stamp) = obj.created_selected
+        {
+            self.selected_creations.insert((stamp, idx));
+        }
         self.by_uuid.insert(obj.full_id, idx);
         self.slots[idx] = Some(obj);
         self.by_key.insert(key, idx);
@@ -1857,6 +1875,9 @@ impl ObjectStore {
     fn take_idx(&mut self, idx: usize) -> Option<(Object, Vec<usize>)> {
         self.unlink(idx);
         let obj = self.slots.get_mut(idx).and_then(|s| s.take())?;
+        if let Some(stamp) = obj.created_selected {
+            self.selected_creations.remove(&(stamp, idx));
+        }
         self.blinn_phong_previews.remove(&obj.full_id);
         self.by_key.remove(&obj.key);
         if self.by_uuid.get(&obj.full_id) == Some(&idx) {
@@ -2008,6 +2029,12 @@ impl ObjectStore {
             }
             self.remove_idx(i);
         }
+    }
+
+    pub(crate) fn selected_creations_since(&self, since: Instant) -> impl Iterator<Item = (usize, &Object)> {
+        self.selected_creations
+            .range((since, 0)..)
+            .filter_map(|&(stamp, i)| self.get(i).filter(|o| o.created_selected == Some(stamp)).map(|o| (i, o)))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, &Object)> {
@@ -2244,6 +2271,42 @@ mod tests {
             particles: Default::default(),
             sound: Default::default(),
         }
+    }
+
+    #[test]
+    fn scene_builder_birth_index_tracks_packet_time_reuse_and_region_restore() {
+        let now = Instant::now();
+        let start = now - std::time::Duration::from_secs(5);
+        let mut store = ObjectStore::default();
+        let mut details = update(21, aurora_prim::params::LL_PCODE_VOLUME, "");
+        let idx = store.upsert_at(42, details.clone(), Some(start), now);
+        for id in 22..222 {
+            store.upsert_at(42, update(id, aurora_prim::params::LL_PCODE_VOLUME, ""), Some(now), now);
+        }
+        assert_eq!(store.selected_creations_since(start).count(), 0);
+        details.update_flags = crate::build::FLAGS_CREATE_SELECTED;
+        store.upsert_at(42, details.clone(), Some(now), now);
+        assert_eq!(store.selected_creations_since(now).map(|(i, _)| i).collect::<Vec<_>>(), vec![idx]);
+        details.update_flags = 0;
+        details.cached_creation_at = Some(start);
+        store.upsert_at(42, details.clone(), Some(now), now);
+        assert_eq!(store.selected_creations_since(now).count(), 0, "older cached announcement wins");
+        assert_eq!(store.selected_creations_since(start).count(), 1);
+        let parked = store.park_region(42, &[]);
+        assert_eq!(store.selected_creations_since(start).count(), 0);
+        for o in parked {
+            store.restore(o);
+        }
+        assert_eq!(store.selected_creations_since(start).count(), 1);
+        details.full_id = Uuid::new_v4();
+        details.cached_creation_at = None;
+        store.upsert_at(42, details.clone(), Some(now), now);
+        assert_eq!(store.selected_creations_since(start).count(), 0, "reused local id");
+        details.update_flags = crate::build::FLAGS_CREATE_SELECTED;
+        let idx = store.upsert_at(42, details, Some(now), now);
+        store.remove_idx(idx);
+        store.upsert_at(42, update(222, aurora_prim::params::LL_PCODE_VOLUME, ""), Some(now), now);
+        assert_eq!(store.selected_creations_since(start).count(), 0, "reused slot");
     }
 
     #[test]

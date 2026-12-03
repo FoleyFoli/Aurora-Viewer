@@ -45,15 +45,7 @@ impl Request {
 
 impl BuildTool {
     pub(crate) fn can_make_live(&self, world: &World) -> bool {
-        self.draft_context_matches(world)
-            && !self.draft_publishing()
-            && !world.rlva.has("showinv")
-            && !world.rlva_drops_picks()
-            && world.rlva_can_rez(None)
-            && self.draft_book.as_ref().is_some_and(|book| {
-                let totals = book.summary();
-                !book.write_failed() && totals.local > 0 && totals.in_flight == 0
-            })
+        !self.draft_publishing() && self.can_queue_local_entries(world)
     }
 
     pub(crate) fn menu_make_live(&mut self, ctx: &egui::Context, world: &World) {
@@ -166,7 +158,7 @@ pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
         }
     });
     if let Some(progress) = tool.publication_progress(world) {
-        ui.weak(progress);
+        ui.add(egui::Label::new(egui::RichText::new(progress).weak()).truncate());
     }
     if !busy {
         draft_entries::recovery(ui, p, tool, world);

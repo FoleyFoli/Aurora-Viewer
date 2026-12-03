@@ -14,8 +14,12 @@ const DONORS_PER_ITEM: usize = 8;
 const DONOR_ITEMS: usize = 256;
 // Inventory births are exclusive. Measured, donor-verified copies at disjoint
 // simulator destinations can share this bounded window, including before their
-// UUIDs are returned. The journal always finalizes in submission order.
+// UUIDs are returned. A slow receipt can settle independently.
 const MAX_SETTLING: usize = 5;
+// A slow receipt gets its own lane. Other entries can use the foreground once
+// their source, birth footprint and remaining parcel capacity are independent.
+const YIELD_RECEIPT_AFTER: Duration = Duration::from_secs(3);
+const LATE_RECEIPT_WINDOW: Duration = Duration::from_secs(45);
 const ACCOUNTING_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -29,8 +33,10 @@ pub(in crate::build) struct DraftSession {
     pub(in crate::build) finalize_after_edits: bool,
     pending: VecDeque<Uuid>,
     active: Option<Publication>,
-    // Reserved placements in journal submission order.
+    // Foreground reservations in submission order.
     settling: VecDeque<Publication>,
+    late: VecDeque<Publication>,
+    batch_ids: HashSet<Uuid>,
     measuring: Option<Uuid>,
     queue_block: Option<(&'static str, Instant)>,
     pub(in crate::build) held: bool,
@@ -114,6 +120,8 @@ struct Publication {
     cost_at: Option<Instant>,
     reserved_next: Option<Uuid>,
     wait: Option<(&'static str, Instant)>,
+    cleared: bool,
+    background: bool,
     submitted: bool,
     copy_dispatched: bool,
     refreshed_preflight: bool,
@@ -147,9 +155,41 @@ enum Step {
 }
 
 impl DraftSession {
+    fn submitted_rows(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.active
+            .iter()
+            .chain(&self.settling)
+            .chain(&self.late)
+            .filter(|job| job.submitted)
+            .map(|job| job.entry.id)
+    }
+
+    // The recovery controls own only submissions for which the viewer has
+    // stopped watching replies. Any living receipt still owns its row.
+    pub(in crate::build) fn can_review(&self, entry: &DraftEntry) -> bool {
+        entry.status == DraftStatus::InFlight && !self.submitted_rows().any(|id| id == entry.id)
+    }
+
+    pub(in crate::build) fn review_count(&self, book: &DraftBook) -> usize {
+        let submitted = book.summary().in_flight;
+        if submitted == 0 {
+            return 0;
+        }
+        let watched = self
+            .submitted_rows()
+            .filter(|id| book.entry(*id).is_some_and(|entry| entry.status == DraftStatus::InFlight))
+            .count();
+        submitted.saturating_sub(watched)
+    }
+
     fn record_dispatch(&mut self, duplicate: bool) {
         self.batch_duplicate_sends += usize::from(duplicate);
-        let sent = self.active.iter().chain(&self.settling).filter(|job| job.dispatched_at.is_some());
+        let sent = self
+            .active
+            .iter()
+            .chain(&self.settling)
+            .chain(&self.late)
+            .filter(|job| job.dispatched_at.is_some());
         self.batch_peak_outstanding = self.batch_peak_outstanding.max(sent.clone().count());
         self.batch_peak_unidentified = self
             .batch_peak_unidentified
@@ -215,6 +255,8 @@ impl BuildTool {
             state.pending.clear();
             state.active = None;
             state.settling.clear();
+            state.late.clear();
+            state.batch_ids.clear();
             state.queue_block = None;
             state.measuring = None;
             state.notice.clear();
@@ -278,6 +320,8 @@ impl BuildTool {
     pub(in crate::build) fn reopen_draft(&mut self) {
         self.draft_session.active = None;
         self.draft_session.settling.clear();
+        self.draft_session.late.clear();
+        self.draft_session.batch_ids.clear();
         self.draft_session.pending.clear();
         self.draft_session.held = true;
         self.draft_session.finalize_after_edits = false;
@@ -348,6 +392,7 @@ impl BuildTool {
             .active
             .iter()
             .chain(self.draft_session.settling.iter())
+            .chain(&self.draft_session.late)
             .filter_map(|job| job.stage.receipt.as_ref()?.root)
     }
 
@@ -356,6 +401,7 @@ impl BuildTool {
             .active
             .iter()
             .chain(self.draft_session.settling.iter())
+            .chain(&self.draft_session.late)
             .all(|job| job.stage.accepts_cost_reply(id, tag))
     }
 
@@ -364,6 +410,7 @@ impl BuildTool {
             .active
             .iter()
             .chain(&self.draft_session.settling)
+            .chain(&self.draft_session.late)
             .filter_map(|job| job.stage.receipt.as_ref())
             .any(|r| r.root.is_none())
     }
@@ -374,6 +421,9 @@ impl BuildTool {
             // unresolved attribution, including already dispatched duplicates.
             self.draft_session
                 .settling
+                .retain(|j| j.stage.receipt.as_ref().is_some_and(|r| r.root.is_some()));
+            self.draft_session
+                .late
                 .retain(|j| j.stage.receipt.as_ref().is_some_and(|r| r.root.is_some()));
             let identified = self
                 .draft_session
@@ -435,9 +485,7 @@ impl BuildTool {
                 out.push(PreviewInstance {
                     entry_id: Some(e.id),
                     saved_local: e.status == DraftStatus::Local,
-                    review_marker: e.status == DraftStatus::InFlight
-                        && !self.draft_session.active.as_ref().is_some_and(|job| job.entry.id == e.id)
-                        && !self.draft_session.settling.iter().any(|job| job.entry.id == e.id),
+                    review_marker: self.draft_session.can_review(e),
                     item: e.item,
                     position: Vec3::from_array(e.position) + off,
                     rotation: Quat::from_array(e.rotation),
@@ -452,7 +500,7 @@ impl BuildTool {
 
     pub(crate) fn set_finalize_after_edits(&mut self, on: bool) {
         self.draft_session.finalize_after_edits = on;
-        if on && !self.unresolved_draft_submission() {
+        if on {
             self.draft_session.held = false;
         }
     }
@@ -486,11 +534,7 @@ impl BuildTool {
     }
 
     pub(crate) fn submit_live_entries(&mut self, world: &World, ids: &[Uuid]) {
-        if self.local_mode && !self.draft_session.finalize_after_edits
-            || !self.draft_context_matches(world)
-            || self.draft_session.held
-            || self.unresolved_draft_submission()
-        {
+        if self.local_mode && !self.draft_session.finalize_after_edits || self.draft_session.held || !self.can_queue_local_entries(world) {
             return;
         }
         // A sample retains its birth lane until identified; a known-cost
@@ -509,11 +553,15 @@ impl BuildTool {
         // Entries with a missing size measurement should not hold up independent
         // ready entries from the same click. Preserve input order in each group.
         let mut cold = Vec::new();
+        if idle {
+            self.draft_session.batch_ids.clear();
+        }
         for id in ids.iter().copied() {
             let Some(entry) = book.entry(id).filter(|e| e.status == DraftStatus::Local) else {
                 continue;
             };
             if queued.insert(id) {
+                self.draft_session.batch_ids.insert(id);
                 if entry.scale != [1.; 3] && self.object_placer.draft_scale_class(world, entry.item) == PlacementScale::Waiting {
                     cold.push(id);
                 } else {
@@ -549,7 +597,16 @@ impl BuildTool {
         )
     }
 
+    pub(super) fn trace_publication_review(&mut self, world: &World, item: Uuid, reason: &str) {
+        self.preparation.push_trace(format!(
+            "{} · {} · {reason}",
+            aurora_i18n::tr!("arrange-make-live"),
+            object_placer_source::label(&world.inventory, item),
+        ));
+    }
+
     fn report_skipped_resize(&mut self, world: &World, item: Uuid, reason: &str) {
+        self.trace_publication_review(world, item, reason);
         self.draft_session.measuring = None;
         self.draft_session.notice = aurora_i18n::tr!(
             "arrange-publish-skipped-size",
@@ -560,10 +617,16 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn publication_progress(&self, world: &World) -> Option<String> {
-        if !self.draft_publishing() {
-            return None;
-        }
         let session = &self.draft_session;
+        if !self.draft_publishing() {
+            let mut waiting = session.late.iter().filter(|job| !job.cleared);
+            let first = waiting.next()?;
+            return Some(aurora_i18n::tr!(
+                "arrange-live-waiting-replies",
+                count = 1 + waiting.count(),
+                name = object_placer_source::label(&world.inventory, first.entry.item)
+            ));
+        }
         let job = session.active.as_ref().or_else(|| session.settling.front());
         let item = job
             .map(|j| j.entry.item)
@@ -589,12 +652,12 @@ impl BuildTool {
         } else {
             aurora_i18n::tr!("arrange-live-preflight")
         };
-        let sent = session.batch_finished
-            + session.settling.len()
-            + usize::from(session.active.as_ref().is_some_and(|j| j.dispatched_at.is_some()));
+        let active_sent = session.active.as_ref().is_some_and(|job| job.dispatched_at.is_some());
+        let background = session.late.iter().filter(|job| session.batch_ids.contains(&job.entry.id)).count();
         Some(aurora_i18n::tr!(
-            "arrange-live-progress",
-            sent = sent,
+            "arrange-live-queue-progress",
+            queued = session.pending.len() + usize::from(session.active.is_some() && !active_sent),
+            outstanding = session.settling.len() + background + usize::from(active_sent),
             confirmed = session.batch_finished,
             phase = phase,
             name = object_placer_source::label(&world.inventory, item)
@@ -602,16 +665,213 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn unresolved_draft_submission(&self) -> bool {
-        let active = usize::from(self.draft_session.active.as_ref().is_some_and(|j| j.submitted)) + self.draft_session.settling.len();
-        self.draft_book.as_ref().is_some_and(|b| b.summary().in_flight > active)
+        let foreground = usize::from(self.draft_session.active.as_ref().is_some_and(|j| j.submitted)) + self.draft_session.settling.len();
+        self.draft_book.as_ref().is_some_and(|book| book.summary().in_flight > foreground)
+    }
+
+    fn foreground_owns(&self, id: Uuid) -> bool {
+        self.draft_session
+            .active
+            .iter()
+            .chain(&self.draft_session.settling)
+            .any(|job| job.entry.id == id)
+    }
+
+    fn receipt_for_row(&self, id: Uuid) -> Option<&Receipt> {
+        self.draft_session
+            .active
+            .iter()
+            .chain(&self.draft_session.settling)
+            .chain(&self.draft_session.late)
+            .find(|job| job.entry.id == id)?
+            .stage
+            .receipt
+            .as_ref()
+    }
+
+    // Both arguments are region-local. Only a journaled mesh pick may bind
+    // along its vertical column; old Submit rows retain their saved position.
+    fn distance_to_birth(book: &DraftBook, entry: &DraftEntry, position: Vec3) -> f32 {
+        let (contact, floor) = book.birth_contact(entry.id).unwrap_or((entry.position, None));
+        let mut contact = Vec3::from_array(contact);
+        if let Some(low) = floor {
+            contact.z = position.z.clamp(low.min(contact.z), low.max(contact.z));
+        }
+        contact.distance(position)
+    }
+
+    fn source_reach(&self, world: &World, item: Uuid, now: Instant) -> f32 {
+        let extent = self
+            .object_placer
+            .samples
+            .get(&item)
+            .filter(|sample| sample.fresh_rez)
+            .and_then(|sample| world.objects.index_of_uuid(&sample.root))
+            .and_then(|i| world.objects.get(i))
+            .and_then(|o| {
+                let bounds = bounds_of(world, &[o.key], false, now)?;
+                Some((o.position + world.region_offset(o.key.region)? - bounds.center).length() + bounds.half.length())
+            });
+        // Cache cleanup removes the sample's world root, not its captured
+        // linkset dimensions. A version-matching footprint is an admission
+        // hint only: bind_preview recomputes the reach of the actual candidate.
+        extent
+            .or_else(|| {
+                let (min, max) = self.object_info.get(world.inventory.items.get(&item)?)?.extent()?;
+                Some(min.abs().max(max.abs()).length())
+            })
+            .unwrap_or(MAX_INVENTORY_CONTACT_RADIUS)
+            .clamp(2., MAX_INVENTORY_CONTACT_RADIUS)
+    }
+
+    fn same_item_conflict(&self, world: &World, item: Uuid, position: Vec3, fixed: bool, include_foreground: bool, now: Instant) -> bool {
+        let Some(book) = &self.draft_book else { return false };
+        if book.summary().in_flight == 0 || (!include_foreground && !self.unresolved_draft_submission()) {
+            return false;
+        }
+        let mut measured_reach = None;
+        book.entries()
+            .iter()
+            .filter(|e| e.status == DraftStatus::InFlight && e.item == item && (include_foreground || !self.foreground_owns(e.id)))
+            .any(|e| {
+                // Keep even a known-root placement at the identical intended pose local.
+                if Vec3::from_array(e.position).distance(position) <= 2. * COPY_CONTACT_RADIUS {
+                    return true;
+                }
+                if book.identified_root(e.id).is_some() {
+                    return false;
+                }
+                let reach = *measured_reach.get_or_insert_with(|| self.source_reach(world, item, now));
+                let previous = if self.receipt_for_row(e.id).is_some_and(|r| r.copy_birth.is_some()) {
+                    COPY_CONTACT_RADIUS
+                } else {
+                    reach
+                };
+                Self::distance_to_birth(book, e, position) <= previous + if fixed { COPY_CONTACT_RADIUS } else { reach }
+            })
+    }
+
+    pub(in crate::build) fn publication_sample_conflicts(&self, world: &World, item: Uuid, contact: Vec3) -> bool {
+        let Some(off) = world.main_region.and_then(|h| world.region_offset(h)) else {
+            return true;
+        };
+        world
+            .inventory
+            .items
+            .get(&item)
+            .is_none_or(|row| self.publication_requires_item_id(world, item, row.creator, &row.name))
+            || self.same_item_conflict(world, item, contact - off, false, true, Instant::now())
+    }
+
+    // Pending orphan rows have no cached landowner after a reconnect. Reserve
+    // their charge conservatively even across parcels in this region. A live
+    // receipt, on the other hand, names its exact owner pool.
+    pub(in crate::build) fn unresolved_publication_cost(&self, world: &World, pool: Option<(RegionHandle, Uuid, i32)>) -> i32 {
+        if !self.unresolved_draft_submission() {
+            return 0;
+        }
+        let Some(book) = self.draft_book.as_ref() else { return 0 };
+        book.entries()
+            .iter()
+            .filter(|e| e.status == DraftStatus::InFlight && !self.foreground_owns(e.id))
+            .fold(0i32, |sum, e| {
+                let receipt = self.receipt_for_row(e.id);
+                if receipt.is_some_and(|r| pool.is_some_and(|p| p != r.origin_pool)) {
+                    return sum;
+                }
+                let peak = Self::publication_peak_cost(world, &self.object_placer.samples, e);
+                let reserved = receipt.and_then(|r| r.publication_reserve).or(peak).unwrap_or(UNMEASURED_HEADROOM);
+                sum.saturating_add(reserved)
+            })
+    }
+
+    // Check both strong inventory IDs and the weaker creator/name fallback.
+    // A different inventory UUID can proceed while an old alias is unconfirmed,
+    // but ambiguous fallback evidence cannot assign its new object to either.
+    pub(super) fn publication_requires_item_id(&self, world: &World, item: Uuid, creator: Uuid, name: &str) -> bool {
+        if !self.unresolved_draft_submission() {
+            return self
+                .draft_session
+                .active
+                .iter()
+                .chain(&self.draft_session.settling)
+                .filter_map(|job| job.stage.receipt.as_ref())
+                .any(|r| r.root.is_none() && r.item != item && r.name == name && r.creator == creator);
+        }
+        self.draft_book.as_ref().is_some_and(|book| {
+            book.summary().in_flight > 0
+                && book.entries().iter().any(|e| {
+                    e.status == DraftStatus::InFlight
+                        && e.item != item
+                        && book.identified_root(e.id).is_none()
+                        && self.receipt_for_row(e.id).map_or_else(
+                            || {
+                                world
+                                    .inventory
+                                    .items
+                                    .get(&e.item)
+                                    .is_none_or(|old| old.name == name && old.creator == creator)
+                            },
+                            |r| r.name == name && r.creator == creator,
+                        )
+                })
+        })
+    }
+
+    pub(super) fn candidate_belongs_to_another_publication(
+        &self,
+        r: &Receipt,
+        world: &World,
+        id: Uuid,
+        position: Vec3,
+        reach: f32,
+    ) -> bool {
+        let Some(book) = &self.draft_book else { return false };
+        if !r.guard_other_publications && self.draft_session.late.is_empty() {
+            return false;
+        }
+        book.entries().iter().filter(|e| Some(e.id) != r.publication_id).any(|e| {
+            if e.status == DraftStatus::Published(id) || book.identified_root(e.id) == Some(id) {
+                return true;
+            }
+            if e.status != DraftStatus::InFlight || book.identified_root(e.id).is_some() {
+                return false;
+            }
+            let props = &self.props[&id];
+            if !props.item_id.is_nil() && props.item_id != e.item {
+                return false;
+            }
+            if props.item_id.is_nil()
+                && e.item != r.item
+                && world
+                    .inventory
+                    .items
+                    .get(&e.item)
+                    .is_some_and(|row| row.name != props.name || row.creator != props.creator_id)
+            {
+                return false;
+            }
+            let radius = if self.receipt_for_row(e.id).is_some_and(|other| other.copy_birth.is_some()) {
+                COPY_CONTACT_RADIUS
+            } else {
+                reach.clamp(2., MAX_INVENTORY_CONTACT_RADIUS)
+            };
+            Self::distance_to_birth(book, e, position) <= radius
+        })
+    }
+
+    // An unconfirmed receipt belongs to its submitted row. The dispatcher
+    // separately checks each new birth for attribution and available capacity.
+    pub(in crate::build) fn can_queue_local_entries(&self, world: &World) -> bool {
+        self.draft_context_matches(world)
+            && !world.rlva.has("showinv")
+            && !world.rlva_drops_picks()
+            && world.rlva_can_rez(None)
+            && self.draft_book.as_ref().is_some_and(|b| !b.write_failed() && b.summary().local > 0)
     }
 
     pub(crate) fn publish_local_entries(&mut self, world: &World, ids: &[Uuid]) {
-        if !self.draft_context_matches(world) || world.rlva.has("showinv") || !world.rlva_can_rez(None) || world.rlva_drops_picks() {
-            return;
-        }
-        if self.unresolved_draft_submission() {
-            self.draft_session.notice = aurora_i18n::tr!("arrange-draft-uncertain").into();
+        if !self.can_queue_local_entries(world) {
             return;
         }
         self.draft_session.held = false;
@@ -619,7 +879,6 @@ impl BuildTool {
         self.enqueue_local_ids(world, ids);
     }
 
-    #[cfg(test)]
     #[cfg(test)]
     pub(in crate::build) fn publish_region_draft(&mut self, world: &World) {
         let ids: Vec<_> = self
@@ -643,12 +902,23 @@ impl BuildTool {
             .active
             .iter()
             .chain(&self.draft_session.settling)
+            .chain(&self.draft_session.late)
             .filter(|job| job.submitted && book.entry(job.entry.id).is_some_and(|e| e.status == DraftStatus::InFlight))
             .map(|job| job.entry.id)
             .collect();
         match book.clear_draft(completing) {
             Ok(()) => {
                 self.draft_session.notice.clear();
+                self.draft_session.batch_ids.clear();
+                for job in self
+                    .draft_session
+                    .active
+                    .iter_mut()
+                    .chain(&mut self.draft_session.settling)
+                    .chain(&mut self.draft_session.late)
+                {
+                    job.cleared = true;
+                }
                 log::info!(
                     "Scene Builder Clear draft: {} local entries and {} submission markers cleared or retiring",
                     before.local,
@@ -720,6 +990,7 @@ impl BuildTool {
                     .active
                     .iter()
                     .chain(&session.settling)
+                    .chain(&session.late)
                     .any(|j| j.submitted && j.entry.id == id)
             }) {
                 self.draft_session.notice = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string());
@@ -736,7 +1007,7 @@ impl BuildTool {
             }
         }
         self.advance_brush_removals(world, s, now);
-        if !self.draft_publishing() {
+        if !self.draft_publishing() && self.draft_session.late.is_empty() {
             return;
         }
         if !self.open
@@ -747,28 +1018,79 @@ impl BuildTool {
             || world.rlva_drops_picks()
         {
             self.draft_session.settling.clear();
+            self.draft_session.late.clear();
             self.pause_draft(aurora_i18n::tr!("arrange-draft-paused"));
+            return;
+        }
+        // Explicit reconciliation relinquishes the observer. Clear draft
+        // permits its already-sent request to finish. Reopen never resumes it.
+        for _ in 0..self.draft_session.late.len() {
+            let mut job = self.draft_session.late.pop_front().unwrap();
+            if !self
+                .draft_book
+                .as_ref()
+                .is_some_and(|b| !b.write_failed() && b.entry(job.entry.id).is_some_and(|e| e.status == DraftStatus::InFlight))
+            {
+                continue;
+            }
+            let status = std::mem::take(&mut self.status);
+            match self.advance_publication(world, s, scene, now, &mut job, true) {
+                Step::Wait => self.draft_session.late.push_back(job),
+                Step::Finished(root) => {
+                    self.finish_publication(world, job, root, now);
+                    self.report_completed_batch(now);
+                }
+                Step::Stop | Step::SkipResize => {
+                    if !job.cleared {
+                        let reason = self.status.clone();
+                        self.trace_publication_review(world, job.entry.item, &reason);
+                    }
+                    self.report_completed_batch(now);
+                }
+            }
+            self.status = status;
+        }
+        if !self.draft_publishing() {
+            return;
+        }
+        if self.draft_book.as_ref().is_some_and(|b| b.write_failed()) {
+            self.pause_after_publication_failure(aurora_i18n::tr!("arrange-draft-paused"));
             return;
         }
         // Poll every outstanding UUID or fixed-position copy. A delayed first
         // reply must not starve later properties, transforms or LI requests.
-        // Final journal/history commits still happen strictly in send order.
+        // Ready foreground receipts preserve order until a slow one yields.
         let mut earlier_waiting = false;
         for _ in 0..self.draft_session.settling.len() {
             let mut previous = self.draft_session.settling.pop_front().unwrap();
             match self.advance_publication(world, s, scene, now, &mut previous, !earlier_waiting) {
+                Step::Wait if self.can_park_receipt(&previous, now) => self.park_receipt(previous, now),
                 Step::Wait => {
                     earlier_waiting = true;
                     self.draft_session.settling.push_back(previous);
                 }
                 Step::Finished(root) => self.finish_publication(world, previous, root, now),
-                Step::SkipResize | Step::Stop => self.hold_failed_publication(),
+                Step::SkipResize | Step::Stop => self.leave_publication_for_review(world, previous, now),
             }
         }
         if self.draft_session.active.is_none() {
-            if self.unresolved_draft_submission() {
-                self.pause_draft(aurora_i18n::tr!("arrange-draft-uncertain"));
+            if self.draft_session.pending.is_empty() {
+                self.report_completed_batch(now);
                 return;
+            }
+            // A cache request without an identity can compete with one stock
+            // row, yet other rows in this click already have separate provenance.
+            if self.preparing_previews() && self.draft_session.settling.is_empty() {
+                let pool = self.object_placer.parcel.display_parcel().map(|(_, pool)| pool);
+                let book = self.draft_book.as_ref().unwrap();
+                if let Some(index) = self.draft_session.pending.iter().position(|id| {
+                    book.entry(*id)
+                        .is_some_and(|e| self.preparation.cost_for_publish(world, e.item, pool).is_some())
+                }) && index > 0
+                    && let Some(id) = self.draft_session.pending.remove(index)
+                {
+                    self.draft_session.pending.push_front(id);
+                }
             }
             let blocker = if self
                 .draft_session
@@ -781,9 +1103,15 @@ impl BuildTool {
                 || self.object_placer.history.replay_receipt().is_some()
                 || (self.preparing_previews()
                     && self
-                        .preparation
-                        .retiring_cost_for_publish(self.object_placer.parcel.display_parcel().map(|(_, pool)| pool))
-                        .is_none())
+                        .draft_session
+                        .pending
+                        .front()
+                        .and_then(|id| self.draft_book.as_ref()?.entry(*id))
+                        .is_some_and(|e| {
+                            self.preparation
+                                .cost_for_publish(world, e.item, self.object_placer.parcel.display_parcel().map(|(_, pool)| pool))
+                                .is_none()
+                        }))
             {
                 Some("preview preparation or cleanup")
             } else if self.pending_create.is_some() || self.arrange_batch_active() || self.object_placer.history.busy() {
@@ -871,6 +1199,8 @@ impl BuildTool {
                 cost_at: None,
                 reserved_next: None,
                 wait: None,
+                cleared: false,
+                background: false,
                 submitted: false,
                 copy_dispatched: false,
                 refreshed_preflight: false,
@@ -878,6 +1208,7 @@ impl BuildTool {
         }
         let mut job = self.draft_session.active.take().unwrap();
         match self.advance_publication(world, s, scene, now, &mut job, self.draft_session.settling.is_empty()) {
+            Step::Wait if self.can_park_receipt(&job, now) => self.park_receipt(job, now),
             Step::Wait => {
                 if self.reserve_publication_for_overlap(world, &job, now) {
                     job.reserved_next = self.draft_session.pending.front().copied();
@@ -890,19 +1221,54 @@ impl BuildTool {
                 let reason = self.status.clone();
                 self.report_skipped_resize(world, job.entry.item, &reason);
             }
-            Step::Stop => self.hold_failed_publication(),
+            Step::Stop => self.leave_publication_for_review(world, job, now),
             Step::Finished(root) => self.finish_publication(world, job, root, now),
         }
+        self.report_completed_batch(now);
     }
 
-    fn hold_failed_publication(&mut self) {
+    fn can_park_receipt(&self, job: &Publication, now: Instant) -> bool {
+        job.submitted
+            && !self.draft_session.pending.is_empty()
+            && self.draft_session.late.len() < MAX_SETTLING
+            && job.stage.receipt.as_ref().is_some_and(|r| !r.disputed && !r.cancelled)
+            && job.wait.is_some_and(|(reason, since)| {
+                reason != "earlier confirmation" && now.saturating_duration_since(since) >= YIELD_RECEIPT_AFTER
+            })
+    }
+
+    fn park_receipt(&mut self, mut job: Publication, now: Instant) {
+        job.background = true;
+        if let Some(r) = job.stage.receipt.as_mut() {
+            r.guard_other_publications = true;
+            r.ambiguous_alerts = true;
+        }
+        job.deadline = now + LATE_RECEIPT_WINDOW;
+        self.draft_session.late.push_back(job);
+    }
+
+    fn leave_publication_for_review(&mut self, world: &World, job: Publication, now: Instant) {
         let message = if self.status.is_empty() {
             aurora_i18n::tr!("arrange-draft-paused").to_owned()
         } else {
             self.status.clone()
         };
-        log::debug!("Scene Builder Make Live paused: {message}");
-        self.pause_after_publication_failure(&message);
+        self.trace_publication_review(world, job.entry.item, &message);
+        self.draft_session.notice = message.clone();
+        if self.draft_book.as_ref().is_some_and(|b| b.write_failed()) {
+            self.pause_after_publication_failure(&message);
+        } else if !job.cleared
+            && now >= job.deadline
+            && job.submitted
+            && self.draft_session.late.len() < MAX_SETTLING
+            && job
+                .stage
+                .receipt
+                .as_ref()
+                .is_some_and(|r| !r.disputed && !r.cancelled && r.fresh_rez_refusal(world).is_none())
+        {
+            self.park_receipt(job, now);
+        }
     }
 
     fn advance_publication(
@@ -1019,7 +1385,46 @@ impl BuildTool {
             job.pose_at.unwrap_or(now).saturating_duration_since(sent).as_millis(),
             job.cost_at.unwrap_or(now).saturating_duration_since(sent).as_millis()
         );
-        self.draft_session.batch_finished += 1;
+        if self.draft_session.batch_ids.contains(&job.entry.id) {
+            self.draft_session.batch_finished += 1;
+        }
+    }
+
+    fn report_completed_batch(&mut self, now: Instant) {
+        if self.draft_publishing()
+            || self
+                .draft_session
+                .late
+                .iter()
+                .any(|j| self.draft_session.batch_ids.contains(&j.entry.id))
+        {
+            return;
+        }
+        let Some(book) = self.draft_book.as_ref() else { return };
+        if !self.draft_session.batch_ids.is_empty() && self.draft_session.batch_finished == self.draft_session.batch_ids.len() {
+            self.draft_session.notice.clear();
+        }
+        if self.draft_session.batch_ids.len() > 1 {
+            let mut local = 0;
+            let mut unconfirmed = 0;
+            for id in &self.draft_session.batch_ids {
+                match book.entry(*id).map(|e| e.status) {
+                    Some(DraftStatus::InFlight) => unconfirmed += 1,
+                    Some(DraftStatus::Local) => local += 1,
+                    _ => {}
+                }
+            }
+            if local > 0 || unconfirmed > 0 {
+                self.draft_session.notice = aurora_i18n::tr!(
+                    "build-placer-batch-review",
+                    confirmed = self.draft_session.batch_finished,
+                    unconfirmed = unconfirmed,
+                    local = local
+                );
+            } else if self.draft_session.batch_finished == self.draft_session.batch_ids.len() {
+                self.draft_session.notice.clear();
+            }
+        }
         if !self.draft_publishing()
             && let Some(start) = self.draft_session.batch_started.take()
         {
@@ -1428,7 +1833,14 @@ impl BuildTool {
             // discarding a request sent earlier in this same frame.
             self.update_placer_receipt(world, now);
         }
-        if let Some(command) = self.object_placer.parcel.track(world, Some(root), now) {
+        // An unidentified observer has no pose to apply. Tracking its parcel
+        // every frame could continuously invalidate a different foreground pick.
+        let needs_parcel = !job.background || self.object_placer.receipt.as_ref().is_some_and(|r| r.root.is_some());
+        let other_parcel = job.background && self.draft_publishing() && self.object_placer.parcel.contains(world, root, now) != Some(true);
+        if !other_parcel
+            && needs_parcel
+            && let Some(command) = self.object_placer.parcel.track(world, Some(root), now)
+        {
             self.send(command);
         }
         if !job.submitted {
@@ -1445,19 +1857,35 @@ impl BuildTool {
             let Some((used, maximum)) = self.object_placer.parcel.admission(now) else {
                 return job.waiting("parcel preflight", now);
             };
+            if self.draft_session.late.len() + self.draft_session.settling.len() >= MAX_SETTLING + 1 {
+                job.deadline = now + REPLY_TIMEOUT;
+                return job.waiting("outstanding publication limit", now);
+            }
+            let reserve = self.unresolved_publication_cost(world, self.object_placer.parcel.owner_pool(now));
+            if reserve > 0 {
+                let peak = Self::publication_peak_cost(world, &self.object_placer.samples, &job.entry).unwrap_or(UNMEASURED_HEADROOM);
+                if maximum.saturating_sub(used) < reserve.saturating_add(peak).saturating_add(UNMEASURED_HEADROOM) {
+                    if !self.draft_session.late.is_empty() {
+                        job.deadline = now + REPLY_TIMEOUT;
+                        return job.waiting("outstanding parcel charge", now);
+                    }
+                    self.status = aurora_i18n::tr!("placer-needs-room").into();
+                    return Step::Stop;
+                }
+            }
             if self.preparing_previews() {
-                // Only acknowledged identities with a removal already sent
-                // can share this lane. Count every such sample in full even
-                // if the current simulator reading already includes it.
+                // Charge every compatible cache birth until its confirmed removal,
+                // even when an earlier parcel reading already includes it.
                 let pool = self.object_placer.parcel.owner_pool(now);
-                let retiring = self.preparation.retiring_cost_for_publish(pool);
-                let peak = Self::publication_peak_cost(world, &self.object_placer.samples, &job.entry);
-                if job.entry.scale != [1.; 3]
-                    || self.object_placer.max_li.is_some()
-                    || !retiring.zip(peak).is_some_and(|(cleanup, placement)| {
-                        maximum.saturating_sub(used) >= cleanup.saturating_add(placement).saturating_add(UNMEASURED_HEADROOM)
-                    })
-                {
+                let cache = self.preparation.cost_for_publish(world, id, pool);
+                let peak = Self::publication_peak_cost(world, &self.object_placer.samples, &job.entry).unwrap_or(UNMEASURED_HEADROOM);
+                if !cache.is_some_and(|samples| {
+                    maximum.saturating_sub(used)
+                        >= samples
+                            .saturating_add(reserve)
+                            .saturating_add(peak)
+                            .saturating_add(UNMEASURED_HEADROOM)
+                }) {
                     job.deadline = now + REPLY_TIMEOUT;
                     return job.waiting("verified cache cleanup or parcel headroom", now);
                 }
@@ -1465,7 +1893,9 @@ impl BuildTool {
             self.object_placer.parcel.leave_surface();
             let before = self.out.len();
             let lookup = Instant::now();
-            let copy = self.publication_copy(world, s, &self.object_placer, &job.entry, region);
+            let copy = (!self.prepare_waits_for_identity())
+                .then(|| self.publication_copy(world, s, &self.object_placer, &job.entry, region))
+                .flatten();
             let lookup_us = lookup.elapsed().as_micros();
             if let Some(previous) = self.draft_session.settling.back() {
                 // Revalidate the proposed successor against a fresh parcel
@@ -1560,6 +1990,28 @@ impl BuildTool {
                     PlacementBirth::Terrain
                 }
             };
+            let same_target = self.unresolved_draft_submission()
+                && self.draft_book.as_ref().is_some_and(|b| {
+                    b.entries().iter().any(|other| {
+                        other.status == DraftStatus::InFlight
+                            && !self.foreground_owns(other.id)
+                            && other.item == id
+                            && Vec3::from_array(other.position).distance(Vec3::from_array(job.entry.position)) <= 2. * COPY_CONTACT_RADIUS
+                    })
+                });
+            if same_target
+                || self.same_item_conflict(
+                    world,
+                    id,
+                    aim.contact - world.region_offset(region).unwrap(),
+                    copy.is_some(),
+                    false,
+                    now,
+                )
+            {
+                self.status = aurora_i18n::tr!("arrange-draft-uncertain").into();
+                return Step::Stop;
+            }
             let support_us = support.elapsed().as_micros();
             let prepare = Instant::now();
 
@@ -1585,6 +2037,7 @@ impl BuildTool {
                 local_contact.z - (high - low)
             });
             let journal_started = Instant::now();
+            let competing = self.unresolved_draft_submission();
             if let Err(e) = self
                 .draft_book
                 .as_mut()
@@ -1601,7 +2054,10 @@ impl BuildTool {
                 job.entry.id,
                 journal_started.elapsed().as_micros()
             );
-            self.object_placer.receipt.as_mut().unwrap().journaled_publication = true;
+            let receipt = self.object_placer.receipt.as_mut().unwrap();
+            receipt.publication_id = Some(job.entry.id);
+            receipt.guard_other_publications |= competing;
+            receipt.ambiguous_alerts |= self.preparation.mark_cache_alert_overlap() || competing;
             job.submitted = true;
             job.deadline = now + REPLY_TIMEOUT;
             return job.waiting("object identity", now);
@@ -1611,7 +2067,10 @@ impl BuildTool {
             self.status = aurora_i18n::tr!("arrange-draft-uncertain").into();
             return Step::Stop;
         };
-        if r.cancelled || r.disputed || p.retry_on_click.is_some() {
+        if r.cancelled
+            || r.disputed
+            || (p.retry_on_click.is_some() && (!job.background || r.root.is_some() || r.fresh_rez_refusal(world).is_some()))
+        {
             self.status = r
                 .fresh_rez_refusal(world)
                 .unwrap_or_else(|| aurora_i18n::tr!("arrange-draft-uncertain"))
@@ -1641,6 +2100,11 @@ impl BuildTool {
                 .and_then(|i| world.objects.get(i))
                 .and_then(|o| o.created_selected)
                 .map(|arrival| arrival.saturating_duration_since(r.sent_at));
+        }
+        if other_parcel {
+            // The UUID is already journaled. Do not switch the shared parcel
+            // selector away from a foreground send or apply a foreign reading.
+            return job.waiting("foreground parcel", now);
         }
         if r.confirmed_cost.is_some() {
             job.cost_at.get_or_insert(now);

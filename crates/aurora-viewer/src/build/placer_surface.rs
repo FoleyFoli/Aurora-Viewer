@@ -837,8 +837,12 @@ impl ParcelBudget {
         let cell = Cell::at(world, point)?;
         Some(self.report.as_ref()?.covers(cell))
     }
-    pub(super) fn sampled_since(&self, since: Instant, now: Instant) -> bool {
-        self.reading(now).is_some() && self.report.as_ref().is_some_and(|r| r.sampled >= since)
+    // A fresh checked report immediately preceded a successful temporary
+    // birth. Preparation owns its separate per-receipt LI reserve. Refresh in
+    // the background and expire reuse at the same deadline as publication.
+    pub(super) fn refresh_reserved_cache(&mut self) {
+        self.dirty = false;
+        self.reserved_refresh = true;
     }
 
     pub fn reading(&self, now: Instant) -> Option<(i32, i32)> {

@@ -1,6 +1,13 @@
-# Try Scene Builder 30
+# Try Scene Builder 31
 
-Run **Build Release.cmd**, launch `Viewer-30-Release\aurora-viewer.exe`, and check **About** for `scene-builder.30`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+Run **Build Release.cmd**, launch `Viewer-31-Release\aurora-viewer.exe`, and check **About** for `scene-builder.31`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+
+## Check Build 31
+
+1. Build Release, launch **Trace Scene Builder.cmd**, and open a cold pack with several distinguishable originals. On a parcel with ample free land impact (LI), check that several items can be waiting for the simulator at once. Record the first and last Ready times. Repeat with a different cold pack on a tight parcel and compare the peak simultaneous samples.
+2. While two pack items are waiting to be identified, publish several already prepared rocks. Watch for the grass or rocks already sampled to finish or resume, and verify that temporary samples are removed once. The history should associate each event with the correct item.
+3. With an unconfirmed marker and several independent local placements, use **Make Live**. Check that the eligible local placements become real exactly once, the unconfirmed marker remains available for review if still unresolved, and the final count agrees with the parcel. Repeat after reopening the regional draft.
+4. Compare a 300-object batch on the same parcel as Build 30. Keep the sources, poses, and sizes the same. Record click to first appearance, last appearance, and final confirmation. Capture the matching viewer log along with any item that still fails.
 
 ## Check Build 30
 
@@ -72,7 +79,7 @@ The viewer log records total Make Live time and the confirmed object count. To c
 
 ```powershell
 $env:RUST_LOG = 'info,aurora_viewer::build::object_placer::prepare=debug,aurora_viewer::build::object_placer::publish=debug,aurora_viewer::scene::arrange_preview=debug'
-& '.\Viewer-30-Release\aurora-viewer.exe'
+& '.\Viewer-31-Release\aurora-viewer.exe'
 ```
 
 ## Earlier Arrange behavior

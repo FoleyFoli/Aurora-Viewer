@@ -1,23 +1,23 @@
-# Aurora Scene Builder 30 for Windows x64
+# Aurora Scene Builder 31 for Windows x64
 
-Build 30 continues Scene Builder 29 on Aurora `455492caf`. Open **Build → Scene Builder** to use the tool. Regional drafts and asset packs keep their existing locations.
+Build 31 continues Scene Builder 30 on Aurora `455492caf`. Open **Build → Scene Builder** to use the tool. Regional drafts and asset packs keep their existing locations.
 
 ## Build and launch
 
-Extract the full ZIP to a short path such as `C:\Aurora\SceneBuilder30`. Leave `Aurora-Scene-Builder-30-Source.zip` and its adjacent SHA-256 file in place. From a Git checkout, the same launchers are in `tools\arrange-windows`.
+Extract the full ZIP to a short path such as `C:\Aurora\SceneBuilder31`. Leave `Aurora-Scene-Builder-31-Source.zip` and its adjacent SHA-256 file in place. From a Git checkout, the same launchers are in `tools\arrange-windows`.
 
 | What you want | Run | Then open |
 | --- | --- | --- |
-| Optimized viewer for normal use and timing comparisons | **Build Release.cmd** | `Viewer-30-Release\aurora-viewer.exe` |
+| Optimized viewer for normal use and timing comparisons | **Build Release.cmd** | `Viewer-31-Release\aurora-viewer.exe` |
 | Cache and Make Live timing logs | **Build Release.cmd** once | **Trace Scene Builder.cmd** |
 | Local development or the offline workshop | **Build.cmd** | **Run.cmd** or **Offline Demo.cmd** |
 | Focused regression tests during the build | `Build.cmd -Test` | See the transcript under `build-logs` |
 
-Use Windows x64, the Visual Studio C++ x64 build tools, a Windows SDK, Git, and Rust with rustup. Install CMake for the bundled OpenXR loader in Release. The first build downloads dependencies and selects Rust 1.100.0. A long Windows profile path can use a shorter writable intermediate directory, for example `Build.cmd -Release -WorkRoot D:\A30`.
+Use Windows x64, the Visual Studio C++ x64 build tools, a Windows SDK, Git, and Rust with rustup. Install CMake for the bundled OpenXR loader in Release. The first build downloads dependencies and selects Rust 1.100.0. A long Windows profile path can use a shorter writable intermediate directory, for example `Build.cmd -Release -WorkRoot D:\A31`.
 
-After compilation, the launcher packages the viewer and checks its version and x64 stack reserve. **About** ends in `scene-builder.30`, and the executable’s Windows file and product versions are `0.9.14.30`. The ZIP's source hash is checked with SHA-256. Each profile writes to its own Build 30 output folder.
+After compilation, the launcher packages the viewer and checks its version and x64 stack reserve. **About** ends in `scene-builder.31`, and the executable’s Windows file and product versions are `0.9.14.31`. The ZIP's source hash is checked with SHA-256. Each profile writes to its own Build 31 output folder.
 
-The included **TRY.md** covers undo, surface placement, draft clearing, brush input during publication and a timed 300-placement Make Live run. Compare optimized builds on the same parcel using the same objects. The viewer writes performance records to `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`. The build transcript records compilation.
+The included **TRY.md** covers caching on parcels with different land capacity, starting Make Live while a pack is loading, and publishing the remaining draft after an unconfirmed placement. Compare optimized builds on the same parcel using the same objects. The viewer writes performance records to `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`. The build transcript records compilation.
 
 ## Placement settings
 

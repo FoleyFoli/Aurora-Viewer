@@ -4,6 +4,32 @@
 use super::*;
 
 impl BuildTool {
+    /// A new CREATE_SELECTED root may be visible to several cache and Make
+    /// Live receipts before any one of them can prove its provenance.
+    pub(super) fn request_placement_properties(&mut self, world: &World, id: Uuid, key: ObjKey, now: Instant) {
+        const RETRY: Duration = Duration::from_secs(1);
+        const LIMIT: usize = 256;
+        if self
+            .placement_property_requests
+            .get(&id)
+            .is_some_and(|&(previous, sent)| previous == key && now.saturating_duration_since(sent) < RETRY)
+        {
+            return;
+        }
+        if self.placement_property_requests.len() >= LIMIT {
+            self.placement_property_requests
+                .retain(|_, (_, sent)| now.saturating_duration_since(*sent) < RETRY);
+            if self.placement_property_requests.len() >= LIMIT {
+                return;
+            }
+        }
+        let commands = self.prim_properties_query(world, key);
+        if !commands.is_empty() {
+            self.placement_property_requests.insert(id, (key, now));
+            self.out.extend(commands);
+        }
+    }
+
     pub(crate) fn prim_properties_query(&self, world: &World, key: ObjKey) -> Vec<NetCommand> {
         if !world
             .objects
@@ -33,6 +59,32 @@ impl BuildTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_builder_concurrent_receipts_share_property_requests_and_retry_missing_replies() {
+        let (world, mut tool, _) = super::super::selection_tests::seated_fixture(false);
+        let object = world.objects.iter().find(|(_, object)| object.key.local_id == 950).unwrap().1;
+        let now = Instant::now();
+        for i in 0..8 {
+            tool.request_placement_properties(&world, object.full_id, object.key, now + Duration::from_millis(i * 40));
+        }
+        assert_eq!(tool.out.len(), 2, "all receipts share one select/deselect pair");
+        tool.request_placement_properties(&world, object.full_id, object.key, now + Duration::from_secs(1));
+        assert_eq!(tool.out.len(), 4, "a lost property reply is queried again");
+        assert_eq!(tool.placement_property_requests.len(), 1);
+        tool.merge_properties(vec![ObjectProps {
+            object_id: object.full_id,
+            full: false,
+            ..Default::default()
+        }]);
+        assert_eq!(tool.placement_property_requests.len(), 1);
+        tool.merge_properties(vec![ObjectProps {
+            object_id: object.full_id,
+            full: true,
+            ..Default::default()
+        }]);
+        assert!(tool.placement_property_requests.is_empty());
+    }
 
     #[test]
     fn individual_property_reads_preserve_linkset_and_linked_edit_selection() {

@@ -60,6 +60,7 @@ fn same_dimensions(actual: Vec3, requested: Vec3) -> bool {
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const COPY_CONTACT_RADIUS: f32 = 0.05;
+const MAX_INVENTORY_CONTACT_RADIUS: f32 = 128.;
 const PROBE_INTERVAL: Duration = Duration::from_millis(160);
 
 /// Absolute local dimensions entered in Edit. Record their overall percentage at
@@ -432,7 +433,8 @@ struct Receipt {
     probed_properties: usize,
     baseline: i32,
     publication_reserve: Option<i32>,
-    journaled_publication: bool,
+    publication_id: Option<Uuid>,
+    guard_other_publications: bool,
     origin_parcel: i32,
     foreign_visual: bool,
     origin_pool: (RegionHandle, Uuid, i32),
@@ -465,6 +467,23 @@ struct Receipt {
 }
 
 impl Receipt {
+    fn birth_distance(&self, position: Vec3) -> f32 {
+        let mut contact = self.aim.contact;
+        if let Some([low, high]) = self.birth_column {
+            contact.z = position.z.clamp(low, high);
+        }
+        position.distance(contact)
+    }
+
+    fn possible_birth_position(&self, position: Vec3) -> bool {
+        let limit = if self.copy_birth.is_some() {
+            COPY_CONTACT_RADIUS
+        } else {
+            MAX_INVENTORY_CONTACT_RADIUS
+        };
+        self.birth_distance(position) <= limit
+    }
+
     fn fresh_rez_refusal<'a>(&self, world: &'a World) -> Option<&'a str> {
         if self.root.is_some() || self.disputed || self.ambiguous_alerts || !self.queried.is_empty() {
             return None;
@@ -2103,9 +2122,9 @@ impl BuildTool {
         self.send_placement_birth(world, s, aim, handle, now, birth, None);
     }
 
-    // Automatic cache sampling owns the single unresolved birth lane and may
-    // overlap only already-attributed samples. Parcel and permission gates below
-    // are shared by both callers.
+    // Each cache or publication request owns its receipt. Both schedulers
+    // check identity conflicts and outstanding LI before the shared parcel
+    // and inventory permission checks below.
     fn send_placement_birth(
         &mut self,
         world: &World,
@@ -2220,7 +2239,8 @@ impl BuildTool {
             copy_birth,
             baseline,
             publication_reserve,
-            journaled_publication: false,
+            publication_id: None,
+            guard_other_publications: self.unresolved_draft_submission(),
             origin_parcel,
             foreign_visual: false,
             origin_pool,
@@ -2243,7 +2263,8 @@ impl BuildTool {
             inventory_revision: world.inventory.items.revision(),
             alert_serial: world.recent_alerts.back().map_or(0, |(serial, _)| *serial),
             ambiguous_alerts: false,
-            require_item_id: copy_birth.is_none() && self.preparation.alias_needs_item_id(handle, id, rez.item.creator, &rez.item.name),
+            require_item_id: self.publication_requires_item_id(world, id, rez.item.creator, &rez.item.name)
+                || (copy_birth.is_none() && self.preparation.alias_needs_item_id(handle, id, rez.item.creator, &rez.item.name)),
             cache_cleanup_until: None,
         });
         rez.group = self.object_placer.parcel.rez_group(world, now, s.rez_under_land_group);
@@ -2642,16 +2663,16 @@ impl BuildTool {
         let new_birth = r.root.is_none()
             && !r.disputed
             && now < r.next_probe
-            && world.objects.touched().iter().any(|&index| {
-                world.objects.get(index).is_some_and(|o| {
-                    o.key.region == r.handle
-                        && o.parent_id == 0
-                        && !o.full_id.is_nil()
-                        && !o.is_client_preview()
-                        && o.created_selected.is_some_and(|stamp| stamp >= r.sent_at)
-                        && !r.old.contains(&o.full_id)
-                        && !r.queried.contains(&o.full_id)
-                })
+            && world.objects.selected_creations_since(r.sent_at).any(|(_, o)| {
+                o.key.region == r.handle
+                    && o.parent_id == 0
+                    && !o.full_id.is_nil()
+                    && !o.is_client_preview()
+                    && !r.old.contains(&o.full_id)
+                    && !r.queried.contains(&o.full_id)
+                    && world
+                        .region_offset(r.handle)
+                        .is_some_and(|off| r.possible_birth_position(o.position + off))
             });
         // Cleanup may need to run in the last frame before logout.
         let full_properties = if r.root.is_none() {
@@ -2683,7 +2704,7 @@ impl BuildTool {
         }
         // These copies are user-authorized permanent placements. A failure
         // leaves their durable row for reconciliation, never preview cleanup.
-        if r.journaled_publication && (r.cancelled || !world.regions.contains_key(&r.handle)) {
+        if r.publication_id.is_some() && (r.cancelled || !world.regions.contains_key(&r.handle)) {
             r.cancelled = true;
             self.object_placer.receipt = Some(r);
             return;
@@ -2852,7 +2873,20 @@ impl BuildTool {
     fn bind_preview(&mut self, world: &World, r: &mut Receipt, now: Instant) {
         let Some(off) = world.region_offset(r.handle) else { return };
         let mut matched = None;
-        for (idx, object) in world.objects.iter() {
+        // Revisit candidates with outstanding replies even when their slot or
+        // original announcement changes. A vanished unidentified UUID remains
+        // in queried and still prevents an ambiguous match.
+        let pending = r.queried.iter().filter_map(|id| {
+            let i = world.objects.index_of_uuid(id)?;
+            Some((i, world.objects.get(i)?))
+        });
+        let candidates: Vec<_> = world
+            .objects
+            .selected_creations_since(r.sent_at)
+            .filter(|(_, o)| !r.queried.contains(&o.full_id))
+            .chain(pending)
+            .collect();
+        for (idx, object) in candidates {
             let id = object.full_id;
             if object.key.region != r.handle || object.is_client_preview() || id.is_nil() || r.old.contains(&id) {
                 continue;
@@ -2865,21 +2899,14 @@ impl BuildTool {
             if !r.queried.contains(&id) && !object.created_selected.is_some_and(|at| at >= r.sent_at) {
                 continue;
             }
-            // ObjectDuplicate's offset is a fixed region-local translation.
-            // An update outside its exact destination can belong to a concurrent
-            // copy; requesting its properties would hold this receipt hostage.
-            if r.copy_birth.is_some() && !r.queried.contains(&id) && (object.position + off).distance(r.aim.contact) > COPY_CONTACT_RADIUS {
+            // An unrelated creation outside even the largest permitted birth
+            // envelope cannot compete, including while its properties are missing.
+            if !r.queried.contains(&id) && !r.possible_birth_position(object.position + off) {
                 continue;
             }
-            let first = r.queried.insert(id);
+            r.queried.insert(id);
             if !self.props.get(&id).is_some_and(|p| p.full) {
-                if first || now.saturating_duration_since(r.started) >= Duration::from_secs(1) {
-                    let requests = self.prim_properties_query(world, object.key);
-                    self.out.extend(requests);
-                    if !first {
-                        r.next_probe = now + Duration::from_secs(1);
-                    }
-                }
+                self.request_placement_properties(world, id, object.key, now);
                 continue;
             }
             let props = &self.props[&id];
@@ -2906,16 +2933,19 @@ impl BuildTool {
                 (object.position + off - b.center).length() + b.half.length()
             });
             let position = object.position + off;
-            let mut contact = r.aim.contact;
-            if let Some([low, high]) = r.birth_column {
-                contact.z = position.z.clamp(low, high);
+            let separation = r.birth_distance(position);
+            let matches_birth = r
+                .copy_birth
+                .map_or(separation <= reach.clamp(2., MAX_INVENTORY_CONTACT_RADIUS), |copy| {
+                    separation <= COPY_CONTACT_RADIUS
+                        && same_dimensions(object.scale, copy.size)
+                        && object.rotation.dot(copy.rotation).abs() >= 0.9999
+                });
+            if self.candidate_belongs_to_another_publication(r, world, id, object.position, reach) {
+                r.queried.remove(&id);
+                r.old.insert(id);
+                continue;
             }
-            let separation = position.distance(contact);
-            let matches_birth = r.copy_birth.map_or(separation <= reach.clamp(2., 128.), |copy| {
-                separation <= COPY_CONTACT_RADIUS
-                    && same_dimensions(object.scale, copy.size)
-                    && object.rotation.dot(copy.rotation).abs() >= 0.9999
-            });
             if matches_birth {
                 if matched.is_some() {
                     r.disputed = true;
@@ -3586,6 +3616,7 @@ mod tests {
         h.world.agent.position = h.point + Vec3::Z;
         let item = h.tool.object_placer.sources.current_item(&h.world).unwrap();
         let (sample, _) = wait_for_auto_sample(&mut h, &scene, item);
+        let warming_births = h.sends;
         let cursor = (300., 300.);
         let mods = Mods::default();
         h.tool.arrange_hover(&h.world, &settings, Some(&scene), cursor, mods, false);
@@ -3604,7 +3635,8 @@ mod tests {
         assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), 1);
         assert!(h.tool.preparing_previews());
         assert!(h.world.objects.index_of_uuid(&sample).is_some());
-        assert_eq!(h.sends, 1);
+        h.pump(None);
+        assert_eq!(h.sends, warming_births, "the local gestures must not send another rez");
     }
 
     #[test]
@@ -4545,6 +4577,40 @@ mod tests {
         }
         assert!(h.world.objects.index_of_uuid(&live).is_none());
         assert_eq!(h.deletes.len(), 2);
+    }
+
+    #[test]
+    fn scene_builder_an_unidentified_distant_creation_cannot_hold_a_nearby_inventory_birth() {
+        let mut h = Harness::new();
+        h.aim();
+        let rez = h
+            .tool
+            .out
+            .iter()
+            .find_map(|c| match c {
+                NetCommand::Build(BuildCmd::RezInventory(r)) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        let mut other = crate::demo::inventory_rez(rez);
+        other.full_id = Uuid::new_v4();
+        let unrelated = other.full_id;
+        other.local_id = 700_001;
+        other.position = h.point + Vec3::Z * 160.;
+        other.update_flags |= super::super::FLAGS_CREATE_SELECTED;
+        h.world.apply(NetEvent::ObjectUpdates {
+            handle: rez.handle,
+            objects: vec![other],
+        });
+        h.pump(None);
+        for _ in 0..5 {
+            h.tick(None);
+        }
+        let receipt = h.tool.object_placer.receipt.as_ref().unwrap();
+        assert!(receipt.root.is_some_and(|root| root != unrelated));
+        assert!(!receipt.queried.contains(&unrelated));
+        assert!(!h.tool.placement_property_requests.contains_key(&unrelated));
+        assert!(h.deletes.is_empty());
     }
 
     #[test]

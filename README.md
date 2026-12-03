@@ -4,9 +4,9 @@
 
 # Aurora Viewer
 
-**Scene Builder 29 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Scene Builder controls](docs/ARRANGE_INTERACTIONS.md)
+**Scene Builder 31 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Scene Builder controls](docs/ARRANGE_INTERACTIONS.md)
 
-Open **Build → Scene Builder** to place objects, draw lines, paint with a brush, or edit a regional draft. Build 30 adds tool-action undo, terrain-following guides, group surface placement and overlapping Make Live requests on Aurora `455492caf`. See the [Build 30 notes](docs/SCENE_BUILDER_30.md). To build the optimized viewer, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
+Open **Build → Scene Builder** to place objects, draw lines, paint with a brush, or edit a regional draft. Build 31 improves preview caching and lets independent placements continue when one Make Live request is unconfirmed on Aurora `455492caf`. See the [Build 31 notes](docs/SCENE_BUILDER_31.md). To build the optimized viewer, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
 
 **A modern Second Life viewer, written in Rust.**<br>
 A Vulkan renderer, a clean interface, and the Second Life you already know.

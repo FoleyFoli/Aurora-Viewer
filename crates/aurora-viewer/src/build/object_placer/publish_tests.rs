@@ -188,12 +188,14 @@ fn arrange_local_draft_no_rez_retry_after_lost_reply() {
     }
     assert!(!h.tool.draft_publishing());
     assert_eq!(h.tool.draft_book.as_ref().unwrap().entry(id).unwrap().status, DraftStatus::InFlight);
-    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().local, 1);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 1);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().local, 0);
+    let transforms = h.transforms.len();
     h.tool.publish_region_draft(&h.world);
     for _ in 0..20 {
         draft_frame(&mut h);
     }
-    assert_eq!((h.sends, h.transforms.len(), h.deletes.len()), (0, 0, 0));
+    assert_eq!((h.sends, h.transforms.len(), h.deletes.len()), (1, transforms, 0));
 }
 
 #[test]
@@ -559,14 +561,17 @@ fn arrange_local_duplicate_lost_reply_keeps_marker_and_never_resubmits_from_inve
     let summary = h.tool.draft_book.as_ref().unwrap().summary();
     assert_eq!(
         (lost, h.sends, summary.published, summary.in_flight, summary.local),
-        (1, 1, 1, 1, 1)
+        (1, 2, 2, 1, 0)
     );
+    // Allow the late observer to expire, then retire the old marker.
+    for _ in 0..250 {
+        draft_frame(&mut h);
+    }
     assert!(h.tool.clear_local_placements(&h.world));
     let book = h.tool.draft_book.as_mut().unwrap();
     let summary = book.summary();
-    assert_eq!((summary.published, summary.in_flight, summary.local), (1, 0, 0));
-    book.undo().unwrap();
-    assert_eq!(book.summary().local, 1);
+    assert_eq!((summary.published, summary.in_flight, summary.local), (2, 0, 0));
+    assert_eq!(book.summary().local, 0);
     assert!(h.deletes.is_empty());
 }
 
@@ -1673,4 +1678,153 @@ fn scene_builder_clear_dismisses_unconfirmed_entries_without_a_world_command() {
     assert_eq!(book.summary().local, 0);
     assert!(!h.tool.can_make_live(&h.world));
     assert_eq!((h.sends, h.duplicates, h.deletes.len()), (0, 0, 0));
+}
+
+#[test]
+fn scene_builder_old_unconfirmed_row_holds_only_its_conflicting_birth() {
+    use crate::build::local_draft::DraftStatus;
+    for known in [false, true] {
+        let mut h = Harness::new();
+        let ids = saved_entries(&mut h, 4);
+        let book = h.tool.draft_book.as_mut().unwrap();
+        let original = book.entry(ids[0]).unwrap().clone();
+        let mut coincident = book.entry(ids[2]).unwrap().clone();
+        coincident.position = original.position;
+        book.update(coincident).unwrap();
+        book.begin_publish_at(ids[0], original.position, None).unwrap();
+        let preserved_root = known.then(Uuid::new_v4);
+        if let Some(root) = preserved_root {
+            book.identify_publish(ids[0], root).unwrap();
+        }
+        // The blocked sibling is first, and the old Submit is included in this
+        // explicit request. Neither may be sent. Both independent rows finish.
+        h.tool.publish_local_entries(&h.world, &[ids[2], ids[0], ids[1], ids[3]]);
+        for _ in 0..180 {
+            draft_frame(&mut h);
+        }
+        let book = h.tool.draft_book.as_ref().unwrap();
+        assert_eq!(book.entry(ids[0]).unwrap().status, DraftStatus::InFlight);
+        assert_eq!(book.identified_root(ids[0]), preserved_root);
+        assert_eq!(book.entry(ids[2]).unwrap().status, DraftStatus::Local);
+        assert!(matches!(book.entry(ids[1]).unwrap().status, DraftStatus::Published(_)));
+        assert!(matches!(book.entry(ids[3]).unwrap().status, DraftStatus::Published(_)));
+        assert_eq!((h.sends + h.duplicates, h.deletes.len()), (2, 0));
+        assert!(!h.tool.draft_publishing());
+        assert_eq!(
+            h.tool.draft_session.notice,
+            aurora_i18n::tr!("build-placer-batch-review", confirmed = 2, unconfirmed = 0, local = 1)
+        );
+    }
+}
+
+#[test]
+fn scene_builder_late_inventory_birth_confirms_once_after_independent_rows_finish() {
+    use crate::build::local_draft::DraftStatus;
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 4);
+    h.tool.publish_local_entries(&h.world, &[ids[0], ids[1], ids[3]]);
+    let mut delayed = None;
+    let mut root = None;
+    for tick in 0..240 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
+        if root.is_none()
+            && let Some(i) = h
+                .tool
+                .out
+                .iter()
+                .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::RezInventory(_))))
+            && let NetCommand::Build(rez) = h.tool.out.remove(i)
+        {
+            let events = h.sim.reply(&h.world, &rez);
+            let NetEvent::ObjectUpdates { objects, .. } = &events[0] else {
+                panic!("missing inventory birth")
+            };
+            root = Some(objects[0].full_id);
+            delayed = Some(events);
+            h.sends += 1;
+        }
+        h.pump(None);
+        if tick == 180 {
+            let book = h.tool.draft_book.as_ref().unwrap();
+            assert_eq!(
+                book.summary().published,
+                2,
+                "both independent placements finish before the late update"
+            );
+            assert_eq!(book.entry(ids[0]).unwrap().status, DraftStatus::InFlight);
+            assert!(!h.tool.draft_publishing());
+            assert_eq!(h.tool.draft_session.review_count(book), 0);
+            assert!(
+                !h.tool.draft_session.can_review(book.entry(ids[0]).unwrap()),
+                "this receipt can still confirm"
+            );
+            assert!(h.tool.can_make_live(&h.world), "unsubmitted siblings remain available");
+            assert_eq!(
+                h.tool.publication_progress(&h.world).unwrap(),
+                aurora_i18n::tr!(
+                    "arrange-live-waiting-replies",
+                    count = 1,
+                    name = super::super::object_placer_source::label(&h.world.inventory, book.entry(ids[0]).unwrap().item)
+                )
+            );
+            for event in delayed.take().unwrap() {
+                h.world.apply(event);
+            }
+        }
+    }
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.entry(ids[0]).unwrap().status, DraftStatus::Published(root.unwrap()));
+    assert_eq!(book.summary().published, 3);
+    assert_eq!((h.sends + h.duplicates, h.deletes.len()), (3, 0));
+    assert!(h.tool.draft_session.notice.is_empty());
+}
+
+#[test]
+fn scene_builder_unconfirmed_inventory_charge_prevents_overbooking_the_parcel() {
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 2);
+    h.tool.draft_book.as_mut().unwrap().begin_publish(ids[0]).unwrap();
+    let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+    parcel.sim_max_prims = parcel.sim_total_prims + UNMEASURED_HEADROOM;
+    h.tool.publish_region_draft(&h.world);
+    for _ in 0..40 {
+        draft_frame(&mut h);
+    }
+    let summary = h.tool.draft_book.as_ref().unwrap().summary();
+    assert_eq!((summary.local, summary.in_flight, summary.published), (1, 1, 0));
+    assert_eq!((h.sends, h.duplicates), (0, 0));
+}
+
+#[test]
+fn scene_builder_removed_warm_sample_still_separates_distant_same_originals() {
+    use crate::build::local_draft::DraftStatus;
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 3);
+    let folder = std::env::temp_dir().join(format!("aurora-source-extent-{}", Uuid::new_v4()));
+    h.tool.load_object_measurements(&folder, h.world.agent_id, "fixture");
+    h.tool.object_info.bounds(
+        &h.world.inventory.items[&h.first],
+        Vec3::ONE,
+        Quat::IDENTITY,
+        Vec3::splat(-0.5),
+        Vec3::splat(0.5),
+        false,
+    );
+    assert!(!h.tool.object_placer.samples.contains_key(&h.first));
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let mut separated = book.entry(ids[2]).unwrap().clone();
+    separated.position[0] += 15.;
+    book.update(separated).unwrap();
+    book.begin_publish(ids[0]).unwrap();
+    h.tool.publish_local_entries(&h.world, &[ids[2]]);
+    for _ in 0..60 {
+        draft_frame(&mut h);
+    }
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.entry(ids[0]).unwrap().status, DraftStatus::InFlight);
+    assert!(matches!(book.entry(ids[2]).unwrap().status, DraftStatus::Published(_)));
+    assert_eq!(h.sends, 1);
+    assert!(crate::saves::wait(Duration::from_secs(5)));
+    let _ = std::fs::remove_dir_all(folder);
 }

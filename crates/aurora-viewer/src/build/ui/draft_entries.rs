@@ -174,13 +174,22 @@ fn relative_fields(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: 
 
 pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
     let Some(book) = tool.draft_book.as_mut() else { return };
-    let count = book.summary().in_flight;
+    let count = tool.draft_session.review_count(book);
     if count == 0 {
         return;
     }
-    ui.colored_label(p.amber, tr!("arrange-draft-review", count = count));
+    let review_hint = tr!("arrange-draft-review", count = count);
+    if book.summary().local > 0 {
+        ui.colored_label(
+            p.amber,
+            tr!("arrange-publish-other-entries", count = count, button = tr!("arrange-make-live")),
+        )
+        .on_hover_text(review_hint);
+    } else {
+        ui.colored_label(p.amber, review_hint);
+    }
     widgets::collapsing(ui, p, "arrange-unconfirmed", tr!("arrange-draft-find-uncertain"), false, |ui| {
-        let Some(entry) = book.entries().iter().find(|e| e.status == DraftStatus::InFlight).cloned() else {
+        let Some(entry) = book.entries().iter().find(|e| tool.draft_session.can_review(e)).cloned() else {
             return;
         };
         let key = egui::Id::unique(("arrange-uncertain", world.agent_id, world.main_region, entry.id));
@@ -188,7 +197,11 @@ pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
         ui.label(super::model::label(&world.inventory, entry.item));
         if let Some(result) = review(ui, p, book, &mut editor, world) {
             match result {
-                Ok(()) => tool.draft_session.notice.clear(),
+                Ok(()) => {
+                    tool.draft_session.notice.clear();
+                    ui.data_mut(|d| d.remove::<Editor>(key));
+                    return;
+                }
                 Err(error) => tool.draft_session.notice = tr!("arrange-draft-edit-error", error = error.to_string()),
             }
         }

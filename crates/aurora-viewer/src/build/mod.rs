@@ -1240,6 +1240,8 @@ pub struct BuildTool {
     pending_unlink: Option<PendingUnlink>,
     /// ObjectProperties of selected objects.
     pub props: HashMap<Uuid, ObjectProps>,
+    /// Candidate UUIDs awaiting full properties across all placement receipts.
+    placement_property_requests: HashMap<Uuid, (ObjKey, Instant)>,
     pub cam: Cam,
     /// Commands to send (drained by the app).
     pub out: Vec<NetCommand>,
@@ -1356,6 +1358,7 @@ impl Default for BuildTool {
             link_properties: HashSet::new(),
             pending_unlink: None,
             props: HashMap::new(),
+            placement_property_requests: HashMap::new(),
             cam: Cam::default(),
             out: Vec::new(),
             material_uploads: Default::default(),
@@ -2761,6 +2764,7 @@ impl BuildTool {
                 continue;
             }
             if p.full {
+                self.placement_property_requests.remove(&p.object_id);
                 self.link_properties.insert(p.object_id);
             }
             self.props.insert(p.object_id, p);

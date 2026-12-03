@@ -1,4 +1,5 @@
 # Aurora Viewer — task tracking
+- 🟡 Scene Builder 31 (fork, 2026-11-30). Parcel-aware preview caching, late replies and Make Live queue recovery. [Build notes and live checks](docs/SCENE_BUILDER_31.md).
 - 🟡 Scene Builder 30 (fork, 2026-11-30). Tool-action undo, one-click draft clearing, concurrent publication, late cache replies, and group surface placement. [Build notes and live checks](docs/SCENE_BUILDER_30.md).
 - 🟡 Scene Builder 29 (fork, 2026-11-30). Recover selected cache announcements, prepare independent sources, improve publication recovery, and fold placement settings. [Build notes and grid checks](docs/SCENE_BUILDER_29.md).
 - 🟡 Scene Builder 28 (fork, 2026-11-30). Restore object measurements across logins, retry incomplete previews automatically, and overlap measured Make Live placements. [Build notes and live checks](docs/SCENE_BUILDER_28.md).

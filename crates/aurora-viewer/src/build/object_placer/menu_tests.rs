@@ -67,27 +67,71 @@ fn arrange_empty_selection_click_arms_place_without_leaking_the_release_into_a_p
 }
 
 #[test]
-fn arrange_make_live_checks_outstanding_submissions_before_opening_or_auto_publishing() {
-    let (mut h, scene, settings) = draft_gesture_fixture();
+fn arrange_make_live_keeps_one_unconfirmed_row_and_queues_nine_locals_after_reopen() {
+    use crate::build::local_draft::{DraftBook, DraftStatus};
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 10);
+    let entries = h.tool.draft_book.as_ref().unwrap().entries().to_vec();
+    let active = h.world.main_region.unwrap();
+    let folder = std::env::temp_dir().join(format!("aurora-make-live-test-{}", Uuid::new_v4()));
+    let open = || DraftBook::open(&folder, "workshop", h.world.agent_id, active).unwrap();
+    let mut book = open();
+    book.add(entries).unwrap();
+    let contact = book.entry(ids[0]).unwrap().position;
+    book.begin_publish_at(ids[0], [contact[0], contact[1], contact[2] - 0.07], None)
+        .unwrap();
+    drop(book);
+    h.tool.draft_book = Some(open());
+    h.tool.draft_session.held = true;
     let ctx = egui::Context::default();
-    assert!(!h.tool.can_make_live(&h.world));
-    for at in [(280., 300.), (395., 300.)] {
-        h.tool.arrange_down(&h.world, &settings, &scene, at, Mods::default());
-        h.tool.arrange_up(&h.world, &settings, Some(&scene), at, Mods::default());
-    }
+    assert!(!h.tool.draft_publishing(), "reopening must never resend an old request");
     assert!(h.tool.can_make_live(&h.world));
-    let book = h.tool.draft_book.as_mut().unwrap();
-    let id = book.entries()[0].id;
-    book.begin_publish(id).unwrap();
-    assert_eq!(book.summary().local, 1);
+    h.tool.menu_make_live(&ctx, &h.world);
+    assert!(!h.tool.draft_publishing(), "manual mode waits for the normal confirmation");
     h.tool.set_finalize_after_edits(true);
-    assert!(!h.tool.can_make_live(&h.world));
+    assert!(!h.tool.draft_publishing(), "enabling auto-finalize applies to future edits");
     h.tool.menu_make_live(&ctx, &h.world);
+    assert!(!h.tool.can_make_live(&h.world), "the active queue owns the button");
+    assert!(ids[1..].iter().all(|id| h.tool.entry_queued_for_publish(*id)));
+    assert!(!h.tool.entry_queued_for_publish(ids[0]));
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.entry(ids[0]).unwrap().status, DraftStatus::InFlight);
+    assert!(h.tool.draft_session.can_review(book.entry(ids[0]).unwrap()));
+    assert_eq!(h.tool.draft_session.review_count(book), 1);
+    let next = book.entry(ids[1]).unwrap().item;
+    assert_eq!(
+        h.tool.publication_progress(&h.world).unwrap(),
+        aurora_i18n::tr!(
+            "arrange-live-queue-progress",
+            queued = 9,
+            outstanding = 0,
+            confirmed = 0,
+            phase = aurora_i18n::tr!("arrange-live-preflight"),
+            name = super::super::object_placer_source::label(&h.world.inventory, next)
+        )
+    );
+    assert_eq!(h.sends + h.duplicates, 0, "admission precedes parcel and receipt checks");
+    drop(h.tool.draft_book.take());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn arrange_auto_finalize_queues_only_fresh_edits_after_an_unconfirmed_submission() {
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 4);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    book.begin_publish(ids[0]).unwrap();
+    book.begin_publish(ids[1]).unwrap();
+    book.confirm_publish(ids[1], Uuid::new_v4()).unwrap();
+    h.tool.draft_session.held = true;
+    h.tool.finalize_local_edit(&h.world, &ids);
     assert!(!h.tool.draft_publishing());
-    h.tool.draft_book.as_mut().unwrap().confirm_publish(id, Uuid::new_v4()).unwrap();
-    assert!(h.tool.can_make_live(&h.world));
-    h.tool.menu_make_live(&ctx, &h.world);
-    assert!(h.tool.draft_publishing());
+    h.tool.set_finalize_after_edits(true);
+    h.tool.finalize_local_edit(&h.world, &[ids[0], ids[1], ids[2], ids[2]]);
+    assert!(h.tool.entry_queued_for_publish(ids[2]));
+    for id in [ids[0], ids[1], ids[3]] {
+        assert!(!h.tool.entry_queued_for_publish(id));
+    }
 }
 
 #[test]

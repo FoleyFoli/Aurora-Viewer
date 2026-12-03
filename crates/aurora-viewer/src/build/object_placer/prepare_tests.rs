@@ -134,7 +134,7 @@ fn scene_builder_cancels_all_identified_cache_roots() {
 }
 
 #[test]
-fn scene_builder_cold_cache_waits_for_confirmed_cost_before_overlapping() {
+fn scene_builder_distinct_cold_samples_reserve_li_while_cost_replies_are_delayed() {
     let (mut h, scene, _) = batch_fixture();
     h.world.agent.position = h.point + Vec3::Z;
     h.tool.use_memory_draft(&h.world);
@@ -154,7 +154,7 @@ fn scene_builder_cold_cache_waits_for_confirmed_cost_before_overlapping() {
         h.pump(None);
     }
     assert!(!delayed.is_empty());
-    assert_eq!(h.sends, 1, "unknown LI must keep the next temporary sample out of the world");
+    assert_eq!(h.sends, 2, "separate cold LI reservations do not wait for the cost service");
     h.tool.out.append(&mut delayed);
     h.pump(None);
     for _ in 0..16 {
@@ -365,6 +365,10 @@ fn arrange_cache_position_refusal_releases_queue_and_terrain_opt_in_retries_fail
     h.tool.use_memory_draft(&h.world);
     let selected = h.tool.object_placer.sources.current_item(&h.world).unwrap();
     let sibling = h.tool.object_placer.sources.next_asset(&h.world.inventory, true).unwrap();
+    // This fixture tests an attributable, untagged simulator refusal. Keep
+    // exactly one cold birth in flight so the alert can belong to it.
+    let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+    parcel.sim_max_prims = parcel.sim_total_prims + UNMEASURED_HEADROOM;
     let settings = BuildSettings::default();
     let alert = "Can't rez object: failed to calculate rez position.";
     h.world.apply(NetEvent::Alert { message: alert.into() });
@@ -434,9 +438,9 @@ fn arrange_cache_position_refusal_releases_queue_and_terrain_opt_in_retries_fail
 }
 
 #[test]
-fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cleanup() {
+fn arrange_cache_lost_reply_releases_other_items_and_late_birth_completes_the_original() {
     for late_birth in [false, true] {
-        let (mut h, scene, _) = batch_fixture();
+        let (mut h, mut scene, _) = batch_fixture();
         h.world.agent.position = h.point + Vec3::Z;
         h.tool.use_memory_draft(&h.world);
         let selected = h.tool.object_placer.sources.current_item(&h.world).unwrap();
@@ -446,7 +450,7 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
         let sent = h.now;
         let next = hold_cache_rez(&mut h, &scene, &settings);
         assert!(
-            h.now.duration_since(sent) < Duration::from_secs(8),
+            h.now.duration_since(sent) < Duration::from_secs(1),
             "cold sibling waited for both timeout windows"
         );
         assert!(matches!(&next, NetCommand::Build(BuildCmd::RezInventory(rez)) if rez.item.id == sibling));
@@ -463,29 +467,30 @@ fn arrange_cache_lost_reply_releases_other_items_and_late_birth_gets_verified_cl
         while h.now.duration_since(sent) < Duration::from_secs(18) {
             auto_preparation_frame(&mut h, &scene);
         }
-        assert_eq!(
-            h.tool.auto_preview_problem(selected),
-            Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
+        assert!(
+            h.tool.auto_preview_problem(selected).is_none(),
+            "a still-recoverable birth is not a failure"
         );
-        assert!(h.tool.placer_cleanup_pending(), "a late birth is still possible");
-        assert_ne!(h.tool.status, aurora_i18n::tr!("placer-retry-on-click"));
-        let name = &h.world.inventory.items[&selected].name;
+        assert!(h.tool.placer_cleanup_pending());
         assert!(
             h.tool
                 .preparation
                 .trace()
                 .iter()
-                .any(|(_, line)| line.contains(name) && line.contains(aurora_i18n::tr!("arrange-cache-birth-unconfirmed")))
+                .any(|(_, line)| line.contains(aurora_i18n::tr!("arrange-cache-late")))
         );
-        // Deliver the new sibling first. Its birth must not be claimed or
-        // deleted by the old receipt when the original update then appears.
+        // A late verified root supplies the missing appearance, then only its
+        // own UUID is removed. A permanently absent root never gets rez'd again.
         if late_birth {
             h.tool.out.push(delayed);
+            h.pump(None);
+            let _ = wait_for_auto_sample(&mut h, &scene, selected);
+            scene.install_test_arrange_template(selected);
         }
-        h.pump(None);
-        for _ in 0..16 {
+        for _ in 0..80 {
             auto_preparation_frame(&mut h, &scene);
         }
+        assert_eq!(h.tool.auto_preview_problem(selected).is_none(), late_birth);
         assert_eq!(h.deletes.len(), usize::from(late_birth));
         assert!(!h.deletes.contains(&sibling_local));
         assert_eq!(h.sends, 1 + usize::from(late_birth));
@@ -651,4 +656,180 @@ fn scene_builder_unconfirmed_original_stays_stopped_after_browsing_and_reopening
         h.tool.auto_preview_problem(h.first),
         Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed"))
     );
+}
+
+#[test]
+fn scene_builder_eight_delayed_cache_originals_share_parcel_capacity() {
+    for free in [UNMEASURED_HEADROOM, 8 * UNMEASURED_HEADROOM + 100] {
+        let (mut h, mut scene, _) = batch_fixture();
+        h.world.agent.position = h.point + Vec3::Z;
+        h.tool.use_memory_draft(&h.world);
+        let mut items = vec![h.first, h.second];
+        for slot in 2..8 {
+            let mut row = h.world.inventory.items[&h.first].clone();
+            row.id = Uuid::from_u128(600_000 + slot);
+            row.name = format!("Mossy rock variant {slot}");
+            items.push(row.id);
+            let mut link = row.clone();
+            link.id = Uuid::from_u128(700_000 + slot);
+            link.parent = h.source;
+            link.asset_type = 24;
+            link.asset_id = row.id;
+            h.world.inventory.add_items(vec![row, link]);
+        }
+        h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+        h.tool.object_placer.sources.apply_filter(items.clone());
+        let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
+        parcel.sim_max_prims = parcel.sim_total_prims + free;
+        let started = h.now;
+        let mut delayed = Vec::new();
+        let mut peak = 0;
+        let mut first_appearance = HashMap::new();
+        for _ in 0..1200 {
+            h.now += Duration::from_millis(100);
+            h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(&scene), h.now);
+            for command in std::mem::take(&mut h.tool.out) {
+                match &command {
+                    NetCommand::Build(BuildCmd::RezInventory(rez)) => {
+                        let slot = items.iter().position(|id| *id == rez.item.id).unwrap();
+                        delayed.push((h.now + Duration::from_secs(6 + (slot % 4) as u64), command));
+                    }
+                    _ => h.tool.out.push(command),
+                }
+            }
+            peak = peak.max(delayed.len());
+            for (due, command) in std::mem::take(&mut delayed) {
+                if due <= h.now {
+                    h.tool.out.push(command);
+                } else {
+                    delayed.push((due, command));
+                }
+            }
+            h.pump(None);
+            for (item, ..) in h.tool.prepare_samples() {
+                let identified = *first_appearance.entry(item).or_insert(h.now);
+                if h.now.duration_since(identified) >= Duration::from_millis(750) && !scene.has_arrange_template(item) {
+                    scene.install_test_arrange_template(item);
+                }
+            }
+            if h.deletes.len() == items.len() && !h.tool.preparing_previews() {
+                break;
+            }
+        }
+        let elapsed = h.now.duration_since(started).as_secs_f32();
+        eprintln!(
+            "cache simulator: originals={} free_li={free} peak_unidentified={peak} elapsed={elapsed:.1}s",
+            items.len()
+        );
+        assert_eq!((h.sends, first_appearance.len(), h.deletes.len()), (8, 8, 8));
+        assert!(
+            items
+                .iter()
+                .all(|item| scene.has_arrange_template(*item) && h.tool.auto_preview_problem(*item).is_none())
+        );
+        if free == UNMEASURED_HEADROOM {
+            assert_eq!(peak, 1);
+        } else {
+            assert_eq!(peak, 8);
+            assert!(elapsed < 13.);
+        }
+    }
+}
+
+#[test]
+fn scene_builder_make_live_preserves_two_delayed_warm_appearances() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    let ids = saved_entries(&mut h, 1);
+    let first = hold_cache_rez(&mut h, &scene, &Default::default());
+    let second = hold_cache_rez(&mut h, &scene, &Default::default());
+    h.tool.publish_local_entries(&h.world, &ids);
+    // Clicking back into the active source while publishing changes the picker
+    // revision, without changing the identity of either already-sent sample.
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    // In the field trace the roots were positively identified just after the
+    // queue changed. Both appearances must stay available until capture finishes.
+    for _ in 0..72 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        h.tool.advance_draft_publish(&h.world, &Default::default(), Some(&scene), h.now);
+        h.pump(None);
+    }
+    h.tool.out.extend([second, first]);
+    h.pump(None);
+    let mut identified = HashMap::new();
+    for _ in 0..200 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        h.tool.advance_draft_publish(&h.world, &Default::default(), Some(&scene), h.now);
+        h.pump(None);
+        for (item, ..) in h.tool.prepare_samples() {
+            let at = *identified.entry(item).or_insert(h.now);
+            if h.now.duration_since(at) >= Duration::from_millis(900) && !scene.has_arrange_template(item) {
+                scene.install_test_arrange_template(item);
+            }
+        }
+        if h.deletes.len() == 2 && h.tool.draft_book.as_ref().unwrap().summary().published == 1 {
+            break;
+        }
+    }
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 1);
+    assert_eq!((identified.len(), h.deletes.len(), h.sends + h.duplicates), (2, 2, 3));
+    for item in [h.first, h.second] {
+        assert!(scene.has_arrange_template(item));
+        assert!(h.tool.auto_preview_problem(item).is_none());
+    }
+}
+
+#[test]
+fn scene_builder_silent_grass_allows_independent_rock_publication_with_hidden_item_ids() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    let ids = saved_entries(&mut h, 1);
+    for (id, name) in [(h.first, "Mossy rock"), (h.second, "Short grass")] {
+        let mut row = h.world.inventory.items[&id].clone();
+        // DemoSim's inventory-rezzed copies report this creator in full properties.
+        row.creator = crate::demo::DEMO_LOUP;
+        row.name = name.into();
+        h.world.inventory.add_items(vec![row]);
+    }
+    h.tool.object_placer.sources.select(&h.world.inventory, h.second);
+    let grass = hold_cache_rez(&mut h, &scene, &Default::default());
+    assert!(matches!(&grass, NetCommand::Build(BuildCmd::RezInventory(r)) if r.item.id == h.second));
+    h.tool.publish_local_entries(&h.world, &ids);
+    let started = h.now;
+    for _ in 0..40 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        h.tool.advance_draft_publish(&h.world, &Default::default(), Some(&scene), h.now);
+        h.pump(Some(Uuid::nil()));
+        if h.tool.draft_book.as_ref().unwrap().summary().published == 1 {
+            break;
+        }
+    }
+    assert_eq!(h.sends, 1, "the independent row should dispatch before the grass replies");
+    assert_eq!(
+        h.tool.draft_book.as_ref().unwrap().summary().published,
+        1,
+        "the independent root must complete through the verified hidden-ID fallback"
+    );
+    assert!(h.deletes.is_empty());
+    assert!(h.now.duration_since(started) < REPLY_TIMEOUT);
+    assert!(h.tool.prepare_waits_for_identity());
+    h.tool.out.push(grass);
+    h.pump(Some(Uuid::nil()));
+    for _ in 0..50 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        h.pump(Some(Uuid::nil()));
+        if h.tool.prepare_samples().any(|(item, ..)| item == h.second) {
+            scene.install_test_arrange_template(h.second);
+        }
+        if !h.deletes.is_empty() {
+            break;
+        }
+    }
+    assert_eq!((h.sends, h.deletes.len()), (2, 1));
+    assert!(scene.has_arrange_template(h.second));
+    assert!(h.tool.auto_preview_problem(h.second).is_none());
 }

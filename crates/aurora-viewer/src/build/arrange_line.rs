@@ -1313,8 +1313,6 @@ impl BuildTool {
                 return;
             }
             if !self.local_mode
-                && !self.unresolved_draft_submission()
-                && !self.preparing_previews()
                 && let Some(line) = self.arrange_line.as_ref().and_then(|d| d.saved.as_ref())
             {
                 let members = line.members.clone();
