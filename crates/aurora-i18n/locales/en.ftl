@@ -17419,3 +17419,11 @@ arrange-object-measurement = Last measured { $li } LI at { $x } × { $y } × { $
 
 arrange-object-options = Object options
 arrange-placement = Placement
+
+arrange-source-pool-li = Asset pool · { $count } assets · { $li } LI
+arrange-source-pool-li-partial = Asset pool · { $count } assets · { $li } known LI · { $unknown } unmeasured
+
+arrange-selection-li-unknown = Selection LI unknown
+arrange-selection-li-partial = Selection LI ≈ { $known } + { $unknown } unknown
+arrange-selection-li-complete = Selection LI { $known }
+arrange-selection-li-estimate = Estimated selection LI { $known }

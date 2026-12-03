@@ -838,7 +838,6 @@ mod tests {
         let mut manager = ParticleManager::default();
         let data = ps::PartSysData {
             crc: 1,
-            cached_creation_at: None,
             max_age: 0.3,
             burst_rate: 0.1,
             burst_part_count: 2,

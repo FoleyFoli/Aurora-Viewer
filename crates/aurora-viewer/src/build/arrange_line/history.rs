@@ -25,6 +25,7 @@ pub(in crate::build) struct LineEdit {
     snap_lines: bool,
     snap_right_angle: bool,
     source: Option<(Uuid, Uuid, bool)>,
+    source_rows: std::sync::Arc<[Uuid]>,
 }
 
 impl BuildTool {
@@ -57,6 +58,7 @@ impl BuildTool {
             selection_gizmo: self.arrange_selecting().then(|| self.draft_gizmo_mode()),
             snap_lines: d.snap_lines,
             snap_right_angle: d.snap_right_angle,
+            source_rows: src.shared_pool(),
             source: src
                 .selected
                 .zip(src.current_item(world))
@@ -72,16 +74,14 @@ impl BuildTool {
         {
             return;
         }
-        if let Some((row, item, inline)) = edit.source {
-            if object_placer_source::object(&world.inventory, item) != Some(item) {
-                return;
-            }
-            let src = &mut self.object_placer.sources;
-            if src.selected != Some(row) || src.current_item(world) != Some(item) {
-                src.restore_line_offer(&world.inventory, row, item, inline);
-            }
+        if edit
+            .source
+            .is_some_and(|(_, item, _)| object_placer_source::object(&world.inventory, item) != Some(item))
+        {
+            return;
         }
         if self.arrange_line.is_none() {
+            self.restore_line_edit_source(world, edit);
             self.arrange_ready(world);
             self.leave_arrange_select();
             if edit.existing {
@@ -93,6 +93,7 @@ impl BuildTool {
         if let Some(id) = edit.id {
             self.select_saved_line(world, id);
         }
+        self.restore_line_edit_source(world, edit);
         let Some(d) = &mut self.arrange_line else { return };
         if edit.id.is_none() {
             d.saved = None;
@@ -140,5 +141,14 @@ impl BuildTool {
         }
         self.clear_draft_aims();
         self.mark_line_dirty();
+    }
+
+    fn restore_line_edit_source(&mut self, world: &World, edit: &LineEdit) {
+        if let Some((row, item, inline)) = edit.source {
+            let src = &mut self.object_placer.sources;
+            if src.selected != Some(row) || src.current_item(world) != Some(item) || src.inline_pool() != edit.source_rows.as_ref() {
+                src.restore_scene_offer(&world.inventory, row, item, inline, &edit.source_rows);
+            }
+        }
     }
 }

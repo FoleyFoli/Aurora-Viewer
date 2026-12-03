@@ -388,3 +388,70 @@ fn arrange_first_pin_snaps_before_selection_and_an_offset_member_still_opens_for
     assert!(h.tool.active_line_id().is_none() && h.tool.selected_draft_ids().is_empty());
     assert!(h.tool.out.is_empty());
 }
+
+#[test]
+fn scene_builder_line_offset_freezes_the_guide_and_writes_one_undoable_edit() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, h.first);
+    h.tool.begin_new_line(&h.world);
+    for point in [(270., 300.), (410., 300.)] {
+        click_line_guide(&mut h, &scene, &settings, point);
+    }
+    let id = last_saved_line(&h.tool);
+    h.tool.select_saved_line(&h.world, id);
+    let original = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    h.tool.begin_adjustment_history(&h.world);
+    assert!(h.tool.begin_line_adjustment(&h.world, PlacementAdjustment::Offset));
+    h.tool.line_adjust_by(0., -2.);
+    assert!(!h.tool.line_adjustment_moved());
+    h.tool.line_adjust_by(0., -48.);
+    h.tool.line_refresh(&h.world, &scene);
+    h.tool.finish_line_spacing(&h.world);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&original));
+    h.tool.line_adjust_by(0., -50.);
+    h.tool.finish_line_adjustment(&h.world, &scene, false);
+    h.tool.finish_adjustment_history(&h.world, false);
+    let adjusted = h.tool.draft_book.as_ref().unwrap().line(id).unwrap().clone();
+    assert_eq!(adjusted.height, original.height + 1.);
+    assert_eq!(adjusted.anchors, original.anchors);
+    assert_eq!(adjusted.members, original.members);
+    assert_eq!(adjusted.spacing, original.spacing);
+    h.tool.scene_history_shortcut(&h.world, false);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&original));
+    h.tool.scene_history_shortcut(&h.world, true);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&adjusted));
+    assert!(h.tool.begin_line_adjustment(&h.world, PlacementAdjustment::Rotation));
+    h.tool.line_adjust_by(90., 0.);
+    h.tool.finish_line_adjustment(&h.world, &scene, true);
+    assert_eq!(h.tool.arrange_line.as_ref().unwrap().yaw_deg, adjusted.yaw_deg);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id), Some(&adjusted));
+}
+
+#[test]
+fn scene_builder_saved_line_reopens_its_multi_selection_and_reads_older_recipes() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    let rows = [h.first, h.second];
+    let src = &mut h.tool.object_placer.sources;
+    src.restore_inline_pool(&h.world.inventory, &rows, h.second);
+    src.random = true;
+    src.refresh(&mut h.world.inventory);
+    src.apply_filter(rows.to_vec());
+    h.tool.begin_new_line(&h.world);
+    for point in [(270., 300.), (410., 300.)] {
+        click_line_guide(&mut h, &scene, &settings, point);
+    }
+    let id = last_saved_line(&h.tool);
+    let saved = h.tool.draft_book.as_ref().unwrap().line(id).unwrap();
+    assert_eq!(saved.source_rows, rows);
+    let mut legacy = serde_json::to_value(saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("source_rows");
+    let previous: crate::build::local_draft::SavedLine = serde_json::from_value(legacy).unwrap();
+    assert!(previous.source_rows.is_empty());
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, h.first);
+    h.tool.select_saved_line(&h.world, id);
+    assert_eq!(h.tool.object_placer.sources.inline_pool(), rows.as_slice());
+    assert_eq!(h.tool.object_placer.sources.selected, Some(h.second));
+    assert!(h.tool.object_placer.sources.random);
+}

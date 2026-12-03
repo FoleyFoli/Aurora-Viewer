@@ -545,6 +545,9 @@ impl BuildTool {
     }
 
     pub(in crate::build) fn line_hover(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel) {
+        if self.line_adjusting() {
+            return;
+        }
         // The very first hover after New, Undo or a saved segment must snap to
         // exactly the same curves that its press will use.
         if self.arrange_line.as_ref().is_some_and(|d| {

@@ -18,6 +18,7 @@ use glam::{Quat, Vec3};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+mod adjust;
 mod history;
 mod interaction;
 pub(in crate::build) use history::LineEdit;
@@ -113,6 +114,7 @@ pub(crate) struct Draft {
     dirty: bool,
     inputs: Option<super::object_placer::LayoutInputs>,
     pressed: Option<LinePress>,
+    adjustment: Option<adjust::LineAdjustment>,
     surfaces: GroupSurfaces,
     excluded: HashSet<usize>,
     region: Option<u64>,
@@ -432,6 +434,7 @@ impl BuildTool {
             guide_terrain_revision: None,
             stops: Vec::new(),
             pressed: None,
+            adjustment: None,
         });
         self.status.clear();
         if let Some(id) = saved {
@@ -504,18 +507,21 @@ impl BuildTool {
             let keep_offer = picked.is_none()
                 && !d.replace_slots
                 && d.source_controls == SourceControls::read(p)
-                && d.saved.as_ref().is_some_and(|prior| prior.id == id && prior.source == source);
+                && d.saved
+                    .as_ref()
+                    .is_some_and(|prior| prior.id == id && prior.source == source && prior.source_rows == line.source_rows);
             if !keep_offer {
                 let item = picked.or_else(|| source.map(|s| s.item)).unwrap_or(line.slots[0].item);
                 p.sources.random = source.is_some_and(|s| s.random);
                 p.sources.include_subpacks = source.is_some_and(|s| s.include_subpacks);
                 p.max_li = source.and_then(|s| s.max_li);
                 p.allow_unmeasured = source.is_none_or(|s| s.allow_unmeasured);
-                p.sources.restore_line_offer(
+                p.sources.restore_scene_offer(
                     &world.inventory,
                     source.map_or(item, |s| s.row),
                     item,
                     source.is_some_and(|s| s.inline_source),
+                    &line.source_rows,
                 );
             }
             p.follow_slope = line.follow_slope;
@@ -571,6 +577,7 @@ impl BuildTool {
             d.opened_line = Some(line.clone());
         }
         d.saved = Some(line.clone());
+        d.adjustment = None;
         d.dirty = false;
         d.limit_hit = false;
         d.save_on_refresh = false;
@@ -659,13 +666,14 @@ impl BuildTool {
 
     pub(crate) fn finish_line_spacing(&mut self, world: &World) {
         if self.arrange_line.as_ref().is_some_and(|d| {
-            d.saved.as_ref().is_some_and(|line| {
-                line.transform.unwrap_or_default() != d.transform
-                    || line.spacing != d.spacing
-                    || line.yaw_deg != d.yaw_deg
-                    || line.lateral != d.lateral
-                    || line.height != d.height
-            })
+            d.adjustment.is_none()
+                && d.saved.as_ref().is_some_and(|line| {
+                    line.transform.unwrap_or_default() != d.transform
+                        || line.spacing != d.spacing
+                        || line.yaw_deg != d.yaw_deg
+                        || line.lateral != d.lateral
+                        || line.height != d.height
+                })
         }) {
             self.save_current_line(world);
         }
@@ -1187,6 +1195,11 @@ impl BuildTool {
             id: old.map_or_else(Uuid::new_v4, |line| line.id),
             number: old.map_or_else(|| book.next_line_number(), |line| line.number),
             source: recipe,
+            source_rows: if let Some(saved) = old.filter(|_| !d.replace_slots) {
+                saved.source_rows.clone()
+            } else {
+                self.object_placer.sources.inline_pool().to_vec()
+            },
             transform: (old.is_none() || old.is_some_and(|s| s.transform.is_some()) || d.transform != LayoutTransform::default())
                 .then_some(d.transform),
             anchors: d.points.iter().map(|p| (*p - off).to_array()).collect(),

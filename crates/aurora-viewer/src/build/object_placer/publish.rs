@@ -16,6 +16,10 @@ const DONOR_ITEMS: usize = 256;
 // simulator destinations can share this bounded window, including before their
 // UUIDs are returned. A slow receipt can settle independently.
 const MAX_SETTLING: usize = 5;
+// Limit both work per decision and the number of times later arrivals can
+// pass the same pending row. An existing reservation always owns its successor.
+const PUBLISH_LOOKAHEAD: usize = 16;
+const MAX_FRONT_BYPASSES: usize = 4;
 // A slow receipt gets its own lane. Other entries can use the foreground once
 // their source, birth footprint and remaining parcel capacity are independent.
 const YIELD_RECEIPT_AFTER: Duration = Duration::from_secs(3);
@@ -32,6 +36,8 @@ pub(in crate::build) struct DraftSession {
     pub(in crate::build) notice: String,
     pub(in crate::build) finalize_after_edits: bool,
     pending: VecDeque<Uuid>,
+    bypassed_front: Option<(Uuid, usize)>,
+    missed_overlap: Option<(Uuid, Uuid, Instant)>,
     active: Option<Publication>,
     // Foreground reservations in submission order.
     settling: VecDeque<Publication>,
@@ -180,6 +186,28 @@ impl DraftSession {
             .filter(|id| book.entry(*id).is_some_and(|entry| entry.status == DraftStatus::InFlight))
             .count();
         submitted.saturating_sub(watched)
+    }
+
+    fn lookahead(&self) -> usize {
+        if self
+            .bypassed_front
+            .is_some_and(|(id, count)| self.pending.front() == Some(&id) && count >= MAX_FRONT_BYPASSES)
+        {
+            1
+        } else {
+            PUBLISH_LOOKAHEAD
+        }
+    }
+
+    fn promote_pending(&mut self, index: usize) {
+        if index == 0 {
+            return;
+        }
+        let head = self.pending[0];
+        let passed = self.bypassed_front.filter(|(id, _)| *id == head).map_or(0, |(_, n)| n);
+        let id = self.pending.remove(index).unwrap();
+        self.pending.push_front(id);
+        self.bypassed_front = Some((head, passed + 1));
     }
 
     fn record_dispatch(&mut self, duplicate: bool) {
@@ -573,6 +601,7 @@ impl BuildTool {
         if idle && !self.draft_session.pending.is_empty() {
             self.draft_session.queue_block = None;
             self.draft_session.measuring = None;
+            self.draft_session.bypassed_front = None;
             self.draft_session.batch_started = Some(Instant::now());
             self.draft_session.batch_finished = 0;
             self.draft_session.batch_duplicate_sends = 0;
@@ -1080,17 +1109,13 @@ impl BuildTool {
             }
             // A cache request without an identity can compete with one stock
             // row, yet other rows in this click already have separate provenance.
-            if self.preparing_previews() && self.draft_session.settling.is_empty() {
-                let pool = self.object_placer.parcel.display_parcel().map(|(_, pool)| pool);
-                let book = self.draft_book.as_ref().unwrap();
-                if let Some(index) = self.draft_session.pending.iter().position(|id| {
-                    book.entry(*id)
-                        .is_some_and(|e| self.preparation.cost_for_publish(world, e.item, pool).is_some())
-                }) && index > 0
-                    && let Some(id) = self.draft_session.pending.remove(index)
-                {
-                    self.draft_session.pending.push_front(id);
-                }
+            if self.preparing_previews()
+                && self.draft_session.settling.is_empty()
+                && let Some(index) = self.cache_compatible_publication(world, now)
+                && index > 0
+                && let Some(id) = self.draft_session.pending.remove(index)
+            {
+                self.draft_session.pending.push_front(id);
             }
             let blocker = if self
                 .draft_session
@@ -1133,6 +1158,13 @@ impl BuildTool {
             }
             if blocker.is_some() {
                 return;
+            }
+            if !self.preparing_previews()
+                && self.draft_session.settling.is_empty()
+                && self.draft_session.measuring.is_none()
+                && (self.draft_session.batch_finished > 0 || !self.draft_session.late.is_empty())
+            {
+                self.choose_serial_publication(world, s, scene, now);
             }
             let Some(&id) = self.draft_session.pending.front() else { return };
             self.object_placer.sync_inventory(world);
@@ -1210,7 +1242,7 @@ impl BuildTool {
         match self.advance_publication(world, s, scene, now, &mut job, self.draft_session.settling.is_empty()) {
             Step::Wait if self.can_park_receipt(&job, now) => self.park_receipt(job, now),
             Step::Wait => {
-                if self.reserve_publication_for_overlap(world, &job, now) {
+                if self.reserve_publication_for_overlap(world, s, &job, now) {
                     job.reserved_next = self.draft_session.pending.front().copied();
                     self.draft_session.settling.push_back(job);
                 } else {
@@ -1452,7 +1484,118 @@ impl BuildTool {
         i32::try_from(original.max(target)).ok()
     }
 
-    fn reserve_publication_for_overlap(&mut self, world: &World, job: &Publication, now: Instant) -> bool {
+    fn cache_compatible_publication(&self, world: &World, now: Instant) -> Option<usize> {
+        let book = self.draft_book.as_ref()?;
+        let parcel = &self.object_placer.parcel;
+        let pool = parcel.display_parcel().map(|(_, pool)| pool);
+        let offset = world.region_offset(world.main_region?)?;
+        let free = parcel.admission(now).map(|(used, limit)| {
+            limit
+                .saturating_sub(used)
+                .saturating_sub(self.unresolved_publication_cost(world, pool))
+        });
+        let mut first_compatible = None;
+        for (index, id) in self.draft_session.pending.iter().enumerate() {
+            let Some(entry) = book.entry(*id).filter(|e| e.status == DraftStatus::Local) else {
+                // Let the regular dequeue path discard stale entries.
+                if index == 0 {
+                    return Some(index);
+                }
+                continue;
+            };
+            let Some(cache_cost) = self.preparation.cost_for_publish(world, entry.item, pool) else {
+                continue;
+            };
+            first_compatible.get_or_insert(index);
+            if entry.scale != [1.; 3] && self.object_placer.draft_scale_class(world, entry.item) == PlacementScale::Waiting {
+                continue;
+            }
+            // A ready cache-compatible item can still require more LI than is
+            // available until the temporary root disappears. Give a smaller
+            // ready placement its turn. Dispatch reads the budget again.
+            let peak = Self::publication_peak_cost(world, &self.object_placer.samples, entry).unwrap_or(UNMEASURED_HEADROOM);
+            if parcel.contains(world, offset + Vec3::from_array(entry.position), now) == Some(false)
+                || free.is_some_and(|room| room < cache_cost.saturating_add(peak).saturating_add(UNMEASURED_HEADROOM))
+            {
+                continue;
+            }
+            return Some(index);
+        }
+        // Let the ordinary preflight request fresh parcel information or
+        // wait for cleanup if none of the candidates can run immediately.
+        first_compatible
+    }
+
+    fn choose_serial_publication(&mut self, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) {
+        let session = &self.draft_session;
+        if session.pending.len() < 2 || session.lookahead() == 1 {
+            return;
+        }
+        let (Some(book), Some(region)) = (self.draft_book.as_ref(), world.main_region) else {
+            return;
+        };
+        let Some(head) = book.entry(session.pending[0]).filter(|e| e.status == DraftStatus::Local) else {
+            return;
+        };
+        let Some(offset) = world.region_offset(region) else { return };
+        if self
+            .object_placer
+            .parcel
+            .contains(world, offset + Vec3::from_array(head.position), now)
+            != Some(true)
+        {
+            return;
+        }
+        // This choice is only a scheduling hint. Avoid validating every
+        // member of several linksets just to count unmet demand. The
+        // reservation and dispatch paths still validate the actual donor.
+        let has_donor = |item| session.duplicate_seeds.get(&item).is_some_and(|seeds| !seeds.is_empty());
+        let head_has_donor = has_donor(head.item);
+        let pending = || session.pending.iter().take(session.lookahead()).filter_map(|id| book.entry(*id));
+        let mut demand = HashMap::<Uuid, usize>::new();
+        for entry in pending().filter(|e| e.status == DraftStatus::Local) {
+            *demand.entry(entry.item).or_default() += 1;
+        }
+        // A delayed first rez is still being observed. Prefer another item
+        // while it can become a donor, retaining the ordinary recovery path
+        // if no independent work can run.
+        let in_progress = |item| session.late.iter().any(|job| job.entry.item == item);
+        let rank = |e: &DraftEntry| {
+            if in_progress(e.item) {
+                0
+            } else {
+                demand.get(&e.item).copied().unwrap_or(0)
+            }
+        };
+        // With no foreground reservation this is an opportunity to create
+        // one missing donor. Singletons keep their place behind a ready copy.
+        let mut best = (0, if head_has_donor { 1 } else { rank(head) });
+        for (index, id) in session.pending.iter().take(session.lookahead()).enumerate().skip(1) {
+            let Some(e) = book.entry(*id).filter(|e| e.status == DraftStatus::Local) else {
+                continue;
+            };
+            let score = rank(e);
+            if score <= best.1
+                || has_donor(e.item)
+                || (e.scale != [1.; 3] && self.object_placer.draft_scale_class(world, e.item) != PlacementScale::Ready)
+                || self
+                    .object_placer
+                    .parcel
+                    .contains(world, offset + Vec3::from_array(e.position), now)
+                    != Some(true)
+                || crate::app::inventory_drag::placer_cargo(world, e.item).is_none()
+                || self
+                    .publication_surface(world, s, scene, offset + Vec3::from_array(e.position))
+                    .is_none()
+            {
+                continue;
+            }
+            best = (index, score);
+        }
+        self.draft_session.promote_pending(best.0);
+    }
+
+    fn reserve_publication_for_overlap(&mut self, world: &World, s: &BuildSettings, job: &Publication, now: Instant) -> bool {
         if self.draft_session.settling.len() >= MAX_SETTLING
             || self.draft_session.held
             || self.preparing_previews()
@@ -1460,17 +1603,14 @@ impl BuildTool {
         {
             return false;
         }
-        let Some(next) = self
-            .draft_session
-            .pending
-            .front()
-            .and_then(|id| self.draft_book.as_ref()?.entry(*id))
-        else {
+        let Some(&head) = self.draft_session.pending.front() else {
             return false;
         };
-        let Some(next_cost) = Self::publication_peak_cost(world, &self.object_placer.samples, next) else {
+        if self.draft_session.missed_overlap.is_some_and(|(source, first, at)| {
+            source == job.entry.id && first == head && now.saturating_duration_since(at) < Duration::from_millis(100)
+        }) {
             return false;
-        };
+        }
         let Some(r) = job.stage.receipt.as_ref() else { return false };
         if !job.copy_dispatched && r.asset.is_nil() && r.confirmed_cost.is_none() {
             return false;
@@ -1483,7 +1623,7 @@ impl BuildTool {
             return false;
         };
         let Some(off) = world.region_offset(r.handle) else { return false };
-        let budget = &mut self.object_placer.parcel;
+        let budget = &self.object_placer.parcel;
         let Some((used, limit)) = budget.admission(now) else { return false };
         let minimum = used.max(r.baseline.saturating_add(cost));
         let ready = if let Some(o) = Self::preview_index(world, r).and_then(|i| world.objects.get(i)) {
@@ -1503,23 +1643,77 @@ impl BuildTool {
             // Unlike inventory RezObject, ObjectDuplicate has a fixed destination
             // and known birth dimensions. Only disjoint, verified duplicates may
             // be outstanding together. Recheck the next donor before dispatch.
-            r.root.is_none()
-                && job.copy_dispatched
-                && r.publication_reserve.is_some()
-                && budget.fresh_for_publication(now)
-                && self.draft_session.duplicate_seeds.contains_key(&next.item)
-                && Vec3::from_array(job.entry.position).distance(Vec3::from_array(next.position)) > 2. * super::COPY_CONTACT_RADIUS
+            r.root.is_none() && job.copy_dispatched && r.publication_reserve.is_some() && budget.fresh_for_publication(now)
         };
         if !ready
             || r.disputed
             || r.cancelled
             || budget.parcel_id(now) != Some(r.origin_parcel)
             || budget.owner_pool(now) != Some(r.origin_pool)
-            || budget.contains(world, off + Vec3::from_array(next.position), now) != Some(true)
-            || limit.saturating_sub(minimum) < next_cost.saturating_add(UNMEASURED_HEADROOM)
         {
             return false;
         }
+        let Some(book) = &self.draft_book else { return false };
+        let mut inventory = None;
+        let mut duplicate = None;
+        for (index, id) in self.draft_session.pending.iter().take(self.draft_session.lookahead()).enumerate() {
+            let Some(next) = book.entry(*id).filter(|e| e.status == DraftStatus::Local) else {
+                continue;
+            };
+            let Some(next_cost) = Self::publication_peak_cost(world, &self.object_placer.samples, next) else {
+                continue;
+            };
+            let target = Vec3::from_array(next.position);
+            if limit.saturating_sub(minimum) < next_cost.saturating_add(UNMEASURED_HEADROOM)
+                || budget.contains(world, off + target, now) != Some(true)
+                || book
+                    .line_for_member(*id)
+                    .and_then(|l| l.source.as_ref())
+                    .map_or(self.object_placer.max_li, |s| s.max_li)
+                    .is_some()
+            {
+                continue;
+            }
+            let jobs = || std::iter::once(job).chain(self.draft_session.settling.iter());
+            // A known UUID permits distinct placements to settle together.
+            // Unidentified copies must be disjoint from *every* such birth.
+            if jobs().any(|other| {
+                other.stage.receipt.as_ref().is_none_or(|r| {
+                    r.root.is_none()
+                        && (!other.copy_dispatched
+                            || Vec3::from_array(other.entry.position).distance(target) <= 2. * super::COPY_CONTACT_RADIUS)
+                })
+            }) {
+                continue;
+            }
+            if self.publication_copy(world, s, &self.object_placer, next, r.handle).is_some() {
+                duplicate = Some((index, next_cost));
+                break;
+            }
+            // An independent measured inventory birth is admissible only
+            // after earlier foreground roots are known. A pending donor for
+            // this item should finish before another inventory rez is sent.
+            if inventory.is_none()
+                && jobs().all(|other| other.entry.item != next.item && other.stage.receipt.as_ref().is_some_and(|r| r.root.is_some()))
+                && !self.draft_session.late.iter().any(|other| other.entry.item == next.item)
+                && self
+                    .object_placer
+                    .samples
+                    .get(&next.item)
+                    .is_some_and(|sample| !sample.asset.is_nil())
+            {
+                inventory = Some((index, next_cost));
+            }
+        }
+        let Some((index, next_cost)) = duplicate.or(inventory) else {
+            // A busy scene can render hundreds of frames while a receipt is
+            // outstanding. Avoid repeating failed donor/linkset scans each frame.
+            self.draft_session.missed_overlap = Some((job.entry.id, head, now));
+            return false;
+        };
+        self.draft_session.missed_overlap = None;
+        self.draft_session.promote_pending(index);
+        let budget = &mut self.object_placer.parcel;
         if !job
             .size_at
             .is_some_and(|at| budget.observed_publication(r.origin_pool, r.origin_parcel, minimum, at, now))
@@ -2169,5 +2363,28 @@ impl BuildTool {
         }
         self.keep_placer_copy_after_observation(world, aim, now, job.size_at);
         Step::Finished(root_id)
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn scene_builder_make_live_bounds_bypasses_of_the_same_pending_row() {
+        let mut session = DraftSession::default();
+        let head = Uuid::new_v4();
+        session.pending.push_back(head);
+        for _ in 0..MAX_FRONT_BYPASSES {
+            let newcomer = Uuid::new_v4();
+            session.pending.push_back(newcomer);
+            assert!(session.lookahead() > 1);
+            session.promote_pending(1);
+            assert_eq!(session.pending.pop_front(), Some(newcomer));
+        }
+        assert_eq!(session.lookahead(), 1);
+        assert_eq!(session.pending.pop_front(), Some(head));
+        session.pending.push_back(Uuid::new_v4());
+        assert_eq!(session.lookahead(), PUBLISH_LOOKAHEAD);
     }
 }

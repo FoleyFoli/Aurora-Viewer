@@ -17216,3 +17216,11 @@ arrange-object-measurement = 前回の測定値は { $x } × { $y } × { $z } m 
 
 arrange-object-options = オブジェクトのオプション
 arrange-placement = 配置
+
+arrange-selection-li-unknown = 選択範囲の土地負荷は不明
+arrange-selection-li-partial = 選択範囲の土地負荷 約 { $known } ＋ 未確認 { $unknown } 件
+arrange-selection-li-complete = 選択範囲の土地負荷 { $known }
+arrange-selection-li-estimate = 選択範囲の推定土地負荷 { $known }
+
+arrange-source-pool-li = アセットプール · { $count } 点 · { $li } LI
+arrange-source-pool-li-partial = アセットプール · { $count } 点 · 測定済み { $li } LI · 未測定 { $unknown } 点

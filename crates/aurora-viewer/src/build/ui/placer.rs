@@ -421,6 +421,7 @@ fn panel_contents(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &
     filter_offers(tool);
     if tool.local_mode {
         inline_objects(ui, p, tool, &mut world.inventory, Some(env.scene));
+        arrange_source::selection_info(ui, tool, world);
     }
     // Keep parcel feedback visible while the longer list of controls scrolls.
     let height = parcel_footer_height(ui);
@@ -433,9 +434,6 @@ fn panel_contents(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_max_width(width);
-            if tool.local_mode {
-                arrange_source::selection_info(ui, tool, world);
-            }
             show(ui, p, tool, world, settings, env);
         });
     let engine = &tool.object_placer;
@@ -592,6 +590,15 @@ fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mu
             bar.center().y,
             egui::Stroke::new(2., p.ink.gamma_multiply(0.5)),
         );
+    }
+    if !s.inline_pool().is_empty() {
+        let (count, li, unknown) = state.pool_summary(inv, s, cache.info);
+        let summary = if unknown == 0 {
+            tr!("arrange-source-pool-li", count = count, li = li).to_string()
+        } else {
+            tr!("arrange-source-pool-li-partial", count = count, li = li, unknown = unknown).to_string()
+        };
+        ui.small(summary);
     }
     let mut cycle = None;
     ui.horizontal(|ui| {
@@ -752,11 +759,13 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
         tr!("arrange-object-options"),
         &mut settings.arrange_object_options_open,
     ) {
-        if tool.local_mode {
-            widgets::checkbox(ui, p, &mut settings.arrange_cache_on_surface, tr!("arrange-cache-terrain"))
-                .on_hover_text(tr!("arrange-cache-terrain-tip"));
-        }
-        object_options(ui, p, tool, world);
+        section_body(ui, |ui| {
+            if tool.local_mode {
+                widgets::checkbox(ui, p, &mut settings.arrange_cache_on_surface, tr!("arrange-cache-terrain"))
+                    .on_hover_text(tr!("arrange-cache-terrain-tip"));
+            }
+            object_options(ui, p, tool, world);
+        });
     }
     if tool.arrange_line.is_some() {
         // A journal change can freeze or retire the editor between frames.
@@ -795,13 +804,15 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
             &mut settings.arrange_placement_open,
         )
     {
-        if line {
-            arrange_layout::placement(ui, p, tool);
-        } else if brush {
-            super::arrange_brush::placement(ui, p, tool);
-        } else {
-            place_options(ui, p, tool);
-        }
+        section_body(ui, |ui| {
+            if line {
+                arrange_layout::placement(ui, p, tool);
+            } else if brush {
+                super::arrange_brush::placement(ui, p, tool);
+            } else {
+                place_options(ui, p, tool);
+            }
+        });
     }
     if brush && !batch {
         super::arrange_brush::settings(ui, tool);
@@ -840,7 +851,9 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
         current_item.and_then(|id| tool.object_placer.prepare_offset(id))
     };
     if show_transforms {
-        transform_controls(ui, p, tool, world, current_item, offset, scale);
+        section_body(ui, |ui| {
+            transform_controls(ui, p, tool, world, current_item, offset, scale);
+        });
     }
     if tool.arrange_line.is_some() {
         arrange_layout::line_panel(ui, p, tool, world, env.scene);
@@ -879,7 +892,17 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     }
 }
 
-/// Keep the full control width available for the three dimension fields when expanded.
+fn section_body(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    // The title begins 21 points inside the header. Keep the entire body,
+    // including nested panels and full-width sliders, inside the right edge.
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 28,
+            ..Default::default()
+        })
+        .show(ui, contents);
+}
+
 fn section_header(ui: &mut egui::Ui, p: &Palette, key: &str, title: &str, open: &mut bool) -> bool {
     let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(22.));
     let (_, rect) = ui.allocate_space(size);
@@ -912,10 +935,12 @@ fn section_header(ui: &mut egui::Ui, p: &Palette, key: &str, title: &str, open: 
 fn object_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
     let engine = &mut tool.object_placer;
     let s = &mut engine.sources;
-    let scope = s.pack_scope(&world.inventory);
-    ui.add_enabled_ui(scope.is_some(), |ui| widgets::checkbox(ui, p, &mut s.random, tr!("placer-random")));
+    let pool = s.has_pool(&world.inventory);
+    let has_folders =
+        s.pack_scope(&world.inventory).is_some() || s.inline_pool().iter().any(|row| world.inventory.folders.contains_key(row));
+    ui.add_enabled_ui(pool, |ui| widgets::checkbox(ui, p, &mut s.random, tr!("placer-random")));
     ui.indent("placer-subpacks", |ui| {
-        ui.add_enabled_ui(scope.is_some() && s.random, |ui| {
+        ui.add_enabled_ui(has_folders && s.random, |ui| {
             widgets::checkbox(ui, p, &mut s.include_subpacks, tr!("placer-assets-from-subfolders"))
         });
     });

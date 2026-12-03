@@ -464,7 +464,11 @@ impl BuildTool {
             return;
         }
         if self.arrange_line.is_some() {
-            self.line_down(world, s, scene, cursor);
+            // Back-out and modified selection have already had their turn.
+            // A scale chord on an unmodifiable source must never pin a point.
+            if !mods.ctrl && !mods.shift {
+                self.line_down(world, s, scene, cursor);
+            }
             return;
         }
         if self.draft_inventory_input() && (self.local_mode || !self.placement_group.active()) {

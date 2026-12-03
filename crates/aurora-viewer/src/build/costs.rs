@@ -48,6 +48,8 @@ pub struct Costs {
     /// Roots the last requests were made for, and when.
     asked: Vec<Uuid>,
     asked_at: Option<Instant>,
+    arrange_roots: Vec<Uuid>,
+    arrange_asked_at: Option<Instant>,
     parcel_seq: i32,
     /// Roots the hover tips asked the cost of (once each).
     hover_asked: std::collections::HashSet<Uuid>,
@@ -91,6 +93,87 @@ impl BuildTool {
             total += self.costs.objects.get(&o.full_id)?.linked_set;
         }
         Some(total)
+    }
+
+    /// Scene Builder holds a separate world selection. Refresh its linkset
+    /// costs in batches without fetching physics, weights or parcel data.
+    pub(in crate::build) fn refresh_arrange_costs(&mut self, world: &World, now: Instant) {
+        let roots = self.placement_group.roots();
+        if roots.is_empty() || world.rlva_drops_picks() || world.rlva.has("showinv") {
+            self.costs.arrange_roots.clear();
+            return;
+        }
+        let delay = if self.costs.arrange_roots == roots {
+            REFRESH
+        } else {
+            Duration::from_millis(250)
+        };
+        if self
+            .costs
+            .arrange_asked_at
+            .is_some_and(|t| now.saturating_duration_since(t) < delay)
+        {
+            return;
+        }
+        self.costs.arrange_roots.clear();
+        self.costs.arrange_roots.extend_from_slice(roots);
+        self.costs.arrange_asked_at = Some(now);
+        let mut regions: HashMap<RegionHandle, Vec<Uuid>> = HashMap::new();
+        for id in roots {
+            if let Some(root) = world.objects.index_of_uuid(id).and_then(|idx| world.objects.get(idx))
+                && root.parent_id == 0
+            {
+                regions.entry(root.key.region).or_default().push(*id);
+            }
+        }
+        for (region, ids) in regions {
+            for batch in ids.chunks(128) {
+                self.ask_costs(region, batch.to_vec());
+            }
+        }
+    }
+
+    /// Distinct draft placements (including each member of a selected line)
+    /// count separately even when they reference the same inventory original.
+    pub(in crate::build) fn arrange_selection_li(&self, world: &World, local: &[Uuid]) -> (u64, usize) {
+        let mut total = 0.0_f64;
+        let mut unknown = 0;
+        for id in self.placement_group.roots() {
+            if let Some(cost) = self
+                .costs
+                .objects
+                .get(id)
+                .map(|c| c.linked_set)
+                .filter(|c| c.is_finite() && *c > 0.)
+            {
+                total += f64::from(cost);
+            } else {
+                unknown += 1;
+            }
+        }
+        for id in local {
+            let estimate = self.draft_book.as_ref().and_then(|book| book.entry(*id)).and_then(|e| {
+                let scale = glam::Vec3::from(e.scale);
+                let measured = world
+                    .inventory
+                    .items
+                    .get(&e.item)
+                    .and_then(|row| self.object_info.get(row))
+                    .and_then(|info| info.measured_cost(glam::Vec3::from(info.authored_size) * scale));
+                measured.map(f64::from).or_else(|| {
+                    self.object_placer
+                        .saved_scale_estimate(world, e.item, scale)
+                        .or(e.estimated_li)
+                        .map(f64::from)
+                })
+            });
+            if let Some(cost) = estimate {
+                total += cost;
+            } else {
+                unknown += 1;
+            }
+        }
+        (total.round() as u64, unknown)
     }
 
     /// Land impact of a hovered object for the hover tips' card: known, or
@@ -195,7 +278,10 @@ impl BuildTool {
             CapPurpose::ObjectCost(ids) => {
                 let Ok(v) = result else { return };
                 for id in ids {
-                    if !self.object_placer.accepts_cost_reply(id, tag) || !self.draft_accepts_cost(id, tag) || !self.prepare_accepts_cost(id, tag) {
+                    if !self.object_placer.accepts_cost_reply(id, tag)
+                        || !self.draft_accepts_cost(id, tag)
+                        || !self.prepare_accepts_cost(id, tag)
+                    {
                         continue;
                     }
                     let c = &v[id.to_string().as_str()];
@@ -306,5 +392,42 @@ mod tests {
         };
         assert_eq!(capacity_of(&p, 0), (15000, 14951));
         assert_eq!(capacity_of(&p, 7031), (7031, 6982));
+    }
+}
+
+#[cfg(test)]
+mod arrange_tests {
+    use super::*;
+    use crate::build::local_draft::DraftEntry;
+    use crate::ui::context::flags::{OBJECT_MOVE, OBJECT_YOU_OWNER};
+
+    #[test]
+    fn scene_builder_selection_li_batches_live_roots_and_combines_world_and_draft_costs() {
+        let (mut world, _, a, b) = crate::scene::picking::tests::scene_with_two_objects();
+        let mut tool = BuildTool::default();
+        tool.use_memory_draft(&world);
+        for (idx, extend) in [(a, false), (b, true)] {
+            world.objects.get_mut(idx).unwrap().update_flags = OBJECT_YOU_OWNER | OBJECT_MOVE;
+            assert!(tool.placement_group.select(&world, Some(idx), extend));
+        }
+        let entry = DraftEntry::new(Uuid::new_v4(), [0.; 3], [0., 0., 0., 1.], [1.; 3], Some(3));
+        let local = [entry.id];
+        tool.draft_book.as_mut().unwrap().add(vec![entry]).unwrap();
+        assert_eq!(tool.arrange_selection_li(&world, &local), (3, 2));
+
+        let now = Instant::now();
+        tool.refresh_arrange_costs(&world, now);
+        tool.refresh_arrange_costs(&world, now + Duration::from_millis(30));
+        let requests = tool
+            .out
+            .iter()
+            .filter(|cmd| matches!(cmd, aurora_net::NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost"));
+        assert_eq!(requests.count(), 1);
+        for idx in [a, b] {
+            let id = world.objects.get(idx).unwrap().full_id;
+            tool.costs.objects.insert(id, ObjectCost { linked_set: 1.4 });
+        }
+        assert_eq!(tool.arrange_selection_li(&world, &local), (6, 0));
+        assert_eq!(tool.arrange_selection_li(&world, &[]), (3, 0));
     }
 }

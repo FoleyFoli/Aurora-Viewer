@@ -833,3 +833,31 @@ fn scene_builder_silent_grass_allows_independent_rock_publication_with_hidden_it
     assert!(scene.has_arrange_template(h.second));
     assert!(h.tool.auto_preview_problem(h.second).is_none());
 }
+
+#[test]
+fn scene_builder_new_source_during_make_live_warms_with_idle_world_selection() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    let ids = saved_entries(&mut h, 1);
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.publish_local_entries(&h.world, &ids);
+    assert!(h.tool.draft_publishing());
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, h.source);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    h.tool.object_placer.sources.apply_filter(vec![h.first, h.second]);
+    h.tool.placement_group.enabled = true;
+    for _ in 0..200 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_preparation(&h.world, &Default::default(), Some(&scene), h.now);
+        h.tool.advance_draft_publish(&h.world, &Default::default(), Some(&scene), h.now);
+        h.pump(None);
+        if h.tool.prepare_samples().any(|(id, ..)| id == h.second) {
+            scene.install_test_arrange_template(h.second);
+            break;
+        }
+    }
+    assert!(
+        scene.has_arrange_template(h.second),
+        "new pack must warm without clearing the selection"
+    );
+}

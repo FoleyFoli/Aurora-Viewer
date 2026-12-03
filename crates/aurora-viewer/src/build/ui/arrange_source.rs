@@ -92,8 +92,12 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
 
 pub(super) fn selection_info(ui: &mut egui::Ui, tool: &mut BuildTool, world: &World) {
     tool.arrange_selection_summary(world);
+    tool.refresh_arrange_costs(world, std::time::Instant::now());
     let roots = tool.placement_group.roots();
-    let count = roots.len() + tool.selected_draft_ids().len();
+    let mut local = tool.selected_draft_ids();
+    local.sort_unstable();
+    local.dedup();
+    let count = roots.len() + local.len();
     if count == 0 {
         return;
     }
@@ -104,7 +108,17 @@ pub(super) fn selection_info(ui: &mut egui::Ui, tool: &mut BuildTool, world: &Wo
         .filter(|name| !name.is_empty())
         .map(|name| tr!("arrange-selection-line", name = name))
         .unwrap_or_else(|| tr!("inspect-selected-count", count = count));
-    single_line(ui, &caption, false, 20.);
+    let (known, unknown) = tool.arrange_selection_li(world, &local);
+    let impact = if unknown == count {
+        tr!("arrange-selection-li-unknown").to_owned()
+    } else if unknown > 0 {
+        tr!("arrange-selection-li-partial", known = known, unknown = unknown)
+    } else if local.is_empty() {
+        tr!("arrange-selection-li-complete", known = known)
+    } else {
+        tr!("arrange-selection-li-estimate", known = known)
+    };
+    single_line(ui, &format!("{impact}  ·  {caption}"), false, 20.);
 }
 
 pub(super) fn selection_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {

@@ -17424,3 +17424,11 @@ arrange-object-measurement = Dernière mesure : { $li } LI à { $x } × { $y } �
 
 arrange-object-options = Options de l’objet
 arrange-placement = Placement
+
+arrange-selection-li-unknown = Impact de la sélection inconnu
+arrange-selection-li-partial = Impact de la sélection ≈ { $known } + { $unknown } inconnus
+arrange-selection-li-complete = Impact de la sélection { $known }
+arrange-selection-li-estimate = Impact estimé de la sélection { $known }
+
+arrange-source-pool-li = Sélection · { $count } objets · { $li } LI
+arrange-source-pool-li-partial = Sélection · { $count } objets · { $li } LI connus · { $unknown } non mesurés

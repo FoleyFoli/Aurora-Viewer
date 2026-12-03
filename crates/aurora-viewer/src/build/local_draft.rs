@@ -100,6 +100,9 @@ pub(crate) struct SavedLine {
     pub number: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LineSource>,
+    /// Explicit tree rows whose union supplied the line. A singleton uses the original source recipe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_rows: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<super::object_placer::LayoutTransform>,
     pub anchors: Vec<[f32; 3]>, // relative to the journal's region
@@ -669,6 +672,7 @@ impl DraftBook {
                             && self.line(line.id).is_some_and(|old| {
                                 old.number == line.number
                                     && old.source == line.source
+                                    && old.source_rows == line.source_rows
                                     && old.members == line.members
                                     && self.line_editable(old)
                                     && line.members.iter().all(|id| ids.contains(id))
@@ -1205,6 +1209,7 @@ mod tests {
             id: Uuid::new_v4(),
             number,
             source: None,
+            source_rows: Vec::new(),
             anchors: vec![[1., 2., 3.], [4., 5., 6.]],
             spacing: 1.,
             mode: LineMode::Legacy,

@@ -217,6 +217,10 @@ pub(crate) struct PlacerSources {
     pub(super) summary_root: Option<Uuid>,
     pub(super) properties_requested: Option<(Uuid, Instant)>,
     pub(crate) selected: Option<Uuid>,
+    // Additional explicit rows form one source pool. The focused row remains
+    // in selected for single-row commands and existing source/navigation APIs.
+    inline_rows: std::sync::Arc<[Uuid]>,
+    range_anchor: Option<Uuid>,
     pub(crate) random: bool,
     pub(crate) include_subpacks: bool,
     pub(crate) picker: Option<Picker>,
@@ -298,6 +302,8 @@ impl PlacerSources {
         self.manual_revision = self.manual_revision.wrapping_add(1);
         self.explicit_revision = self.manual_revision;
         self.selected = None;
+        self.inline_rows = Default::default();
+        self.range_anchor = None;
         self.offered = None;
         self.cache = None;
         self.candidates.clear();
@@ -456,7 +462,7 @@ impl PlacerSources {
     /// Choosing an object pins that object. Choosing a folder uses its eligible descendants
     /// according to the active nested-folder and LI rules, also for ordinary inventory folders.
     pub(crate) fn select_inline(&mut self, inv: &Inventory, id: Uuid) {
-        if self.inline_source && self.selected == Some(id) && self.picker.is_none() {
+        if self.inline_rows.is_empty() && self.inline_source && self.selected == Some(id) && self.picker.is_none() {
             // Reselecting a failed preview retries the sample without changing a random line’s recipe.
             self.manual_revision = self.manual_revision.wrapping_add(1);
             self.sample = Default::default();
@@ -465,16 +471,153 @@ impl PlacerSources {
         self.set_source(inv, id, true, true);
     }
 
-    pub(in crate::build) fn eligible_inline_row(&self, inv: &Inventory, row: Uuid) -> bool {
-        let Some(scope) = self.selected.filter(|id| inv.folders.contains_key(id)) else {
-            return false;
+    pub(in crate::build) fn inline_pool(&self) -> &[Uuid] {
+        &self.inline_rows
+    }
+
+    pub(in crate::build) fn shared_pool(&self) -> std::sync::Arc<[Uuid]> {
+        self.inline_rows.clone()
+    }
+
+    pub(in crate::build) fn has_pool(&self, inv: &Inventory) -> bool {
+        !self.inline_rows.is_empty() || self.pack_scope(inv).is_some()
+    }
+
+    pub(in crate::build) fn row_selected(&self, row: Uuid) -> bool {
+        self.selected == Some(row) || self.inline_rows.contains(&row)
+    }
+
+    pub(in crate::build) fn restore_pool_member(&mut self, inv: &Inventory, item: Uuid) {
+        if !self.inline_rows.is_empty() && object(inv, item) == Some(item) {
+            self.offered = Some(item);
+            self.explicit_offer = true;
+        }
+    }
+
+    pub(in crate::build) fn restore_inline_pool(&mut self, inv: &Inventory, rows: &[Uuid], focus: Uuid) {
+        let mut unique = HashSet::new();
+        let rows: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|row| unique.insert(*row) && (self.valid_inline_row(inv, *row) || self.missing_pool_item(inv, *row).is_some()))
+            .collect();
+        let focus = if rows.contains(&focus) {
+            Some(focus)
+        } else {
+            rows.first().copied()
         };
+        let Some(focus) = focus else {
+            self.clear_source();
+            return;
+        };
+        let resolved = self.valid_inline_row(inv, focus);
+        if resolved {
+            self.set_source(inv, focus, true, true);
+        } else {
+            // A saved line can be reopened before the inventory has fetched
+            // its individual aliases. Retain exact row IDs pending readback.
+            self.clear_source();
+            self.selected = Some(focus);
+            self.inline_source = true;
+            self.range_anchor = Some(focus);
+            self.close_picker();
+        }
+        if rows.len() > 1 || !resolved {
+            self.inline_rows = rows.into();
+            self.standalone = false;
+            self.seen.clear();
+            self.offered = object(inv, focus);
+            // For a union, every member passes the same LI filter as a folder.
+            self.explicit_offer = false;
+            self.cache = None;
+        }
+    }
+
+    fn missing_pool_item(&self, inv: &Inventory, row: Uuid) -> Option<Uuid> {
+        if row.is_nil() || self.browser.hidden(inv, row) || inv.folders.contains_key(&row) {
+            return None;
+        }
+        if !inv.items.contains_key(&row) {
+            return (!inv.broken(&row) && !inv.read_exhausted(&row)).then_some(row);
+        }
+        unresolved_object_link(inv, row)
+    }
+
+    fn valid_inline_row(&self, inv: &Inventory, row: Uuid) -> bool {
+        if self.browser.hidden(inv, row) {
+            return false;
+        }
+        if inv.folders.contains_key(&row) {
+            return selectable_folder(inv, row) && folder_within(inv, row, inv.root);
+        }
+        inv.items
+            .get(&row)
+            .and_then(|it| inv.folders.get(&it.parent))
+            .is_some_and(|p| p.state != FetchState::Fetched || p.items.contains(&row))
+            && object(inv, row).is_some()
+    }
+
+    /// Shift ranges follow the expanded / search-filtered rows, including
+    /// offscreen rows. Ctrl+Shift adds that range to the existing selection.
+    pub(in crate::build) fn select_inline_rows(&mut self, inv: &Inventory, id: Uuid, visible: &[Uuid], toggle: bool, range: bool) {
+        if !self.valid_inline_row(inv, id) {
+            return;
+        }
+        if !toggle && !range {
+            self.select_inline(inv, id);
+            self.range_anchor = Some(id);
+            return;
+        }
+        let mut rows = if !toggle {
+            Vec::new()
+        } else if self.inline_rows.is_empty() {
+            self.selected.into_iter().collect()
+        } else {
+            self.inline_rows.to_vec()
+        };
+        let anchor = self.range_anchor.or(self.selected).filter(|r| visible.contains(r)).unwrap_or(id);
+        if range {
+            if let (Some(a), Some(b)) = (visible.iter().position(|r| *r == anchor), visible.iter().position(|r| *r == id)) {
+                rows.extend(
+                    visible[a.min(b)..=a.max(b)]
+                        .iter()
+                        .copied()
+                        .filter(|row| self.valid_inline_row(inv, *row)),
+                );
+            } else {
+                rows.push(id);
+            }
+        } else if rows.contains(&id) {
+            rows.retain(|r| *r != id);
+        } else {
+            rows.push(id);
+        }
+        self.restore_inline_pool(inv, &rows, id);
+        self.range_anchor = if range { Some(anchor) } else { self.selected };
+    }
+
+    pub(in crate::build) fn eligible_inline_row(&self, inv: &Inventory, row: Uuid) -> bool {
+        self.row_in_selected_scope(inv, row) && object(inv, row).is_some_and(|id| self.eligible_originals.contains(&id))
+    }
+
+    fn row_in_selected_scope(&self, inv: &Inventory, row: Uuid) -> bool {
         let Some(parent) = inv.items.get(&row).map(|item| item.parent) else {
             return false;
         };
-        !self.browser.hidden(inv, row)
-            && (parent == scope || (self.random && self.include_subpacks && folder_within(inv, parent, scope)))
-            && object(inv, row).is_some_and(|id| self.eligible_originals.contains(&id))
+        if self.browser.hidden(inv, row)
+            || !inv
+                .folders
+                .get(&parent)
+                .is_some_and(|f| f.state != FetchState::Fetched || f.items.contains(&row))
+        {
+            return false;
+        }
+        let in_scope = |scope| row == scope || parent == scope || self.random && self.include_subpacks && folder_within(inv, parent, scope);
+        if self.inline_rows.is_empty() {
+            self.selected.is_some_and(in_scope)
+        } else {
+            self.inline_rows.iter().copied().any(in_scope)
+        }
     }
 
     fn set_source(&mut self, inv: &Inventory, id: Uuid, manual: bool, inline: bool) {
@@ -488,7 +631,10 @@ impl PlacerSources {
             self.explicit_revision = self.manual_revision;
             self.sample = Default::default();
         }
-        if self.selected == Some(id) && folder && self.inline_source == inline {
+        self.range_anchor = Some(id);
+        let was_multi = !self.inline_rows.is_empty();
+        self.inline_rows = Default::default();
+        if !was_multi && self.selected == Some(id) && folder && self.inline_source == inline {
             self.close_picker();
             return;
         }
@@ -570,7 +716,19 @@ impl PlacerSources {
                 self.creation = None;
             }
         }
-        if !self.standalone
+        if !self.inline_rows.is_empty()
+            && self.cache.is_none_or(|(_, generation, _)| generation != inv.generation)
+            && (self
+                .inline_rows
+                .iter()
+                .any(|row| !self.valid_inline_row(inv, *row) && self.missing_pool_item(inv, *row).is_none())
+                || self.inline_rows.len() == 1 && self.valid_inline_row(inv, self.inline_rows[0]))
+        {
+            let rows = self.inline_rows.clone();
+            self.restore_inline_pool(inv, &rows, self.selected.unwrap_or(Uuid::nil()));
+        }
+        if self.inline_rows.is_empty()
+            && !self.standalone
             && self.selected.is_some_and(|id| {
                 let folder_valid = if self.inline_source {
                     selectable_folder(inv, id) && folder_within(inv, id, inv.root)
@@ -627,15 +785,34 @@ impl PlacerSources {
             }
             return;
         }
-        let Some(scope) = self.pack_scope(inv) else {
+        let mut todo: Vec<_> = if self.inline_rows.is_empty() {
+            self.pack_scope(inv).into_iter().collect()
+        } else {
+            self.inline_rows.iter().rev().copied().collect()
+        };
+        if todo.is_empty() {
             self.offered = None;
             return;
-        };
-        let mut todo = vec![scope];
+        }
         let mut seen_folders = HashSet::new();
         let mut seen_items = HashSet::new();
         while let Some(folder) = todo.pop() {
-            if self.browser.hidden(inv, folder) || !seen_folders.insert(folder) {
+            if self.browser.hidden(inv, folder) {
+                continue;
+            }
+            if let Some(target) = self.missing_pool_item(inv, folder) {
+                self.missing_targets.push(target);
+                self.loading = true;
+                continue;
+            }
+            if let Some(original) = object(inv, folder) {
+                if seen_items.insert(original) {
+                    self.candidates.push(original);
+                    self.offered_rows.insert(original, folder);
+                }
+                continue;
+            }
+            if !seen_folders.insert(folder) {
                 continue;
             }
             if inv.queue.len() < 16 && !inv.requests_held() {
@@ -715,14 +892,18 @@ impl PlacerSources {
         self.eligible_originals.clear();
         self.eligible_originals.extend(allowed.iter().copied());
         self.allowed = allowed;
-        if self
+        if !self.inline_rows.is_empty() {
+            if !self.offered.is_some_and(|item| self.eligible_originals.contains(&item)) {
+                self.explicit_offer = false;
+                self.offered = self.allowed.first().copied();
+            }
+        } else if !self
             .offered
             .is_some_and(|id| self.allowed.contains(&id) || (self.explicit_offer && self.candidates.contains(&id)))
         {
-            return;
+            self.explicit_offer = false;
+            self.offered = self.allowed.first().or_else(|| self.candidates.first()).copied();
         }
-        self.explicit_offer = false;
-        self.offered = self.allowed.first().or_else(|| self.candidates.first()).copied();
     }
 
     /// Draw repeat variants from the same LI-filtered pack as the Direct
@@ -767,6 +948,13 @@ impl PlacerSources {
             return false;
         }
         let Some(selected) = self.selected else { return false };
+        if !self.inline_rows.is_empty() {
+            return self.eligible_originals.contains(&item)
+                && self
+                    .offered_rows
+                    .get(&item)
+                    .is_some_and(|row| self.row_in_selected_scope(inv, *row) && object(inv, *row) == Some(item));
+        }
         let selected_item = object(inv, selected);
         if self.standalone {
             return selected_item == Some(item) && !self.browser.hidden(inv, selected);
@@ -810,9 +998,9 @@ impl PlacerSources {
         // A link repeats while random is off. Enabling random keeps the chosen
         // first item and shuffles its enclosing pack after a successful commit.
         if self.offered == Some(current)
-            && self.pack_scope(inv).is_some()
+            && self.has_pool(inv)
             && object(inv, current) == Some(current)
-            && (self.random || self.selected.is_some_and(|id| selectable_folder(inv, id)))
+            && (self.random || !self.inline_rows.is_empty() || self.selected.is_some_and(|id| selectable_folder(inv, id)))
         {
             self.explicit_offer = false;
             self.advance(current);
@@ -863,7 +1051,9 @@ impl PlacerSources {
     /// The same resolved, deduplicated pool drives manual browsing and
     /// shuffle. A standalone object has no pack and no adjacent asset.
     pub(crate) fn next_asset(&self, inv: &Inventory, forward: bool) -> Option<Uuid> {
-        self.pack_scope(inv)?;
+        if !self.has_pool(inv) {
+            return None;
+        }
         let pool = if self.allowed.is_empty() && !self.inline_source {
             &self.candidates
         } else {
@@ -881,7 +1071,11 @@ impl PlacerSources {
     }
 
     pub(crate) fn choose_member(&mut self, inv: &Inventory, next: Uuid) {
-        if self.pack_scope(inv).is_some() && self.offered_rows.contains_key(&next) && object(inv, next) == Some(next) {
+        if self.has_pool(inv)
+            && (self.inline_rows.is_empty() || self.eligible_originals.contains(&next))
+            && self.offered_rows.contains_key(&next)
+            && object(inv, next) == Some(next)
+        {
             self.manual_revision = self.manual_revision.wrapping_add(1);
             self.sample = Default::default();
             self.offered = Some(next);
@@ -1287,6 +1481,52 @@ pub(crate) mod tests {
         restored.refresh(&mut inv);
         assert_eq!((restored.selected, restored.candidates), (Some(id(20)), vec![id(10)]));
         assert!(restored.random);
+    }
+
+    #[test]
+    fn scene_builder_inline_pool_combines_ranges_folders_and_aliases_and_returns_to_a_single_item() {
+        let mut inv = inventory();
+        let mut s = PlacerSources::default();
+        let visible = [id(4), id(20), id(22), id(5), id(21), id(6), id(12)];
+        s.select_inline(&inv, id(4));
+        s.select_inline_rows(&inv, id(5), &visible, false, true);
+        assert_eq!(s.inline_pool(), &visible[..4]);
+        s.select_inline_rows(&inv, id(22), &visible, false, true);
+        assert_eq!(
+            s.inline_pool(),
+            &visible[..3],
+            "successive Shift clicks must preserve the first anchor"
+        );
+        s.select_inline_rows(&inv, id(12), &visible, true, false);
+        s.select_inline_rows(&inv, id(21), &visible, true, true);
+        s.refresh(&mut inv);
+        assert_eq!(
+            s.candidates,
+            [id(10), id(12), id(11)],
+            "folder and explicit aliases count an original once"
+        );
+        s.apply_filter(vec![id(10), id(11)]);
+        assert_eq!(s.warm_candidates().collect::<Vec<_>>(), [id(10), id(11)]);
+        s.choose_member(&inv, id(10));
+        s.placed(&inv, id(10));
+        assert_eq!(s.offered_item(&inv), Some(id(11)), "Place cycles the same pool as a folder");
+        s.random = true;
+        assert_eq!(s.repeat_variant(1, id(10)), id(11));
+        s.apply_filter(Vec::new());
+        s.choose_member(&inv, id(10));
+        assert_eq!(
+            s.offered_item(&inv),
+            None,
+            "no preview, cursor or placement for an empty eligible pool"
+        );
+        assert_eq!(s.next_asset(&inv, true), None);
+        s.select_inline(&inv, id(21));
+        s.refresh(&mut inv);
+        s.apply_filter(s.candidates.clone());
+        assert!(s.inline_pool().is_empty());
+        assert_eq!(s.candidates, [id(11)]);
+        s.select_inline_rows(&inv, id(21), &visible, true, false);
+        assert!(s.selected.is_none() && s.candidates.is_empty());
     }
 
     #[test]

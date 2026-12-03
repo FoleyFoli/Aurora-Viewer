@@ -14,6 +14,8 @@ pub(super) struct PlacementInput {
     brush_right_down: bool,
     group_edit: bool,
     brush_edit: bool,
+    line_edit: bool,
+    consumed_line_press: bool,
     /// The scale chord began in the world before the simulator supplied the copy.
     scale_pending: bool,
     wait_for_neutral: bool,
@@ -151,6 +153,10 @@ impl App {
 
     fn start_placement_adjustment(&mut self, mode: PlacementAdjustment) -> bool {
         self.build.begin_adjustment_history(&self.world);
+        if self.build.arrange_line.is_some() && !self.build.arrange_selecting() {
+            self.placement_input.line_edit = self.build.begin_line_adjustment(&self.world, mode);
+            return self.placement_input.line_edit;
+        }
         if self.build.brush_enabled() && !self.build.arrange_sample_busy() {
             self.placement_input.brush_edit = self.build.begin_brush_adjustment(mode);
             return self.placement_input.brush_edit;
@@ -170,7 +176,9 @@ impl App {
     }
 
     fn finish_placement_adjustment(&mut self, cancel: bool) {
-        if self.placement_input.brush_edit {
+        if self.placement_input.line_edit {
+            self.build.finish_line_adjustment(&self.world, &self.scene, cancel);
+        } else if self.placement_input.brush_edit {
             self.build.finish_brush_adjustment(cancel);
         } else if self.placement_input.group_edit {
             self.build.group_finish_adjustment(cancel);
@@ -184,7 +192,10 @@ impl App {
         if self.placement_input.mode.take().is_none() {
             return;
         }
-        let contact = if self.placement_input.brush_edit {
+        let contact = if self.placement_input.line_edit {
+            // Restore the screen position at key-down, even when inspecting a saved line from a distance.
+            None
+        } else if self.placement_input.brush_edit {
             self.build.brush_adjusting_at()
         } else if self.placement_input.group_edit {
             self.build.placement_aim.contact
@@ -198,6 +209,7 @@ impl App {
             self.cursor_hold.return_drag_to(pixel);
         }
         self.finish_placement_adjustment(cancel);
+        self.placement_input.line_edit = false;
         self.placement_input.group_edit = false;
         self.placement_input.brush_edit = false;
         self.build.set_selection_offset_key(false);
@@ -241,8 +253,8 @@ impl App {
                     self.placement_input.mode = Some(PlacementAdjustment::Scale);
                 } else {
                     self.end_placement_gesture(false, false);
-                    self.placement_input.wait_for_neutral = self.build.placement_group.enabled;
-                    self.placement_input.scale_pending = !self.build.placement_group.enabled;
+                    self.placement_input.wait_for_neutral = self.build.placement_group.enabled || self.build.arrange_line.is_some();
+                    self.placement_input.scale_pending = !self.build.placement_group.enabled && self.build.arrange_line.is_none();
                 }
                 return;
             }
@@ -252,7 +264,8 @@ impl App {
         // Keep the pointer free for Shift-clicking a saved line. A Shift
         // gesture elsewhere still adjusts the active placement as before.
         if self.build.arrange_selecting()
-            || (!self.build.brush_enabled()
+            || (self.build.arrange_line.is_none()
+                && !self.build.brush_enabled()
                 && self.shift
                 && self
                     .build
@@ -283,7 +296,11 @@ impl App {
             self.placement_input.last_hidden = None;
             self.hold_drag_cursor(self.cursor_pos);
             self.egui_ctx.request_repaint();
-        } else if mode == PlacementAdjustment::Scale && !self.build.placement_group.enabled && !self.build.brush_enabled() {
+        } else if mode == PlacementAdjustment::Scale
+            && !self.build.placement_group.enabled
+            && !self.build.brush_enabled()
+            && self.build.arrange_line.is_none()
+        {
             self.placement_input.scale_pending = true;
         }
     }
@@ -313,7 +330,9 @@ impl App {
         if dx != 0.0 || dy != 0.0 {
             let ppp = self.egui_ctx.pixels_per_point().max(0.1);
             let (dx, dy) = (dx as f32 / ppp, dy as f32 / ppp);
-            if self.placement_input.brush_edit {
+            if self.placement_input.line_edit {
+                self.build.line_adjust_by(dx, dy);
+            } else if self.placement_input.brush_edit {
                 self.build.brush_adjust_by(dx, dy);
             } else if self.placement_input.group_edit {
                 self.build.group_adjust_by(mode, dx, dy);
@@ -423,6 +442,27 @@ impl App {
             // Deliver its press and release as one normal camera gesture.
             self.end_placement_gesture(false, false);
         }
+        if let WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Left,
+            ..
+        } = event
+        {
+            if *state == ElementState::Released && std::mem::take(&mut self.placement_input.consumed_line_press) {
+                return true;
+            }
+            if *state == ElementState::Pressed && self.placement_input.line_edit {
+                if self.build.line_adjustment_moved()
+                    || self.placement_input.mode == Some(PlacementAdjustment::Scale)
+                    || self.placement_input.offset_key.is_some()
+                {
+                    self.placement_input.consumed_line_press = true;
+                    return true;
+                }
+                // Give a stationary modified click back to the line picker/back-out handler.
+                self.end_placement_gesture(false, false);
+            }
+        }
         if self.placement_input.brush_right_down
             && !self.left_down
             && matches!(
@@ -474,9 +514,9 @@ impl App {
                     }
                     if code == KeyCode::Escape {
                         self.placement_input.ate_escape = true;
-                        let brush = self.placement_input.brush_edit;
+                        let stay_in_tool = self.placement_input.brush_edit || self.placement_input.line_edit;
                         self.end_placement_gesture(true, false);
-                        if brush {
+                        if stay_in_tool {
                             return true;
                         }
                         if self.build.local_mode {
@@ -516,7 +556,12 @@ impl App {
                     return false;
                 }
                 if action == Action::PlacementOffset {
-                    if ke.repeat || !(self.build.arrange_placing() || self.build.has_direct_draft()) && !self.build.group_can_adjust() {
+                    if ke.repeat
+                        || !(self.build.arrange_placing()
+                            || self.build.has_direct_draft()
+                            || self.build.arrange_line.is_some()
+                            || self.build.group_can_adjust())
+                    {
                         return false;
                     }
                     self.placement_input.offset_key = Some(code);
@@ -572,7 +617,9 @@ impl App {
             }
         }
         if self.placement_input.mode.is_some() {
-            let adjusting = if self.placement_input.brush_edit {
+            let adjusting = if self.placement_input.line_edit {
+                self.build.line_adjusting() && !self.build.active_line_publishing()
+            } else if self.placement_input.brush_edit {
                 self.build.brush_enabled() && self.build.brush_adjusting_at().is_some()
             } else if self.placement_input.group_edit {
                 self.build.placement_group.enabled && self.build.group_adjusting()

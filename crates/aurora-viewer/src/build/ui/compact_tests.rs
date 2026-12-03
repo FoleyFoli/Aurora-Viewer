@@ -4328,6 +4328,7 @@ fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_av
     assert!(text(&mut i, "placer-random").is_none());
     assert!(text(&mut i, "placer-scene").is_none());
     assert!(text(&mut i, "arrange-placement").unwrap().bottom() < text(&mut i, "placer-offset-amount").unwrap().top());
+    assert!(text(&mut i, "placer-offset-amount").unwrap().left() > text(&mut i, "build-compact-transform").unwrap().left());
     click_header(&mut i, "build-compact-transform");
     click_header(&mut i, "arrange-placement");
     assert!(text(&mut i, "placer-upright").is_some());
@@ -4335,6 +4336,8 @@ fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_av
     click_header(&mut i, "arrange-object-options");
     assert!(text(&mut i, "arrange-cache-terrain").is_some());
     assert!(text(&mut i, "placer-random").is_some());
+    assert!(text(&mut i, "placer-random").unwrap().left() > text(&mut i, "arrange-object-options").unwrap().left());
+    assert!(text(&mut i, "placer-upright").unwrap().left() > text(&mut i, "arrange-placement").unwrap().left());
     // Settings persist independently of egui's frame and widget memory.
     let saved = serde_json::to_string(&i.settings).unwrap();
     let restored: BuildSettings = serde_json::from_str(&saved).unwrap();

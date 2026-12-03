@@ -909,38 +909,43 @@ fn arrange_publish_only_overlaps_a_verified_duplicate_with_room_on_the_same_parc
     }
 }
 
+fn pending_cache_removal(h: &mut Harness, scene: &mut Scene) -> (Uuid, NetCommand) {
+    let item = h.first;
+    h.tool.object_placer.sources.select(&h.world.inventory, item);
+    h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+    let (temporary, _) = wait_for_auto_sample(h, scene, item);
+    scene.install_test_arrange_template(item);
+    let mut removal = None;
+    for _ in 0..24 {
+        h.now += Duration::from_millis(100);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(scene), h.now);
+        if let Some(i) = h
+            .tool
+            .out
+            .iter()
+            .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::DeRez { .. })))
+        {
+            removal = Some(h.tool.out.remove(i));
+        }
+        h.pump(None);
+        if removal.is_some() {
+            break;
+        }
+    }
+    let removal = removal.expect("the cache sent its verified removal");
+    assert!(h.tool.preparing_previews());
+    assert_eq!(h.sends, 1);
+    (temporary, removal)
+}
+
 #[test]
 fn scene_builder_make_live_waits_for_cache_removal_only_when_its_capacity_is_needed() {
     for roomy in [false, true] {
         let (mut h, mut scene, _) = batch_fixture();
         h.world.agent.position = h.point + Vec3::Z;
         let ids = saved_entries(&mut h, 1);
-        let item = h.first;
-        h.tool.object_placer.sources.select(&h.world.inventory, item);
-        h.tool.object_placer.sources.refresh(&mut h.world.inventory);
-        let (temporary, _) = wait_for_auto_sample(&mut h, &scene, item);
-        scene.install_test_arrange_template(item);
-        let mut removal = None;
-        for _ in 0..24 {
-            h.now += Duration::from_millis(100);
-            h.tool.update_placer_receipt(&h.world, h.now);
-            h.tool.advance_preparation(&h.world, &BuildSettings::default(), Some(&scene), h.now);
-            if let Some(i) = h
-                .tool
-                .out
-                .iter()
-                .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::DeRez { .. })))
-            {
-                removal = Some(h.tool.out.remove(i));
-            }
-            h.pump(None);
-            if removal.is_some() {
-                break;
-            }
-        }
-        let removal = removal.expect("the cache sent its verified removal");
-        assert!(h.tool.preparing_previews());
-        assert_eq!(h.sends, 1);
+        let (temporary, removal) = pending_cache_removal(&mut h, &mut scene);
         if !roomy {
             let parcel = Arc::make_mut(h.world.parcel.as_mut().unwrap());
             parcel.sim_max_prims = parcel.sim_total_prims + UNMEASURED_HEADROOM;
@@ -1827,4 +1832,129 @@ fn scene_builder_removed_warm_sample_still_separates_distant_same_originals() {
     assert_eq!(h.sends, 1);
     assert!(crate::saves::wait(Duration::from_secs(5)));
     let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn scene_builder_make_live_seeds_a_repeated_original_before_draining_known_copies() {
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 7);
+    // A, A, A, B, B. The two unselected rows never enter the dispatcher.
+    h.tool.publish_local_entries(&h.world, &[ids[0], ids[2], ids[4], ids[1], ids[3]]);
+    let mut births = Vec::new();
+    for _ in 0..250 {
+        let before = (h.sends, h.duplicates);
+        draft_frame(&mut h);
+        if h.sends > before.0 {
+            births.push("inventory");
+        }
+        if h.duplicates > before.1 {
+            births.push("duplicate");
+        }
+        if !h.tool.draft_publishing() {
+            break;
+        }
+    }
+    assert_eq!(births, ["inventory", "inventory", "duplicate", "duplicate", "duplicate"]);
+    let summary = h.tool.draft_book.as_ref().unwrap().summary();
+    assert_eq!((summary.published, summary.local, summary.in_flight), (5, 2, 0));
+}
+
+#[test]
+fn scene_builder_make_live_passes_a_nearby_copy_to_use_a_disjoint_destination() {
+    use crate::build::local_draft::DraftStatus;
+    let mut h = Harness::new();
+    let ids = saved_entries(&mut h, 7);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let mut neighbor = book.entry(ids[4]).unwrap().clone();
+    neighbor.position = book.entry(ids[2]).unwrap().position;
+    neighbor.position[0] += 0.075;
+    book.update(neighbor).unwrap();
+    h.tool.publish_local_entries(&h.world, &ids[..1]);
+    for _ in 0..60 {
+        draft_frame(&mut h);
+    }
+    h.tool.publish_local_entries(&h.world, &[ids[2], ids[4], ids[6]]);
+    let mut first_reply = None;
+    let mut release = None;
+    for tick in 0..160 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_draft_publish(&h.world, &Default::default(), None, h.now);
+        if release.is_none()
+            && let Some(i) = h
+                .tool
+                .out
+                .iter()
+                .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Duplicate { .. })))
+            && let NetCommand::Build(copy) = h.tool.out.remove(i)
+        {
+            assert!(h.tool.dispatch_draft_copy(&h.world, &Default::default(), &copy, true));
+            first_reply = Some(h.sim.reply(&h.world, &copy));
+            h.duplicates += 1;
+            release = Some(tick + 12);
+        }
+        h.pump(None);
+        if release == Some(tick) {
+            let book = h.tool.draft_book.as_ref().unwrap();
+            assert_eq!(book.entry(ids[4]).unwrap().status, DraftStatus::Local);
+            assert_ne!(book.entry(ids[6]).unwrap().status, DraftStatus::Local);
+            assert_eq!(h.duplicates, 2);
+            for event in first_reply.take().unwrap() {
+                h.world.apply(event);
+            }
+        }
+    }
+    assert!(release.is_some());
+    assert_eq!((h.sends, h.duplicates), (1, 3));
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let mut roots = HashSet::new();
+    for id in [ids[0], ids[2], ids[4], ids[6]] {
+        let row = book.entry(id).unwrap();
+        let DraftStatus::Published(root) = row.status else {
+            panic!("missing copy")
+        };
+        assert!(roots.insert(root));
+        let o = h.world.objects.get(h.world.objects.index_of_uuid(&root).unwrap()).unwrap();
+        assert!(o.position.abs_diff_eq(Vec3::from_array(row.position), 0.002));
+    }
+}
+
+#[test]
+fn scene_builder_make_live_selects_a_ready_sibling_during_cache_cleanup() {
+    use crate::build::local_draft::DraftStatus;
+    let (mut h, mut scene, _) = batch_fixture();
+    let settings = BuildSettings::default();
+    h.world.agent.position = h.point + Vec3::Z;
+    let ids = saved_entries(&mut h, 2);
+    let book = h.tool.draft_book.as_mut().unwrap();
+    let mut cold = book.entry(ids[1]).unwrap().clone();
+    cold.scale = [1.125, 1., 1.];
+    book.update(cold).unwrap();
+    let (temporary, removal) = pending_cache_removal(&mut h, &mut scene);
+    // Separate submissions leave the still-unmeasured B ahead of ready A.
+    h.tool.publish_local_entries(&h.world, &ids[1..]);
+    h.tool.publish_local_entries(&h.world, &ids[..1]);
+    for _ in 0..18 {
+        h.now += Duration::from_millis(100);
+        h.tool.advance_preparation(&h.world, &settings, Some(&scene), h.now);
+        h.tool.advance_draft_publish(&h.world, &settings, Some(&scene), h.now);
+        h.pump(None);
+    }
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_ne!(book.entry(ids[0]).unwrap().status, DraftStatus::Local);
+    assert_eq!(book.entry(ids[1]).unwrap().status, DraftStatus::Local);
+    assert!(h.world.objects.index_of_uuid(&temporary).is_some());
+    assert_eq!(h.sends, 2, "only the warmup and the ready final placement have been sent");
+
+    h.tool.out.push(removal);
+    h.pump(None);
+    scene.install_test_arrange_template(h.second);
+    for _ in 0..340 {
+        h.now += Duration::from_millis(100);
+        h.tool.update_placer_receipt(&h.world, h.now);
+        h.tool.advance_preparation(&h.world, &settings, Some(&scene), h.now);
+        h.tool.advance_draft_publish(&h.world, &settings, Some(&scene), h.now);
+        h.pump(None);
+    }
+    assert!(h.world.objects.index_of_uuid(&temporary).is_none());
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 2);
 }

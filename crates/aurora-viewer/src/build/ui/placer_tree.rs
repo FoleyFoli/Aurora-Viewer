@@ -28,6 +28,7 @@ pub(super) struct State {
     rows: Vec<Row>,
     generation: Option<u64>,
     next_read: Option<Instant>,
+    pool_summary: Option<((u64, u64, u64, u64), (usize, u64, usize))>,
     draft: Option<Uuid>,
     source_row: Option<Uuid>,
     inventory_root: Option<Uuid>,
@@ -68,6 +69,42 @@ fn browser_entries(inv: &Inventory, folder: Uuid, inline: bool) -> Vec<Uuid> {
 impl State {
     pub(super) fn invalidate(&mut self) {
         self.generation = None;
+    }
+
+    pub(super) fn pool_summary(
+        &mut self,
+        inv: &Inventory,
+        sources: &PlacerSources,
+        info: &crate::build::object_info::ObjectInfoCache,
+    ) -> (usize, u64, usize) {
+        let key = (
+            sources.manual_revision,
+            sources.filter_revision,
+            inv.items.revision(),
+            info.revision,
+        );
+        if let Some((previous, summary)) = self.pool_summary
+            && previous == key
+        {
+            return summary;
+        }
+        let mut count = 0;
+        let mut unknown = 0;
+        let mut li = 0.0;
+        for id in sources.warm_candidates() {
+            count += 1;
+            let cost = inv.items.get(&id).and_then(|row| {
+                let record = info.get(row)?;
+                record.measured_cost(record.authored_size.into())
+            });
+            match cost {
+                Some(cost) => li += f64::from(cost),
+                None => unknown += 1,
+            }
+        }
+        let summary = (count, li.round() as u64, unknown);
+        self.pool_summary = Some((key, summary));
+        summary
     }
 
     fn toggle(&mut self, id: Uuid) {
@@ -227,8 +264,10 @@ pub(super) struct CacheBadges<'a> {
     pub info: &'a crate::build::object_info::ObjectInfoCache,
     pub preparation: &'a crate::build::object_placer::prepare::Preparation,
 }
+type CacheBadge<'a> = (&'static str, egui::Color32, &'a str, Option<Duration>);
+
 impl CacheBadges<'_> {
-    pub(super) fn badge(&self, item: Uuid, p: &Palette) -> Option<(&'static str, egui::Color32, &str)> {
+    pub(super) fn badge(&self, item: Uuid, p: &Palette) -> Option<CacheBadge<'_>> {
         let scene = self.scene?;
         Some(if scene.has_arrange_template(item) {
             (
@@ -239,18 +278,19 @@ impl CacheBadges<'_> {
                 } else {
                     aurora_i18n::tr!("arrange-cache-ready")
                 },
+                None,
             )
         } else if let Some(stage) = self.preparation.item_stage(item) {
-            ("clock-filled", p.amber, stage)
+            ("clock-filled", p.amber, stage.0, Some(stage.1))
         } else if let Some(why) = self.preparation.item_problem(item) {
             let icon = if self.preparation.retry_pending(item) {
                 "clock-filled"
             } else {
                 "alert-triangle-filled"
             };
-            (icon, p.amber, why)
+            (icon, p.amber, why, self.preparation.retry_elapsed(item))
         } else {
-            ("circle-dashed", p.muted, aurora_i18n::tr!("arrange-cache-cold"))
+            ("circle-dashed", p.muted, aurora_i18n::tr!("arrange-cache-cold"), None)
         })
     }
 }
@@ -267,7 +307,7 @@ fn tree_row(
     hidden: bool,
     opened: bool,
     icon: (&str, egui::Color32),
-    badge: Option<(&str, egui::Color32, &str)>,
+    badge: Option<CacheBadge<'_>>,
     cost: Option<crate::build::object_info::Cost>,
 ) -> RowResponse {
     let width = ui.available_width().max(1.0);
@@ -317,12 +357,16 @@ fn tree_row(
         let marker = egui::Rect::from_center_size(egui::pos2(rect.right() - 9., rect.center().y), egui::vec2(15., 15.));
         compact::glyph(ui, marker, "check", p.amber);
     }
-    if let Some((icon, color, tip)) = badge {
+    if let Some((icon, color, tip, elapsed)) = badge {
         let badge = egui::Rect::from_center_size(egui::pos2(right.max.x - 9., rect.center().y), egui::Vec2::splat(15.));
         right.max.x = (right.max.x - 18.).max(right.min.x);
         compact::glyph(ui, badge, icon, color);
         if ui.rect_contains_pointer(badge) {
-            row_resp.clone().on_hover_text(tip);
+            if let Some(elapsed) = elapsed {
+                row_resp.clone().on_hover_text(format!("{tip} · {:.1} s", elapsed.as_secs_f32()));
+            } else {
+                row_resp.clone().on_hover_text(tip);
+            }
         }
     }
     if let Some(cost) = cost {
@@ -433,7 +477,7 @@ pub(super) fn show(
     let writable = !s.pending();
     let source_row = s.selected;
     let active = s.display_row(inv).filter(|row| model::object(inv, *row).is_some());
-    let folder_source = source_row.is_some_and(|id| model::selectable_folder(inv, id));
+    let folder_source = !s.inline_pool().is_empty() || source_row.is_some_and(|id| model::selectable_folder(inv, id));
     tree::frame(ui, p, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
@@ -470,7 +514,7 @@ pub(super) fn show(
                     } else {
                         label
                     };
-                    let selected = Some(row.id) == if inline { source_row } else { draft };
+                    let selected = if inline { s.row_selected(row.id) } else { Some(row.id) == draft };
                     let eligible = inline && folder_source && s.eligible_inline_row(inv, row.id);
                     let original = model::object(inv, row.id);
                     let result = tree_row(
@@ -544,9 +588,16 @@ pub(super) fn show(
         s.picker_item = Some(id);
     }
     if let Some(id) = activate {
-        s.select_inline(inv, id);
-        s.picker_item = Some(id);
-        if inv.folders.contains_key(&id) && state.expanded.insert(id) {
+        let mods = ui.input(|i| i.modifiers);
+        let toggle = mods.command || mods.ctrl;
+        if mods.shift || toggle {
+            let visible: Vec<_> = state.rows.iter().map(|r| r.id).collect();
+            s.select_inline_rows(inv, id, &visible, toggle, mods.shift);
+        } else {
+            s.select_inline(inv, id);
+        }
+        s.picker_item = s.selected;
+        if !mods.shift && !toggle && inv.folders.contains_key(&id) && state.expanded.insert(id) {
             state.generation = None;
         }
     }

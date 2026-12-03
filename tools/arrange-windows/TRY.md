@@ -1,6 +1,14 @@
-# Try Scene Builder 31
+# Try Scene Builder 32
 
-Run **Build Release.cmd**, launch `Viewer-31-Release\aurora-viewer.exe`, and check **About** for `scene-builder.31`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+Run **Build Release.cmd**, launch `Viewer-32-Release\aurora-viewer.exe`, and check **About** for `scene-builder.32`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+
+## Check Build 32
+
+1. Ctrl-click five objects in different packs. Shift-click a range in an expanded folder, then Ctrl+Shift-click a second range. Include a parent folder and one of its linked originals. Check the highlighted rows, distinct eligible count, asset arrows, and browser LI. With random objects enabled, stamp in Place, draw in Line and paint in Brush. Every object should come from the resulting pool. Save and reopen the line and check the same choices remain available.
+2. Select several placed objects, including one live linkset and one local line. Check the selection LI as you add or remove them. Each placed line member counts once. A missing measurement shows as unknown. Fold Object options, Placement and Transform in a narrow floater, then expand each one and check the controls begin inside the heading.
+3. Draw part of a curve. Hold Shift and move vertically for height, Ctrl and move horizontally for each member’s rotation, or Ctrl+Shift and move vertically for eligible scale. Release after each gesture and undo once. Check that the guide and spacing stay fixed. Repeat on an editable saved line and use a stationary Ctrl+click on unfinished input.
+4. Start a cold pack, select world objects, switch tools, start Make Live and choose a different cold pack. Leave the selection alone. When publication clears and the parcel has capacity, watch the new pack begin. Hover the amber clock and check that elapsed time refers to the displayed stage.
+5. Compare Make Live on the same parcel with two repeated assets and a one-off. Include a tightly spaced row, check the first appearance, last appearance and final confirmation in the trace, and verify every position and the exact world count. Re-run on a tight parcel. See the Build 31 checks below for late-reply scenarios.
 
 ## Check Build 31
 

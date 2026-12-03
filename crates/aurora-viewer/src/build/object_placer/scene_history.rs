@@ -39,6 +39,7 @@ enum Controls {
         item: Option<Uuid>,
         row: Option<Uuid>,
         inline: bool,
+        source_rows: Arc<[Uuid]>,
         manual_heading: f32,
         edits: PreviewEdits,
         locked: [Option<f32>; 3],
@@ -102,6 +103,24 @@ pub(in crate::build) struct ToolHistory {
     adjustment: Option<Capture>,
 }
 
+impl PlacerSources {
+    pub(in crate::build) fn restore_scene_offer(
+        &mut self,
+        inv: &crate::world::inventory::Inventory,
+        row: Uuid,
+        item: Uuid,
+        inline: bool,
+        rows: &[Uuid],
+    ) {
+        if rows.is_empty() {
+            self.restore_line_offer(inv, row, item, inline);
+        } else {
+            self.restore_inline_pool(inv, rows, row);
+            self.restore_pool_member(inv, item);
+        }
+    }
+}
+
 impl BuildTool {
     fn scene_state(&self, world: &World) -> State {
         let p = &self.object_placer;
@@ -140,6 +159,7 @@ impl BuildTool {
                 item,
                 row: p.sources.selected,
                 inline: p.sources.inline_source,
+                source_rows: p.sources.shared_pool(),
                 manual_heading: p.manual_heading,
                 edits: p
                     .variation
@@ -293,6 +313,7 @@ impl BuildTool {
                 item,
                 row,
                 inline,
+                source_rows,
                 manual_heading,
                 edits,
                 locked,
@@ -312,9 +333,11 @@ impl BuildTool {
                     && super::super::object_placer_source::object(&world.inventory, id) == Some(id)
                 {
                     if let Some(row) = row
-                        && (p.sources.current_item(world) != Some(id) || p.sources.selected != Some(*row))
+                        && (p.sources.current_item(world) != Some(id)
+                            || p.sources.selected != Some(*row)
+                            || p.sources.inline_pool() != source_rows.as_ref())
                     {
-                        p.sources.restore_line_offer(&world.inventory, *row, id, *inline);
+                        p.sources.restore_scene_offer(&world.inventory, *row, id, *inline, source_rows);
                         p.direct.reset(p.sources.manual_revision);
                         p.draft_input = Default::default();
                     }

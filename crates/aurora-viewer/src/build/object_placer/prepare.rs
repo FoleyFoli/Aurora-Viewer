@@ -67,6 +67,7 @@ struct Run {
 // Scoped to this live session. Only failures are retained. A waiting entry
 // becomes eligible after its old UUID has retired and the backoff has elapsed.
 struct FailedSample {
+    recorded: Instant,
     asset: Uuid,
     attempts: u8,
     uncertain_origin: Option<(RegionHandle, Uuid, String)>,
@@ -149,19 +150,38 @@ impl Preparation {
         &self.trace
     }
 
-    pub(in crate::build) fn item_stage(&self, item: Uuid) -> Option<&'static str> {
+    pub(in crate::build) fn item_stage(&self, item: Uuid) -> Option<(&'static str, Duration)> {
+        let now = Instant::now();
         if let Some(run) = self.runs().find(|r| r.offer.items.front() == Some(&item)) {
-            return Some(match &run.stage.receipt {
-                None if run.capacity_wait.is_some() => aurora_i18n::tr!("arrange-cache-capacity"),
-                None => aurora_i18n::tr!("arrange-cache-parcel"),
-                Some(r) if r.root.is_none() && r.cache_cleanup_until.is_some() => aurora_i18n::tr!("arrange-cache-late"),
-                Some(r) if r.root.is_none() && !r.queried.is_empty() => aurora_i18n::tr!("arrange-cache-candidate"),
-                Some(r) if r.root.is_none() => aurora_i18n::tr!("arrange-cache-identifying"),
-                Some(_) if run.offer.purpose == Purpose::Measure => aurora_i18n::tr!("arrange-cache-measuring"),
-                Some(_) => aurora_i18n::tr!("arrange-cache-appearance"),
-            });
+            let (stage, since) = match &run.stage.receipt {
+                None => match run.capacity_wait {
+                    Some(at) => (aurora_i18n::tr!("arrange-cache-capacity"), at),
+                    None => (aurora_i18n::tr!("arrange-cache-parcel"), run.admitted),
+                },
+                Some(r) if r.root.is_none() && r.cache_cleanup_until.is_some() => {
+                    (aurora_i18n::tr!("arrange-cache-late"), r.started + REPLY_TIMEOUT)
+                }
+                Some(r) if r.root.is_none() && !r.queried.is_empty() => {
+                    (aurora_i18n::tr!("arrange-cache-candidate"), run.first_update.unwrap_or(r.started))
+                }
+                Some(r) if r.root.is_none() => (aurora_i18n::tr!("arrange-cache-identifying"), r.started),
+                Some(r) => (
+                    if run.offer.purpose == Purpose::Measure {
+                        aurora_i18n::tr!("arrange-cache-measuring")
+                    } else {
+                        aurora_i18n::tr!("arrange-cache-appearance")
+                    },
+                    run.identity_ready.unwrap_or(r.started),
+                ),
+            };
+            return Some((stage, now.saturating_duration_since(since)));
         }
-        self.passive_active(item).then(|| aurora_i18n::tr!("arrange-appearance-streaming"))
+        self.automatic.passive.get(&item).filter(|p| now < p.until).map(|p| {
+            (
+                aurora_i18n::tr!("arrange-appearance-streaming"),
+                now.saturating_duration_since(p.started),
+            )
+        })
     }
 
     fn passive_active(&self, item: Uuid) -> bool {
@@ -281,6 +301,11 @@ impl Preparation {
             })
     }
 
+    pub(in crate::build) fn retry_elapsed(&self, item: Uuid) -> Option<Duration> {
+        let failure = self.automatic.attempted.get(&item)?;
+        failure.retry_at.map(|_| Instant::now().saturating_duration_since(failure.recorded))
+    }
+
     pub(in crate::build) fn retry_pending(&self, item: Uuid) -> bool {
         self.automatic
             .attempted
@@ -383,7 +408,11 @@ impl BuildTool {
             && (submitted_warm
                 || (self.object_placer.sources.manual_revision == offer.revision && self.object_placer.sources.selected == offer.selected))
             && match offer.purpose {
-                Purpose::Warm => self.local_mode && (submitted_warm || (!self.arrange_sample_busy() && !self.placement_group.enabled)),
+                Purpose::Warm => {
+                    self.local_mode
+                        && (submitted_warm
+                            || (!self.arrange_sample_busy() && !self.placement_group.active() && !self.placement_group_input.carrying()))
+                }
                 Purpose::Measure => !self.arrange_sample_busy() && !self.placement_group.active(),
                 #[cfg(test)]
                 Purpose::Manual => true,
@@ -774,9 +803,6 @@ impl BuildTool {
             }
             return;
         }
-        if self.draft_publishing() {
-            return;
-        }
         if self.preparation.automatic.on_terrain != settings.arrange_cache_on_surface {
             // A different site can recover a refused rez. It cannot establish
             // whether a previously unanswered creation left a copy on the land.
@@ -814,27 +840,9 @@ impl BuildTool {
                 }
             }
         }
-        if automatic.paused || automatic.next_poll.is_some_and(|next| now < next) {
-            return;
-        }
-        automatic.next_poll = Some(now + Duration::from_millis(160));
-        if self.preparation.offer.is_some()
-            || sources.picker.is_some()
-            || sources.loading
-            || self.placement_group.enabled
-            || self.arrange_sample_busy()
-            || !self.draft_context_matches(world)
-            || world.rlva.has("showinv")
-            || world.rlva_drops_picks()
-            || world.rlva.camera_texture().is_some()
-        {
-            return;
-        }
-        let Some(region) = world.main_region else { return };
         // Build the selected pack queue on selection or eligibility changes only.
         // Each sibling is visited once; a pack larger than the resident budget
         // never evicts and physically re-rezzes itself in a loop.
-        let automatic = &mut self.preparation.automatic;
         let pack_key = (
             sources.selected,
             sources.manual_revision,
@@ -845,12 +853,38 @@ impl BuildTool {
             automatic.pack_key = Some(pack_key);
             automatic.pack_queue.clear();
             automatic.pack_queued = Some(now);
-            if sources.selected.is_some_and(|row| {
-                row != world.inventory.root && super::super::object_placer_source::selectable_folder(&world.inventory, row)
-            }) {
+            if !sources.inline_pool().is_empty()
+                || sources.selected.is_some_and(|row| {
+                    row != world.inventory.root && super::super::object_placer_source::selectable_folder(&world.inventory, row)
+                })
+            {
                 automatic.pack_queue.extend(sources.warm_candidates());
             }
         }
+        // Remember pack changes even during Make Live. Its active jobs keep
+        // admission priority, then the most recently selected pool wakes.
+        if self.draft_publishing() {
+            return;
+        }
+        if self.preparation.automatic.paused || self.preparation.automatic.next_poll.is_some_and(|next| now < next) {
+            return;
+        }
+        self.preparation.automatic.next_poll = Some(now + Duration::from_millis(160));
+        if self.preparation.offer.is_some()
+            || sources.picker.is_some()
+            || sources.loading
+            || self.placement_group.active()
+            || self.placement_group_input.carrying()
+            || self.arrange_sample_busy()
+            || !self.draft_context_matches(world)
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+            || world.rlva.camera_texture().is_some()
+        {
+            return;
+        }
+        let Some(region) = world.main_region else { return };
+        let automatic = &mut self.preparation.automatic;
         // Refresh each already-attributed world copy independently. Streaming one
         // linkset must not hold the next pack original out of the simulator.
         let mut completed = Vec::new();
@@ -938,12 +972,12 @@ impl BuildTool {
                 && scene.arrange_can_sample(*id)
                 && crate::app::inventory_drag::placer_cargo(world, *id).is_some_and(|row| row.id == *id)
         };
-        let first_pass = |id: &Uuid| {
-            available(id)
-                && attempted
-                    .get(id)
-                    .is_none_or(|failure| failure.uncertain_origin.is_none() && world.inventory.items[id].asset_id != failure.asset)
+        let failed = |id: &Uuid| {
+            attempted.get(id).is_some_and(|failure| {
+                failure.uncertain_origin.is_some() || world.inventory.items.get(id).is_some_and(|row| row.asset_id == failure.asset)
+            })
         };
+        let first_pass = |id: &Uuid| available(id) && !failed(id);
         let next = |id: &Uuid| {
             !skipped.contains(id)
                 && automatic.passive.get(id).is_none_or(|p| now >= p.until)
@@ -963,9 +997,12 @@ impl BuildTool {
             // resident, or until their stalled capture can use a temporary sample.
             for _ in 0..automatic.pack_queue.len() {
                 let id = *automatic.pack_queue.front()?;
-                if !first_pass(&id) {
+                // In-flight samples, cleanup and resident-budget pressure can
+                // clear on the same selection. Preserve their place in the pool.
+                // Retryable failures have their own timed queue below.
+                if scene.has_arrange_template(id) || failed(&id) || !sources.pack_contains_original(&id) {
                     automatic.pack_queue.pop_front();
-                } else if next(&id) {
+                } else if next(&id) && available(&id) {
                     return Some(id);
                 } else {
                     automatic.pack_queue.rotate_left(1);
@@ -1004,6 +1041,7 @@ impl BuildTool {
             self.preparation.automatic.attempted.insert(
                 item,
                 FailedSample {
+                    recorded: now,
                     asset: world.inventory.items[&item].asset_id,
                     attempts: 1,
                     uncertain_origin: None,
@@ -1080,6 +1118,7 @@ impl BuildTool {
             self.preparation.automatic.attempted.insert(
                 id,
                 FailedSample {
+                    recorded: now,
                     asset,
                     attempts,
                     uncertain_origin: matches!(end, SampleEnd::Unconfirmed).then(|| {

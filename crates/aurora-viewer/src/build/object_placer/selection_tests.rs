@@ -355,3 +355,17 @@ fn scene_builder_local_group_scene_surface_lands_each_member_on_its_own_slope() 
     assert_eq!(book.entries(), &original);
     assert!(h.tool.out.is_empty());
 }
+
+#[test]
+fn scene_builder_selection_li_counts_repeated_placements_and_unknowns() {
+    use crate::build::local_draft::DraftEntry;
+    let (mut h, _scene, _) = draft_gesture_fixture();
+    let item = Uuid::new_v4();
+    let entry = |cost| DraftEntry::new(item, [0.; 3], [0., 0., 0., 1.], [1.; 3], cost);
+    let entries = vec![entry(Some(3)), entry(Some(3)), entry(None)];
+    let ids: Vec<_> = entries.iter().map(|e| e.id).collect();
+    h.tool.draft_book.as_mut().unwrap().add(entries).unwrap();
+    assert_eq!(h.tool.arrange_selection_li(&h.world, &ids), (6, 1));
+    assert_eq!(h.tool.arrange_selection_li(&h.world, &ids[..1]), (3, 0));
+    assert_eq!(h.tool.arrange_selection_li(&h.world, &[]), (0, 0));
+}

@@ -116,11 +116,15 @@ impl ObjectInfo {
         ))
     }
 
-    pub(super) fn quote(&self, size: Vec3) -> Option<u32> {
+    pub(super) fn measured_cost(&self, size: Vec3) -> Option<f32> {
         self.cost
             .filter(|c| Vec3::from(c.size) == size)
             .or_else(|| self.original_cost.filter(|c| Vec3::from(c.size) == size))
-            .and_then(|c| c.reservation())
+            .map(|c| c.resource_cost)
+    }
+
+    pub(super) fn quote(&self, size: Vec3) -> Option<u32> {
+        self.measured_cost(size).and_then(super::object_placer::measured)
     }
 
     fn latest(self) -> u64 {
