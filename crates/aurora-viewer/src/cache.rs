@@ -6,6 +6,8 @@
 //! since push the estimate over the limit, and every 30 minutes (cheap even
 //! for a 20 GB cache).
 
+pub(crate) mod scene_preview;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -368,7 +370,7 @@ impl DiskCache {
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
                     };
                     match cmd {
-                        Cmd::Clear => {
+                        Cmd::Clear => scene_preview::during_clear(&root, || {
                             let mut freed = 0u64;
                             for (path, len, _) in scan(&root).0 {
                                 if std::fs::remove_file(&path).is_ok() {
@@ -380,7 +382,7 @@ impl DiskCache {
                             usage.store(files.iter().map(|f| f.1).sum(), Ordering::Relaxed);
                             store_sizes(&by_dir, &sizes);
                             clearing.store(false, Ordering::Release);
-                        }
+                        }),
                         Cmd::Trim => {
                             last_walk = Instant::now();
                             WRITTEN.store(0, Ordering::Relaxed);

@@ -257,6 +257,7 @@ impl BuildTool {
     pub(crate) fn bind_draft_account(&mut self, agent: Uuid, grid: String) {
         self.reset_draft_gestures();
         self.object_info = Default::default();
+        self.arrange_restores = Default::default();
         self.draft_book = None;
         self.draft_session = DraftSession {
             account: Some((agent, grid)),

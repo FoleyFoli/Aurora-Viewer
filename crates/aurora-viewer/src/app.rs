@@ -13113,10 +13113,11 @@ impl App {
             };
             self.scene.creation_preview.update(&mut gfx.renderer, preview);
             self.scene.creation_preview.append(&mut self.scene.lists);
+            self.build.arrange_sync_recipes(&self.world, Instant::now());
             self.scene.draw_arrange_preview(
                 &mut gfx.renderer,
                 &mut self.world,
-                &self.build,
+                &mut self.build,
                 &cull,
                 !covered && studio_view.is_none(),
                 !bare && self.settings.build.placement_highlights,

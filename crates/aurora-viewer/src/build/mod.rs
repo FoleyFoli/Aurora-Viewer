@@ -44,6 +44,7 @@ mod arrange_brush;
 pub(crate) mod arrange_line;
 pub(crate) mod arrange_line_geometry;
 mod arrange_line_guide;
+mod arrange_restore;
 mod arrange_sampler;
 pub(crate) mod local_draft;
 pub mod materials;
@@ -1203,6 +1204,7 @@ pub struct BuildTool {
     pub(crate) object_placer: object_placer::ObjectPlacer,
     scene_history: object_placer::scene_history::ToolHistory,
     object_info: object_info::ObjectInfoCache,
+    arrange_restores: arrange_restore::Restores,
     pub(crate) placement_aim: placement_aim::PlacementAim,
     arrange_select: object_placer::selection::Selection,
     pub(crate) arrange_line: Option<arrange_line::Draft>,
@@ -1333,6 +1335,7 @@ impl Default for BuildTool {
             object_placer: Default::default(),
             scene_history: Default::default(),
             object_info: Default::default(),
+            arrange_restores: Default::default(),
             placement_aim: Default::default(),
             arrange_select: Default::default(),
             arrange_line: None,

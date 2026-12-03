@@ -1,8 +1,8 @@
 @echo off
 setlocal
-if exist "%~dp0Viewer-32\aurora-viewer.exe" goto launch
+if exist "%~dp0Viewer-33\aurora-viewer.exe" goto launch
 echo Run Build.cmd first.
 pause
 exit /b 1
 :launch
-start "Aurora Viewer" /D "%~dp0Viewer-32" "%~dp0Viewer-32\aurora-viewer.exe" %*
+start "Aurora Viewer" /D "%~dp0Viewer-33" "%~dp0Viewer-33\aurora-viewer.exe" %*

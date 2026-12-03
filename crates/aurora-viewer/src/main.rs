@@ -384,6 +384,7 @@ fn run_viewer() -> anyhow::Result<()> {
     aurora_render::pipeline_cache::flush(std::time::Duration::from_secs(2));
     // a save asked on a way out other than `shutdown` (saves.rs)
     saves::wait(std::time::Duration::from_secs(5));
+    cache::scene_preview::flush(std::time::Duration::from_secs(2));
     // the browsers stop with the app; their private profiles are removed
     // while the plugins let go of their files
     let restart_vr = app.requested_vr_restart();

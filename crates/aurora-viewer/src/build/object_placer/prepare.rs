@@ -816,6 +816,7 @@ impl BuildTool {
                 ..Default::default()
             };
         }
+        self.arrange_sync_recipes(world, now);
         let sources = &self.object_placer.sources;
         let scope = (sources.selected, sources.manual_revision);
         let automatic = &mut self.preparation.automatic;
@@ -913,6 +914,9 @@ impl BuildTool {
                 break;
             };
             skipped.push(id);
+            if self.wait_for_arrange_restore(world, id, now) {
+                continue;
+            }
             if self.offer_existing_preview(world, scene, id, now) {
                 continue;
             }

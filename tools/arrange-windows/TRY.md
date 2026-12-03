@@ -1,6 +1,13 @@
-# Try Scene Builder 32
+# Try Scene Builder 33
 
-Run **Build Release.cmd**, launch `Viewer-32-Release\aurora-viewer.exe`, and check **About** for `scene-builder.32`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+Run **Build Release.cmd**, launch `Viewer-33-Release\aurora-viewer.exe`, and check **About** for `scene-builder.33`. Open **Build → Scene Builder** and leave **Finalize after edits** off for local editing checks.
+
+## Check Build 33
+
+1. Build Release and launch **Trace Scene Builder.cmd**. Choose a pack containing your own copyable originals, without nearby live copies, media-on-a-prim or viewer-local textures. Include a mesh, a linked prim and a mixed linkset with distinct face textures. Leave **Finalize after edits** off. Record the number of temporary sample requests, the time to the first ready object and the time until all are ready. Place a few locally. Take a screenshot from an angle that shows each child and material.
+2. Exit the viewer completely. Reopen the same account, grid and draft without clearing the cache. Open the same pack and compare the times, sample requests, and appearance against the first run. Search the viewer log for `Scene Builder restored preview`. A restored original should require zero temporary samples. Repeat through a link to the same original in a different pack. Switch between Place, Line and Brush and check that all use the same restored object.
+3. Test a pack containing one previously prepared original and one new original. Check that the warm preview appears and the new item follows ordinary preparation. Publish a few restored placements with **Make Live** and check the real object count, materials, transforms and remaining draft entries.
+4. For a deliberate cold-cache comparison, close Scene Builder, use the viewer’s **Clear cache** command, allow it to finish, then restart. This also clears unrelated viewer assets. Reopen the same draft and pack. Your placements and source choices should remain, and eligible objects should prepare again. Compare the three runs using the same trace fields.
 
 ## Check Build 32
 

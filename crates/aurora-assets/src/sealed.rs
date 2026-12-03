@@ -246,7 +246,7 @@ impl<R: Read + Seek> Reader<R> {
             inner.read_exact(&mut header)?;
             if is_sealed(&header) {
                 len = plain_len(&header);
-                if total != sealed_len(len) {
+                if len > total || total != sealed_len(len) {
                     return Err(invalid("size"));
                 }
                 let key = key.file_key(&header)?;

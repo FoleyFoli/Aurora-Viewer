@@ -1,31 +1,35 @@
-# Aurora Scene Builder 32 for Windows x64
+# Aurora Scene Builder 33 for Windows x64
 
-Build 32 continues Scene Builder 31 on Aurora `455492caf`. Open **Build → Scene Builder** to use the tool. Regional drafts and asset packs keep their existing locations.
+Build 33 continues Scene Builder 32 on Aurora `455492caf`. Open **Build → Scene Builder** to use the tool. Regional drafts and asset packs keep their existing locations.
 
 ## Build and launch
 
-Extract the full ZIP to a short path such as `C:\Aurora\SceneBuilder32`. Leave `Aurora-Scene-Builder-32-Source.zip` and its adjacent SHA-256 file in place. From a Git checkout, the same launchers are in `tools\arrange-windows`.
+Extract the full ZIP to a short path such as `C:\Aurora\SceneBuilder33`. Leave `Aurora-Scene-Builder-33-Source.zip` and its adjacent SHA-256 file in place. From a Git checkout, the same launchers are in `tools\arrange-windows`.
 
 | What you want | Run | Then open |
 | --- | --- | --- |
-| Optimized viewer for normal use and timing comparisons | **Build Release.cmd** | `Viewer-32-Release\aurora-viewer.exe` |
+| Optimized viewer for normal use and timing comparisons | **Build Release.cmd** | `Viewer-33-Release\aurora-viewer.exe` |
 | Cache and Make Live timing logs | **Build Release.cmd** once | **Trace Scene Builder.cmd** |
 | Local development or the offline workshop | **Build.cmd** | **Run.cmd** or **Offline Demo.cmd** |
 | Focused regression tests during the build | `Build.cmd -Test` | See the transcript under `build-logs` |
 
-Use Windows x64, the Visual Studio C++ x64 build tools, a Windows SDK, Git, and Rust with rustup. Install CMake for the bundled OpenXR loader in Release. The first build downloads dependencies and selects Rust 1.100.0. A long Windows profile path can use a shorter writable intermediate directory, for example `Build.cmd -Release -WorkRoot D:\A32`.
+Use Windows x64, the Visual Studio C++ x64 build tools, a Windows SDK, Git, and Rust with rustup. Install CMake for the bundled OpenXR loader in Release. The first build downloads dependencies and selects Rust 1.100.0. A long Windows profile path can use a shorter writable intermediate directory, for example `Build.cmd -Release -WorkRoot D:\A33`.
 
-After compilation, the launcher packages the viewer and checks its version and x64 stack reserve. **About** ends in `scene-builder.32`, and the executable’s Windows file and product versions are `0.9.14.32`. The ZIP's source hash is checked with SHA-256. Each profile writes to its own Build 32 output folder.
+After compilation, the launcher packages the viewer and checks its version and x64 stack reserve. **About** ends in `scene-builder.33`, and the executable’s Windows file and product versions are `0.9.14.33`. The ZIP's source hash is checked with SHA-256. Each profile writes to its own Build 33 output folder.
 
-The included **TRY.md** includes checks for cross-pack multi-selection, selected land impact, Line modifiers, switching packs during Make Live, and publication order. Compare optimized builds on the same parcel using the same objects. The viewer writes performance records to `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`. The build transcript records compilation.
+The included **TRY.md** starts with a cold run, a full viewer restart with a warm cache, and a cache-clear comparison. It also includes checks for cross-pack multi-selection, selected land impact, Line modifiers, switching packs during Make Live, and publication order. Compare optimized builds on the same parcel using the same objects. The viewer writes performance records to `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`. The build transcript records compilation.
 
 ## Placement settings
 
 Below the object browser, expand **Object options** for pack and land-impact filters or **Placement** for surface, slope, and mode-specific rules. **Transform** contains offset, rotation, scale, and axis locks. The viewer remembers which sections you fold across restarts.
 
+## Previewing the same object after a restart
+
+The first time Build 33 verifies its temporary sample of an eligible original it can save the appearance information needed to prepare that preview again. Return to the same account and grid and choose the same original or another pack link to it. If the cached description is usable, Scene Builder can rebuild the local preview without rezzing another sample. Loading its assets and preparing them for rendering can still take time. A cold source uses the usual preparation path. Aurora’s cache size limit and **Clear cache** apply to the saved preview data.
+
 ## Object measurements on this computer
 
-Scene Builder records land impact, measured dimensions, aggregate bounds and measurement times for eligible originals you use. Records are local to your account and grid. Linked parts, meshes, materials, textures and scripts are excluded. With the viewer closed you can clear the measurements by deleting the `scene_builder_object_info` folder inside your Aurora account settings folder. Your drafts and packs have separate files.
+Scene Builder records land impact, measured dimensions, aggregate bounds and measurement times for eligible originals you use. Records are local to your account and grid. These measurement records contain only those properties. With the viewer closed you can clear the measurements by deleting the `scene_builder_object_info` folder inside your Aurora account settings folder. Your drafts and packs have separate files.
 
 ## Local editing
 

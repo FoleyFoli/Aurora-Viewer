@@ -861,3 +861,87 @@ fn scene_builder_new_source_during_make_live_warms_with_idle_world_selection() {
         "new pack must warm without clearing the selection"
     );
 }
+
+#[test]
+fn scene_builder_reopened_pack_uses_disk_before_rez_and_only_samples_a_changed_original() {
+    use crate::{cache::scene_preview, scene::arrange_preview::recipe};
+
+    let grid = format!("scene-builder-restart-test-{}", Uuid::new_v4());
+    let root = std::env::temp_dir().join(&grid);
+    // Login normally supplies the same creation timestamps every session.
+    let session = || {
+        let (mut h, scene, _) = batch_fixture();
+        for item in [h.first, h.second] {
+            h.world.inventory.items.get_mut(&item).unwrap().created_at = 1234;
+        }
+        h.world.agent.position = h.point + Vec3::Z;
+        h.tool.use_memory_draft(&h.world);
+        (h, scene)
+    };
+    let (mut first, first_scene) = session();
+    let originals = [first.first, first.second];
+    for item in originals {
+        let (root, _) = wait_for_auto_sample(&mut first, &first_scene, item);
+        assert!(first.tool.arrange_persistable_sample(item, root));
+    }
+    first.tool.load_object_measurements(&root, first.world.agent_id, &grid);
+    let keys = originals.map(|item| {
+        let row = &first.world.inventory.items[&item];
+        let key = scene_preview::PreviewKey::new(first.world.agent_id, &grid, row, None).unwrap();
+        first.tool.arrange_store_recipe(&first.world, item, recipe::fixture());
+        key
+    });
+    drop((first, first_scene));
+
+    // Recreate the world, tool, and scene. The disk worker is the only route
+    // by which either previously sampled original can reach this session.
+    for change_second in [false, true] {
+        let (mut h, mut scene) = session();
+        h.tool.load_object_measurements(&root, h.world.agent_id, &grid);
+        h.tool.arrange_sync_recipes(&h.world, h.now);
+        if change_second {
+            h.world.inventory.items.get_mut(&h.second).unwrap().asset_id = Uuid::new_v4();
+        }
+        for frame in 0..48 {
+            auto_preparation_frame(&mut h, &scene);
+            for item in originals {
+                if !scene.has_arrange_template(item) && h.tool.arrange_restore_recipe(&h.world, item).is_some() {
+                    assert!(!change_second || item != h.second, "old recipe applied to changed inventory item");
+                    // The renderer tests exercise assembly; signal its success
+                    // here so the simulator scheduler sees the resident template.
+                    scene.install_test_arrange_template(item);
+                    h.tool.arrange_finished_restore(item);
+                }
+            }
+            if scene.has_arrange_template(h.first)
+                && (scene.has_arrange_template(h.second) || h.tool.prepare_samples().any(|(id, ..)| id == h.second))
+            {
+                break;
+            }
+            if frame == 0 {
+                // Both asynchronous reads are queued by this point. Wait for
+                // the same worker to pass them before advancing the fake clock.
+                assert!(
+                    scene_preview::read(keys[0])
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+        assert!(scene.has_arrange_template(h.first));
+        assert_eq!(scene.has_arrange_template(h.second), !change_second);
+        assert_eq!(
+            h.sends,
+            usize::from(change_second),
+            "only the changed original may submit a simulator rez"
+        );
+        if change_second {
+            assert!(h.tool.prepare_samples().any(|(id, ..)| id == h.second));
+        }
+    }
+    for key in keys {
+        scene_preview::remove(key);
+    }
+}

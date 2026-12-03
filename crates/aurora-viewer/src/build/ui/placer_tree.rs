@@ -262,6 +262,7 @@ struct RowResponse {
 pub(super) struct CacheBadges<'a> {
     pub scene: Option<&'a crate::scene::Scene>,
     pub info: &'a crate::build::object_info::ObjectInfoCache,
+    pub restores: &'a crate::build::arrange_restore::Restores,
     pub preparation: &'a crate::build::object_placer::prepare::Preparation,
 }
 type CacheBadge<'a> = (&'static str, egui::Color32, &'a str, Option<Duration>);
@@ -282,6 +283,8 @@ impl CacheBadges<'_> {
             )
         } else if let Some(stage) = self.preparation.item_stage(item) {
             ("clock-filled", p.amber, stage.0, Some(stage.1))
+        } else if let Some(elapsed) = self.restores.elapsed(item) {
+            ("clock-filled", p.amber, aurora_i18n::tr!("arrange-cache-working"), Some(elapsed))
         } else if let Some(why) = self.preparation.item_problem(item) {
             let icon = if self.preparation.retry_pending(item) {
                 "clock-filled"

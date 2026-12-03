@@ -291,6 +291,7 @@ fn write(folder: &Path, id: Uuid, record: ObjectInfo) -> io::Result<()> {
 impl super::BuildTool {
     pub(crate) fn load_object_measurements(&mut self, dir: &Path, agent: Uuid, grid: &str) {
         self.object_info = ObjectInfoCache::open(dir, agent, grid);
+        self.arrange_restores = super::arrange_restore::Restores::open(agent, grid);
     }
 
     /// The scene calls this once per visible cold original. Only a currently

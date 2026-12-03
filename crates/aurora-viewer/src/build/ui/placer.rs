@@ -228,6 +228,7 @@ fn picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mut Invent
     let cache = super::placer_tree::CacheBadges {
         scene,
         preparation: &tool.preparation,
+        restores: &tool.arrange_restores,
         info: &tool.object_info,
     };
     tool.ui.placer_tree.layer = Some(ui.layer_id());
@@ -462,6 +463,7 @@ fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mu
     let cache = super::placer_tree::CacheBadges {
         scene,
         preparation: &tool.preparation,
+        restores: &tool.arrange_restores,
         info: &tool.object_info,
     };
     let s = &mut tool.object_placer.sources;

@@ -1,6 +1,7 @@
-//! Draw-only instances of eligible inventory objects. All geometry and material
-//! references are session-local. Nothing is inserted into the object store,
-//! exported, or sent to the simulator. A pending appearance has a small placement ring.
+//! Draw-only instances of eligible inventory objects. Verified originals can retain
+//! appearance recipes in the viewer cache. GPU resources are always session-local.
+//! A pending appearance has a small placement ring.
+pub(crate) mod recipe;
 use super::{CullView, FaceDraw, GeomKey, Pass, Scene, blend_order, texture_importance, textures::TexSource};
 use crate::{
     app::inventory_drag::placer_cargo,
@@ -57,6 +58,7 @@ struct Template {
     authored: Option<(Vec3, Quat)>,
     native_plant: bool,
     static_flex: bool,
+    persistable: bool,
     // Immutable shape inputs allow a distant instance to stream its own LOD
     // even after the source object was removed. Cache one face map per level.
     shapes: HashMap<GeomKey, aurora_prim::params::VolumeParams>,
@@ -67,6 +69,7 @@ struct Template {
 #[derive(Default)]
 pub(super) struct Preview {
     templates: HashMap<Uuid, Template>,
+    restores: HashMap<Uuid, recipe::Restore>,
     template_revision: u64,
     scratch: Vec<PreviewInstance>,
     wanted: HashSet<Uuid>,
@@ -346,6 +349,9 @@ impl Scene {
     pub(super) fn clear_arrange_preview(&mut self, renderer: &mut Renderer) {
         let p = std::mem::take(&mut self.arrange_preview);
         self.arrange_preview.template_revision = p.template_revision.wrapping_add(1);
+        for (_, restore) in p.restores {
+            restore.release(self);
+        }
         for (_, sample) in p.templates {
             release_template(self, sample);
         }
@@ -778,6 +784,7 @@ impl Scene {
             max: Vec3::splat(f32::NEG_INFINITY),
             authored,
             static_flex: false,
+            persistable: tool.arrange_persistable_sample(item, source),
             shapes: Default::default(),
             lower: Default::default(),
             checked_lod: Default::default(),
@@ -789,6 +796,12 @@ impl Scene {
         for idx in family {
             let object = world.objects.get(idx)?;
             let gpu = self.gpu.get(idx)?;
+            sample.persistable &= object.render.local_volume.is_none()
+                && object.render.local_scale.is_none()
+                && object.render.local_fit.is_none()
+                && object.render.local_appearance.is_empty()
+                && object.render.blinn_phong_faces == 0
+                && object.media_url.is_empty();
             *stage = "high LOD mesh or geometry";
             let source_key = gpu.geom?;
             if let GeomKey::Mesh { id, .. } = source_key
@@ -830,6 +843,11 @@ impl Scene {
                 if f.pass == Pass::Hidden || f.fully_transparent() || f.water_exclusion() {
                     continue;
                 }
+                // Media surfaces belong to the current scene and have no ordinary disk asset.
+                if sample.persistable {
+                    let te = object.visual_texture_face(usize::from(f.te_index));
+                    sample.persistable = !te.has_media() && world.media.face_texture(&object.full_id, f.te_index, &te.texture).is_none();
+                }
                 let maps = [f.tex_id, f.aux_tex[0], f.aux_tex[1], f.aux_tex[2]];
                 if sample.faces.len() == MAX_TEMPLATE_FACES {
                     return None;
@@ -862,7 +880,7 @@ impl Scene {
         &mut self,
         renderer: &mut Renderer,
         world: &mut World,
-        tool: &BuildTool,
+        tool: &mut BuildTool,
         view: &CullView,
         visible: bool,
         highlights: bool,
@@ -874,6 +892,8 @@ impl Scene {
         self.arrange_preview.context = Some(context);
         if !tool.has_arrange_preview()
             && self.arrange_detail.is_empty()
+            && self.arrange_preview.restores.is_empty()
+            && tool.arrange_restoring_items().next().is_none()
             && self.arrange_preview.slots.is_empty()
             && self.arrange_preview.wanted.is_empty()
             && (self.arrange_preview.templates.is_empty() || self.arrange_preview.revision == Some(world.inventory.items.revision()))
@@ -929,8 +949,11 @@ impl Scene {
             p.wanted.extend(tool.arrange_visual_seed());
             p.wanted.extend(tool.preparing_items());
             if tool.open && tool.tool == Tool::ObjectPlacer && tool.local_mode {
-                p.active = tool.object_placer.sources.current_item(world);
+                let sources = &tool.object_placer.sources;
+                p.active = sources.current_item(world);
                 p.wanted.extend(p.active);
+                p.wanted
+                    .extend(tool.arrange_restoring_items().filter(|id| sources.pack_contains_original(id)));
             }
         }
         let items = &world.inventory.items;
@@ -957,6 +980,10 @@ impl Scene {
             }
         }
         p.wanted.retain(|id| placer_cargo(world, *id).is_some_and(|row| row.id == *id));
+        tool.arrange_retain_restores(&p.wanted);
+        for (_, restore) in p.restores.extract_if(|id, _| !p.wanted.contains(id)) {
+            restore.release(self);
+        }
         p.retry.retain(|id, _| p.wanted.contains(id));
         p.membership.retain(|id, _| p.wanted.contains(id));
         p.progress.retain(|id, _| p.wanted.contains(id));
@@ -976,7 +1003,12 @@ impl Scene {
         // Passive world references stream alongside the temporary roots. Keep room
         // for both sets, the publication seed and the pointer.
         let mut priority = [None; 2 * crate::build::object_placer::MAX_CACHE_SAMPLES + 2];
-        for id in tool.preparing_items().chain(tool.arrange_visual_seed()).chain(p.active) {
+        for id in tool
+            .preparing_items()
+            .chain(tool.arrange_visual_seed())
+            .chain(p.active)
+            .chain(tool.arrange_restoring_items())
+        {
             if p.wanted.contains(&id) && !priority.contains(&Some(id)) {
                 if let Some(slot) = priority.iter_mut().find(|slot| slot.is_none()) {
                     *slot = Some(id);
@@ -1031,7 +1063,40 @@ impl Scene {
             };
             let trace = (log::log_enabled!(log::Level::Debug) && tool.preparing_items().any(|item| item == *id)).then(Instant::now);
             let mut stage = "capture";
-            let template = self.capture_arrange_template(renderer, world, tool, *id, &mut p.membership, &mut p.progress, &mut stage);
+            let recipe = tool.arrange_restore_recipe(world, *id);
+            if let Some(previous) = p.restores.get(id)
+                && !recipe.as_ref().is_some_and(|current| previous.matches(current))
+                && let Some(stale) = p.restores.remove(id)
+            {
+                stale.release(self);
+            }
+            let template = if let Some(recipe) = recipe {
+                let restore = p.restores.entry(*id).or_insert_with(|| recipe::Restore::new(recipe));
+                match restore.advance(self, renderer, *id) {
+                    recipe::Status::Pending => continue,
+                    recipe::Status::Failed => {
+                        if let Some(failed) = p.restores.remove(id) {
+                            failed.release(self);
+                        }
+                        tool.arrange_reject_recipe(world, *id);
+                        continue;
+                    }
+                    recipe::Status::Ready(template) => {
+                        // Successful reconstruction transferred all pins to the template.
+                        p.restores.remove(id);
+                        tool.arrange_finished_restore(*id);
+                        Some(*template)
+                    }
+                }
+            } else if tool.arrange_restoring_items().any(|restoring| restoring == *id) {
+                continue;
+            } else {
+                let sample = self.capture_arrange_template(renderer, world, tool, *id, &mut p.membership, &mut p.progress, &mut stage);
+                if let Some(recipe) = sample.as_ref().and_then(|t| recipe::PreviewRecipe::capture(t, self)) {
+                    tool.arrange_store_recipe(world, *id, recipe);
+                }
+                sample
+            };
             if let Some(at) = trace {
                 p.capture_traces
                     .entry(*id)
