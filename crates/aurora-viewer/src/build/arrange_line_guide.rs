@@ -119,6 +119,9 @@ impl GuidePath {
 /// Cached independently of draft status and member poses. A Make Live receipt
 /// changes the journal revision without changing other rows' displayed paths.
 pub(super) struct SavedGuide {
+    pub(super) number: u64,
+    pub(super) first_join: Option<super::arrange_line::snapping::Join>,
+    pub(super) last_join: Option<super::arrange_line::snapping::Join>,
     mode: super::arrange_line::LineMode,
     leading_spans: u8,
     smooth: bool,
@@ -150,7 +153,38 @@ impl SavedGuide {
             .map(|(_, p)| *p)
             .collect();
         let raw = Path::with_prefix(row.mode, &anchors, row.smooth, row.leading_spans);
+        use super::arrange_line::snapping::Join;
+        // An endpoint connects to its nearest span, never the entire chain.
+        let first_ends_at = if row.leading_spans > 0 || row.mode == LineMode::Continuous {
+            3.min(anchors.len())
+        } else {
+            anchors.len()
+        };
+        let last_starts_at = match row.mode {
+            LineMode::Continuous => anchors.len().saturating_sub(3),
+            _ => (usize::from(row.leading_spans) * 2).min(anchors.len()),
+        };
+        let (first_join, last_join) = if row.mode == LineMode::Legacy {
+            let samples = if row.smooth && anchors.len() > 2 {
+                super::arrange_line_geometry::LEGACY_SUBDIVISIONS + 1
+            } else {
+                2
+            };
+            let n = samples.min(raw.points.len());
+            (
+                Join::legacy_span(&raw.points[..n], true),
+                Join::legacy_span(&raw.points[raw.points.len() - n..], false),
+            )
+        } else {
+            (
+                Join::at_end(&anchors[..first_ends_at], true),
+                Join::at_end(&anchors[last_starts_at..], false),
+            )
+        };
         Self {
+            number: row.number,
+            first_join,
+            last_join,
             mode: row.mode,
             leading_spans: row.leading_spans,
             smooth: row.smooth,

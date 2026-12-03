@@ -18,7 +18,7 @@ Make Live can keep up to six eligible submissions outstanding on the same parcel
 
 ## Testing on a parcel
 
-Use the [Windows walkthrough](../tools/arrange-windows/TRY.md) for a 300-entry timing comparison against Build 29, the Mossy Rock cache case, input during publication and group placement on stepped ground. Measure time to the last visible copy separately from time to the final confirmation. For count comparisons, run the timed batch without edits, then exercise the eraser in a separate batch.
+Use the [Windows walkthrough](SCENE_BUILDER_33_WALKTHROUGH.md) for a 300-entry timing comparison against Build 29, the Mossy Rock cache case, input during publication and group placement on stepped ground. Measure time to the last visible copy separately from time to the final confirmation. For count comparisons, run the timed batch without edits, then exercise the eraser in a separate batch.
 
 ## Controlled comparison
 

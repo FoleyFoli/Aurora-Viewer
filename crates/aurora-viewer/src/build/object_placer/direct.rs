@@ -676,14 +676,12 @@ impl BuildTool {
             if self.arrange_brush.erasing {
                 return;
             }
-            if !mods.alt && !self.object_placer.world_menu_paused {
-                if self.arrange_brush.drawing
-                    && let Some(scene) = scene
-                {
-                    self.brush_point(world, s, scene, cursor, false);
-                }
-                let ids = std::mem::take(&mut self.arrange_brush.pending_finalize);
-                self.finalize_local_edit(world, &ids);
+            if !mods.alt
+                && !self.object_placer.world_menu_paused
+                && self.arrange_brush.drawing
+                && let Some(scene) = scene
+            {
+                self.brush_point(world, s, scene, cursor, false);
             }
             self.brush_blocked();
             return;

@@ -7,7 +7,6 @@ use std::ops::RangeInclusive;
 #[derive(Clone, Copy)]
 pub(super) enum Unit {
     Metres,
-    Dimension,
     Degrees,
     Percent,
     Count,
@@ -16,7 +15,7 @@ pub(super) enum Unit {
 impl Unit {
     fn step(self) -> f64 {
         match self {
-            Self::Metres | Self::Dimension => 0.01,
+            Self::Metres => 0.01,
             Self::Degrees => 0.1,
             Self::Percent | Self::Count => 1.0,
         }
@@ -25,7 +24,6 @@ impl Unit {
     fn decimals(self) -> usize {
         match self {
             Self::Metres => 2,
-            Self::Dimension => 3,
             Self::Degrees => 1,
             Self::Percent | Self::Count => 0,
         }
@@ -33,7 +31,7 @@ impl Unit {
 
     fn suffix(self) -> &'static str {
         match self {
-            Self::Metres | Self::Dimension => " m",
+            Self::Metres => " m",
             Self::Degrees => "°",
             Self::Percent => "%",
             Self::Count => "",

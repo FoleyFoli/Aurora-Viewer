@@ -7,6 +7,10 @@ use std::sync::Arc;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PreviewRecipe {
+    // Older records cannot distinguish authored fallback-looking faces from
+    // captures made before the server texture entry or material was applied.
+    #[serde(default)]
+    verified_appearance: bool,
     shapes: Vec<Shape>,
     faces: Vec<RecipeFace>,
     size: [f32; 3],
@@ -197,6 +201,27 @@ impl RecipeFace {
         })
     }
 
+    fn resembles_unresolved_material(&self) -> bool {
+        if self.base_color != [1.; 4] || self.maps[1..].iter().any(|id| !id.is_nil()) {
+            return false;
+        }
+        if self.pbr_alpha.is_some() {
+            // The standard pending glTF material is opaque white, fully metallic,
+            // fully rough, and has neither a base texture nor an emissive factor.
+            self.maps[0].is_nil()
+                && self.pbr_alpha == Some(0)
+                && !self.two_sided
+                && self.params[1..] == [1., 1., 0.5]
+                && self.emissive[..3] == [0.; 3]
+        } else {
+            self.maps[0] == aurora_prim::te::DEFAULT_TEXTURE
+                && self.legacy_alpha.is_none()
+                && self.flags & (flags::FULLBRIGHT | flags::PLANAR | flags::LEGACY_MAT) == 0
+                && self.uv_st == [1., 1., 0., 0.]
+                && self.emissive == [0.; 4]
+        }
+    }
+
     fn valid(&self, shapes: usize) -> bool {
         usize::from(self.shape) < shapes
             && self.flags & !APPEARANCE_FLAGS == 0
@@ -250,6 +275,10 @@ impl RecipeFace {
 }
 
 impl PreviewRecipe {
+    pub(crate) fn can_restore(&self) -> bool {
+        self.valid() && (self.verified_appearance || !self.faces.iter().any(RecipeFace::resembles_unresolved_material))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         !self.shapes.is_empty()
             && self.shapes.len() <= self.faces.len()
@@ -266,6 +295,7 @@ impl PreviewRecipe {
         }
         let (size, rotation) = t.authored?;
         let mut recipe = Self {
+            verified_appearance: true,
             shapes: Vec::new(),
             faces: Vec::with_capacity(t.faces.len()),
             size: size.to_array(),
@@ -489,6 +519,7 @@ pub(crate) fn fixture() -> PreviewRecipe {
         glow: false,
     };
     PreviewRecipe {
+        verified_appearance: true,
         shapes: vec![Shape::Volume {
             raw: VolumeParams::default().to_raw(),
             sculpt: None,
@@ -504,6 +535,34 @@ pub(crate) fn fixture() -> PreviewRecipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_recipes_with_indeterminate_draws_are_verified_again() {
+        let mut old_json = serde_json::to_value(fixture()).unwrap();
+        old_json.as_object_mut().unwrap().remove("verified_appearance");
+        let mut saved: PreviewRecipe = serde_json::from_value(old_json).unwrap();
+        saved.faces[0].maps[0] = aurora_prim::te::BLANK_TEXTURE;
+        assert!(saved.can_restore(), "the simulator-authored blank texture is distinct");
+        saved.faces[0].maps[0] = Uuid::new_v4();
+        assert!(saved.can_restore(), "old textured caches remain usable");
+
+        let mut fallback = saved.faces[0].clone();
+        fallback.maps[0] = aurora_prim::te::DEFAULT_TEXTURE;
+        saved.faces.push(fallback);
+        assert!(!saved.can_restore(), "one unresolved face can spoil a linked object");
+        let face = &mut saved.faces[1];
+        face.maps[0] = Uuid::nil();
+        face.flags = flags::PBR;
+        face.params = [0., 1., 1., 0.5];
+        face.pbr_alpha = Some(0);
+        assert!(!saved.can_restore(), "an unresolved default glTF draw also needs recapture");
+        saved.faces[1].base_color[0] = 0.4;
+        assert!(saved.can_restore(), "a distinctive color-only material is valid");
+        saved.faces[1].base_color[0] = 1.;
+        saved.verified_appearance = true;
+        let new: PreviewRecipe = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+        assert!(new.can_restore(), "verified intentional defaults survive the next session");
+    }
 
     #[test]
     fn arrange_recipe_restores_cpu_appearance_and_uses_current_draw_ranges() {

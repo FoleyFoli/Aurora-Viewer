@@ -29,6 +29,9 @@ pub(in crate::build) struct LayoutInputs {
     filter_revision: u64,
     random_item: bool,
     slope: bool,
+    stable_terrain: bool,
+    max_slope: f32,
+    offset_revision: u64,
     transform: LayoutTransform,
     mode: SurfaceMode,
     cap: Option<u32>,
@@ -37,7 +40,7 @@ pub(in crate::build) struct LayoutInputs {
 
 impl ObjectPlacer {
     pub(in crate::build) fn layout_inputs(
-        &self,
+        &mut self,
         world: &World,
         scene: &Scene,
         transform: LayoutTransform,
@@ -52,6 +55,9 @@ impl ObjectPlacer {
             filter_revision: self.sources.filter_revision,
             random_item: self.sources.random,
             slope: self.follow_slope,
+            stable_terrain: self.stable_terrain,
+            max_slope: self.max_slope_degrees,
+            offset_revision: self.offsets.poll_revision(),
             transform,
             mode: self.mode,
             cap: self.max_li,
@@ -80,15 +86,18 @@ impl ObjectPlacer {
 
     pub(in crate::build) fn draft_scale_class(&self, world: &World, item: Uuid) -> PlacementScale {
         use PlacementScale::*;
-        let Some(sample) = self.samples.get(&item) else { return Waiting };
         let Some(source) = world.inventory.items.get(&item) else {
             return Waiting;
         };
-        if !sample.fresh_rez || sample.asset != source.asset_id || object_placer_source::object(&world.inventory, item) != Some(item) {
+        if object_placer_source::object(&world.inventory, item) != Some(item) {
             return Waiting;
         }
         if crate::world::inventory::actions::held(&world.inventory, source) & crate::world::inventory::actions::MODIFY == 0 {
             return Restricted;
+        }
+        let Some(sample) = self.samples.get(&item) else { return Waiting };
+        if !sample.fresh_rez || sample.asset != source.asset_id {
+            return Waiting;
         }
         let Some(idx) = world.objects.index_of_uuid(&sample.root) else {
             return sample.prepared_scale.unwrap_or(Waiting);
@@ -262,6 +271,7 @@ impl BuildTool {
         start: usize,
         line_headings: Option<&[f32]>,
         direct: bool,
+        mut accepted: Option<&mut Vec<usize>>,
     ) -> Vec<DraftEntry> {
         if world.teleporting
             || !self.draft_context_matches(world)
@@ -279,10 +289,29 @@ impl BuildTool {
             .arrange_line
             .as_ref()
             .map_or(self.arrange_brush.transform, |line| line.transform);
+        let mode = self
+            .arrange_line
+            .as_ref()
+            .and_then(|line| line.surface)
+            .unwrap_or(self.object_placer.mode);
+        let line = line_headings.is_some();
+        let brush = !line && !direct;
+        let stable = if brush {
+            self.arrange_brush.stable_ground
+        } else {
+            mode == SurfaceMode::Stable || (mode == SurfaceMode::Terrain && self.object_placer.stable_terrain)
+        };
+        let tool_height = if line {
+            self.arrange_line.as_ref().map_or(0., |line| line.height)
+        } else if brush {
+            self.arrange_brush.height
+        } else {
+            0.
+        };
+        self.object_placer.base_surfaces.sample_roots = self.staged_root_indices(world);
         let p = &mut self.object_placer;
         // Line candidates obey the line's LI policy, including the explicitly
         // selected first slot. Drafts can exceed a parcel's total capacity.
-        let line = line_headings.is_some();
         let eligible = |item| {
             if p.max_li.is_none() && p.allow_unmeasured {
                 return true;
@@ -327,12 +356,9 @@ impl BuildTool {
                 continue;
             }
             let normal = hit.normal.normalize_or(Vec3::Z);
-            // Line and Brush offset their own picked hits before sampling.
-            let user_offset = if direct {
-                p.prepare_offset(item).unwrap_or_else(|| p.current_offset(item))
-            } else {
-                0.
-            };
+            // A mixed pack can have a different correction at every stop or dab.
+            // Do not stamp with zero while an existing correction loads from disk.
+            let Some(user_offset) = p.prepare_offset(item) else { continue };
             let tangent = line_headings.map_or(0., |headings| headings[i]);
             let tilt = if p.follow_slope {
                 Quat::from_rotation_arc(Vec3::Z, normal)
@@ -381,7 +407,8 @@ impl BuildTool {
             let size = if scalable { desired } else { authored_size };
             let scale = size / authored_size;
             let mut rotation = (tilt * Quat::from_rotation_z(heading + tangent) * authored_rotation).normalize();
-            let contact = hit.point + placement_axis(p.follow_slope, normal) * user_offset;
+            let axis = placement_axis(p.follow_slope, normal);
+            let contact = hit.point + axis * user_offset;
             let mut root = place::landing(
                 &super::super::Bounds {
                     center: Vec3::ZERO,
@@ -422,6 +449,23 @@ impl BuildTool {
                     }
                 }
             }
+            if stable {
+                let raw = SurfaceHit {
+                    point: hit.point - if line { Vec3::Z } else { axis } * tool_height,
+                    ..*hit
+                };
+                let shape = super::super::placer_surface::SupportAsset {
+                    root_on_surface: root - (contact - raw.point),
+                    item,
+                    rotation,
+                    scale,
+                    authored: authored_rotation,
+                    size,
+                };
+                if !p.base_surfaces.supports_asset(world, scene, raw, shape, p.max_slope_degrees) {
+                    continue;
+                }
+            }
             if !world.rlva_can_place_at(root) || Self::region_at(world, root).is_none_or(|(r, _)| r != region) {
                 continue;
             }
@@ -437,6 +481,9 @@ impl BuildTool {
             }
             // Hover may run at display refresh. Allocate persistent UUIDs only
             // at the accepted gesture, before the journal append.
+            if let Some(indices) = accepted.as_deref_mut() {
+                indices.push(i);
+            }
             entries.push(DraftEntry {
                 id: Uuid::nil(),
                 item,
@@ -480,11 +527,7 @@ impl BuildTool {
             return false;
         }
         self.status.clear();
-        if group.is_some() && self.local_mode && self.draft_session.finalize_after_edits {
-            self.arrange_brush.pending_finalize.extend(ids);
-        } else {
-            self.submit_live_entries(world, &ids);
-        }
+        self.submit_live_entries(world, &ids);
         true
     }
 
@@ -519,7 +562,7 @@ impl BuildTool {
             })
         } else {
             p.parcel
-                .pick(world, scene, ray, far, p.mode, &mut p.candidates, Instant::now(), excluded)
+                .pick(world, scene, ray, far, p.mode.exact(), &mut p.candidates, Instant::now(), excluded)
         };
         let Some(hit) = hit.filter(|h| {
             settings.select_limit().is_none_or(|d| h.point.distance(world.agent.position) <= d) && world.rlva_can_place_at(h.point)
@@ -579,7 +622,7 @@ impl BuildTool {
 
     fn update_direct_draft_hit(&mut self, world: &World, scene: &Scene, hit: SurfaceHit, ray: (Vec3, Vec3), item: Uuid) -> bool {
         self.object_placer.draft_input.panel_dirty = false;
-        let entries = self.draft_at_hits(world, scene, &[hit], 0, 0, None, true);
+        let entries = self.draft_at_hits(world, scene, &[hit], 0, 0, None, true, None);
         if entries.is_empty() {
             self.clear_draft_aims();
             return false;

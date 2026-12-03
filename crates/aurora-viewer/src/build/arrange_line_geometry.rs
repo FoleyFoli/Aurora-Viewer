@@ -59,6 +59,49 @@ pub(super) fn basic_controls(start: Vec3, guide: Vec3, end: Vec3) -> [Vec3; 4] {
     [start, start + incoming * fraction, end - outgoing * fraction, end]
 }
 
+fn flatten_cubic([a, b, c, d]: [Vec3; 4], depth: u8, edge: &mut impl FnMut(Vec3, Vec3, Vec3)) {
+    // Distance to the finite chord also catches collinear reversals and closed loops.
+    // Length excess catches reversals inside a chord with nonmonotonic handles.
+    let chord = d - a;
+    let deviation = |handle: Vec3| {
+        let t = ((handle - a).dot(chord) / chord.length_squared().max(f32::EPSILON)).clamp(0., 1.);
+        (a + chord * t).distance_squared(handle)
+    };
+    let tolerance = 0.0025;
+    if depth == 12
+        || (deviation(b).max(deviation(c)) <= tolerance * tolerance
+            && a.distance(b) + b.distance(c) + c.distance(d) - chord.length() <= tolerance)
+    {
+        edge(d, b - a, d - c);
+        return;
+    }
+    let ab = a.midpoint(b);
+    let bc = b.midpoint(c);
+    let cd = c.midpoint(d);
+    let abc = ab.midpoint(bc);
+    let bcd = bc.midpoint(cd);
+    let mid = abc.midpoint(bcd);
+    flatten_cubic([a, ab, abc, mid], depth + 1, edge);
+    flatten_cubic([mid, bcd, cd, d], depth + 1, edge);
+}
+
+/// Uses the same subdivision and summation order as object spacing without
+/// allocating all the samples and derivatives for each magnetic guide query.
+pub(super) fn span_length(controls: &[Vec3]) -> f32 {
+    let curve = match controls {
+        [a, b] => return a.distance(*b),
+        [a, b, c] => basic_controls(*a, *b, *c),
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return 0.,
+    };
+    let mut length = 0.;
+    let mut previous = curve[0];
+    flatten_cubic(curve, 0, &mut |point, _, _| {
+        length += previous.distance(point);
+        previous = point;
+    });
+    length
+}
 #[derive(Default)]
 pub(super) struct Path {
     pub points: Vec<Vec3>,
@@ -75,36 +118,10 @@ impl Path {
     fn segment(&mut self, points: &[Vec3]) {
         match points {
             [a, b] => self.push_edge(*b, *b - *a, *b - *a),
-            [a, guide, end] => self.cubic(basic_controls(*a, *guide, *end), 0),
-            [a, b, c, d] => self.cubic([*a, *b, *c, *d], 0),
+            [a, guide, end] => flatten_cubic(basic_controls(*a, *guide, *end), 0, &mut |p, b, c| self.push_edge(p, b, c)),
+            [a, b, c, d] => flatten_cubic([*a, *b, *c, *d], 0, &mut |p, b, c| self.push_edge(p, b, c)),
             _ => {}
         }
-    }
-
-    fn cubic(&mut self, [a, b, c, d]: [Vec3; 4], depth: u8) {
-        // Distance to the finite chord also catches collinear reversals and closed loops.
-        // Length excess catches reversals inside a chord with nonmonotonic handles.
-        let chord = d - a;
-        let deviation = |handle: Vec3| {
-            let t = ((handle - a).dot(chord) / chord.length_squared().max(f32::EPSILON)).clamp(0., 1.);
-            (a + chord * t).distance_squared(handle)
-        };
-        let tolerance = 0.0025;
-        if depth == 12
-            || (deviation(b).max(deviation(c)) <= tolerance * tolerance
-                && a.distance(b) + b.distance(c) + c.distance(d) - chord.length() <= tolerance)
-        {
-            self.push_edge(d, b - a, d - c);
-            return;
-        }
-        let ab = a.midpoint(b);
-        let bc = b.midpoint(c);
-        let cd = c.midpoint(d);
-        let abc = ab.midpoint(bc);
-        let bcd = bc.midpoint(cd);
-        let mid = abc.midpoint(bcd);
-        self.cubic([a, ab, abc, mid], depth + 1);
-        self.cubic([mid, bcd, cd, d], depth + 1);
     }
 
     #[cfg(test)]
@@ -234,33 +251,6 @@ pub(super) fn snap_path(cam: &Cam, poly: &[Vec3], cursor: (f32, f32), radius: f3
     projected_path_hit(cam, poly, cursor, radius).map(|(_, at, distance)| (at, distance))
 }
 
-/// Constrain the outgoing control leg to the nearest perpendicular in plan view.
-/// Height remains the picked surface height. Either side of the pivot is valid.
-pub(super) fn right_angle(before: Vec3, pivot: Vec3, point: Vec3, tolerance_degrees: f32) -> Option<Vec3> {
-    let incoming = (pivot - before).truncate().try_normalize()?;
-    let outgoing = (point - pivot).truncate();
-    let direction = outgoing.try_normalize()?;
-    if incoming.dot(direction).abs() > tolerance_degrees.to_radians().sin() {
-        return None;
-    }
-    let normal = incoming.perp();
-    Some((pivot.truncate() + normal * normal.dot(outgoing)).extend(point.z))
-}
-
-/// Keep a new span on the forward ray of the previous end tangent in plan view.
-pub(super) fn forward_tangent(start: Vec3, guide: Vec3, join: Vec3, point: Vec3, tolerance_degrees: f32) -> Option<Vec3> {
-    let [a, b, c, _] = basic_controls(start, guide, join);
-    // When an endpoint derivative vanishes, the first distinct control gives
-    // the direction of travel arbitrarily close to that endpoint.
-    let incoming = [c, b, a].into_iter().find(|p| *p != join)?;
-    let incoming = (join - incoming).truncate().try_normalize()?;
-    let outgoing = (point - join).truncate();
-    if incoming.dot(outgoing.try_normalize()?) < tolerance_degrees.to_radians().cos() {
-        return None;
-    }
-    Some((join.truncate() + incoming * incoming.dot(outgoing)).extend(point.z))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,32 +302,6 @@ mod tests {
         let (centres, tangents) = curve.stops(1, 40.);
         assert_eq!(centres, vec![Vec3::ZERO]);
         assert!(tangents[0].abs_diff_eq(Vec3::Y, 0.0001));
-    }
-
-    #[test]
-    fn arrange_line_continuous_tangent_uses_forward_curve_direction_and_keeps_height() {
-        let a = Vec3::ZERO;
-        let b = Vec3::X * 6.;
-        let join = b + Vec3::Y * 4.;
-        let near = join + Vec3::new(0.1, 5., 2.);
-        assert_eq!(forward_tangent(a, b, join, near, 5.), Some(Vec3::new(6., 9., 2.)));
-        assert!(forward_tangent(a, b, join, join - Vec3::Y, 5.).is_none());
-        assert!(forward_tangent(a, b, b + Vec3::Z, near, 5.).is_none());
-        assert!(forward_tangent(a, a, a, near, 5.).is_none());
-        // A folded-back basic handle can collapse to a straight from A to C.
-        let joined = Vec3::X * 3.;
-        assert_eq!(forward_tangent(a, b, joined, b, 5.), Some(b));
-    }
-
-    #[test]
-    fn arrange_line_angle_snap_uses_local_heading_and_keeps_elevation() {
-        let pivot = Vec3::new(4., 4., 2.);
-        let at = Vec3::new(7., 1.1, 8.);
-        let snapped = right_angle(Vec3::ZERO, pivot, at, 5.).unwrap();
-        assert!(pivot.truncate().dot((snapped - pivot).truncate()).abs() < 0.0001);
-        assert_eq!(snapped.z, at.z);
-        assert!(right_angle(Vec3::ZERO, pivot, Vec3::new(8., 4., 0.), 5.).is_none());
-        assert!(right_angle(pivot, pivot, at, 5.).is_none());
     }
 
     #[test]

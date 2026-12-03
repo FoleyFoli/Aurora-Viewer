@@ -37,7 +37,7 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
             let selected = tool.placement_group.count() > 0;
             let can_scale = selected && can_scale;
             let g = &tool.placement_group;
-            let offset = number_row(
+            let (offset, restore_offset) = number_row(
                 ui,
                 tr!("placer-offset-amount"),
                 f64::from(g.offset),
@@ -45,9 +45,9 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 -128.0..=128.0,
                 selected,
                 "",
-                None,
-            )
-            .0;
+                Some((p, tr!("scene-restore-offset"), selected && g.offset != 0.)),
+            );
+            let offset = if restore_offset { Some(0.) } else { offset };
             let rotation = number_row(
                 ui,
                 tr!("placer-rotation"),

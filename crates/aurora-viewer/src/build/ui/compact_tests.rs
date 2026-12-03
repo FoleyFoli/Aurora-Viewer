@@ -4345,27 +4345,21 @@ fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_av
         let rect = text(i, key).unwrap_or_else(|| panic!("missing {key}"));
         click_at(i, rect.center());
     };
-    assert!(text(&mut i, "placer-random").is_none());
-    assert!(text(&mut i, "placer-scene").is_none());
-    assert!(text(&mut i, "arrange-placement").unwrap().bottom() < text(&mut i, "placer-offset-amount").unwrap().top());
-    assert!(text(&mut i, "placer-offset-amount").unwrap().left() > text(&mut i, "build-compact-transform").unwrap().left());
+    assert!(text(&mut i, "placer-random").is_some());
+    assert!(text(&mut i, "placer-upright").is_some());
+    assert!(text(&mut i, "placer-upright").unwrap().left() > text(&mut i, "arrange-placement").unwrap().left());
     click_header(&mut i, "build-compact-transform");
     click_header(&mut i, "arrange-placement");
-    assert!(text(&mut i, "placer-upright").is_some());
     assert!(text(&mut i, "placer-offset-amount").is_none());
-    click_header(&mut i, "arrange-object-options");
-    assert!(text(&mut i, "arrange-cache-terrain").is_some());
+    assert!(text(&mut i, "placer-scene").is_none());
     assert!(text(&mut i, "placer-random").is_some());
-    assert!(text(&mut i, "placer-random").unwrap().left() > text(&mut i, "arrange-object-options").unwrap().left());
-    assert!(text(&mut i, "placer-upright").unwrap().left() > text(&mut i, "arrange-placement").unwrap().left());
-    // Settings persist independently of egui's frame and widget memory.
     let saved = serde_json::to_string(&i.settings).unwrap();
     let restored: BuildSettings = serde_json::from_str(&saved).unwrap();
-    assert!(restored.arrange_object_options_open && restored.arrange_placement_open && !restored.arrange_transform_open);
-    let old: BuildSettings = serde_json::from_str("{}").unwrap();
-    assert!(!old.arrange_object_options_open && !old.arrange_placement_open && old.arrange_transform_open);
-    click_header(&mut i, "arrange-object-options");
-    click_header(&mut i, "arrange-placement");
+    assert!(!restored.arrange_placement_open && !restored.arrange_transform_open);
+    let defaults: BuildSettings = serde_json::from_str("{}").unwrap();
+    assert!(defaults.arrange_placement_open && defaults.arrange_transform_open);
+    let old: BuildSettings = serde_json::from_str(r#"{"arrange_placement_open":false}"#).unwrap();
+    assert!(old.arrange_placement_open);
     i.tool.set_brush_enabled(&i.world, true);
     for key in ["arrange-brush-radius", "arrange-brush-spacing", "arrange-brush-density"] {
         assert!(text(&mut i, key).is_some(), "brush control {key}");
@@ -4373,7 +4367,7 @@ fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_av
     assert!(text(&mut i, "arrange-avoid-crowding").is_none());
     i.tool.set_brush_enabled(&i.world, false);
     i.tool.begin_arrange_line(&i.world);
-    assert!(text(&mut i, "arrange-placement").unwrap().bottom() < text(&mut i, "arrange-line-straight").unwrap().top());
+    assert!(text(&mut i, "arrange-line-straight").unwrap().bottom() < text(&mut i, "arrange-placement").unwrap().top());
     assert!(text(&mut i, "arrange-line-straight").unwrap().bottom() < text(&mut i, "build-compact-transform").unwrap().top());
 }
 
@@ -4555,7 +4549,7 @@ fn placement_rail_replaces_edits_in_the_same_build_window() {
         let window = inspector.ctx.memory(|m| m.area_rect(egui::Id::unique(INSPECTOR_ID))).unwrap();
         assert_eq!(original, window);
         let visible = |label: &str| texts.iter().any(|(text, rect)| text == label && window.contains_rect(*rect));
-        assert_eq!(visible(aurora_i18n::tr!("arrange-object-options")), expected == Tool::ObjectPlacer);
+        assert_eq!(visible(aurora_i18n::tr!("placer-random")), expected == Tool::ObjectPlacer);
         assert_eq!(visible(aurora_i18n::tr!("build-compact-select-face")), expected == Tool::Edit);
     }
 }

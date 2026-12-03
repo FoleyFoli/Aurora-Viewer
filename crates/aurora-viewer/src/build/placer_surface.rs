@@ -27,6 +27,12 @@ impl SurfaceMode {
     pub(super) fn scene(self) -> bool {
         matches!(self, Self::Scene | Self::Stable)
     }
+    /// Inventory placement verifies support after choosing the actual asset and
+    /// its scale. Keep the visible contact until that test, including on a rail.
+    pub(in crate::build) fn exact(self) -> Self {
+        if self == Self::Stable { Self::Scene } else { self }
+    }
+
     fn pick_policy(self) -> SupportPick {
         if self == Self::Stable {
             SupportPick::Stable
@@ -146,6 +152,15 @@ pub(super) struct GroupSurfaces {
     masks: crate::scene::picking::PlacementMasks,
 }
 
+pub(in crate::build) struct SupportAsset {
+    pub root_on_surface: Vec3,
+    pub item: Uuid,
+    pub rotation: glam::Quat,
+    pub scale: Vec3,
+    pub authored: glam::Quat,
+    pub size: Vec3,
+}
+
 impl GroupSurfaces {
     pub(super) fn aim(
         &mut self,
@@ -184,6 +199,89 @@ impl GroupSurfaces {
             );
         }
         ground_ray(world, ray, nearest).or(front)
+    }
+
+    pub(in crate::build) fn supports_asset(
+        &mut self,
+        world: &World,
+        scene: &Scene,
+        hit: SurfaceHit,
+        shape: SupportAsset,
+        max_slope: f32,
+    ) -> bool {
+        let SupportAsset {
+            root_on_surface,
+            item,
+            rotation,
+            scale,
+            authored,
+            size,
+        } = shape;
+        let mut hit = hit;
+        let axes = if let Some((lo, hi)) = scene.arrange_base_bounds(world, item) {
+            // Inset from the outline to tolerate a deliberate small overhang.
+            let n = hit.normal.normalize_or(Vec3::Z);
+            let center = root_on_surface + rotation * ((authored.inverse() * ((lo + hi) * 0.5)) * scale);
+            hit.point = center - n * (center - hit.point).dot(n);
+            let half = (hi - lo) * 0.4;
+            [Vec3::X * half.x.max(0.015), Vec3::Y * half.y.max(0.015)].map(|v| rotation * ((authored.inverse() * v) * scale))
+        } else {
+            // A source without mesh data uses the inner part of its measured
+            // dimensions until the actual base is available to the renderer.
+            [rotation * Vec3::X * size.x * 0.30, rotation * Vec3::Y * size.y * 0.30]
+        };
+        self.supports_base(world, scene, hit, axes, max_slope)
+    }
+
+    /// Probe around the base of this copy in a narrow slab about the picked
+    /// plane. Nearby coplanar prims may share support across a mesh seam.
+    pub(in crate::build) fn supports_base(
+        &mut self,
+        world: &World,
+        scene: &Scene,
+        hit: SurfaceHit,
+        axes: [Vec3; 2],
+        max_slope: f32,
+    ) -> bool {
+        let n = hit.normal.normalize_or_zero();
+        let min_z = max_slope.clamp(0., 90.).to_radians().cos().max(0.0);
+        if n.z <= 0.0001 || n.z + 1e-6 < min_z {
+            return false;
+        }
+        let tolerance = 0.12;
+        for axis in axes {
+            // Project the inset radius onto the plane. A measured contact patch
+            // can be very slim (trunk, pole), so preserve its actual width.
+            let tangent = Vec3::new(axis.x, axis.y, -(axis.x * n.x + axis.y * n.y) / n.z);
+            for sign in [-1., 1.] {
+                let expected = hit.point + sign * tangent;
+                let accepted = |point: Vec3, normal: Vec3| {
+                    (point - expected).dot(n).abs() <= tolerance && normal.z + 1e-6 >= min_z && normal.dot(n) >= 0.8
+                };
+                if terrain(world, expected).is_some_and(|h| accepted(h.point, h.normal)) {
+                    continue;
+                }
+                if hit.target.is_none() {
+                    return false;
+                }
+                let ray = (expected + n * tolerance, -n);
+                let mut supported = false;
+                scene.placer_faces_excluding(
+                    world,
+                    ray,
+                    2. * tolerance,
+                    SupportPick::Exact,
+                    &mut self.candidates,
+                    |idx| self.sample_roots.contains_member(world, idx),
+                    &mut self.masks,
+                    |_, t, normal| supported |= accepted(ray.0 + ray.1 * t, normal),
+                );
+                if !supported {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// One direct heightmap sample; the optional shorter downward cast tests
@@ -863,6 +961,16 @@ impl ParcelBudget {
     /// this parcel, including after a resize. Never use these for admission.
     pub(super) fn display_reading(&self) -> Option<(i32, i32)> {
         self.display_report().map(|r| (r.info.sim_total_prims, r.info.sim_max_prims))
+    }
+
+    pub(super) fn display_revision(&self) -> Option<Instant> {
+        self.display_report().map(|report| report.at)
+    }
+
+    pub(super) fn display_covers(&self, world: &World, position: Vec3) -> bool {
+        self.display_report()
+            .zip(Cell::at(world, position))
+            .is_some_and(|(report, cell)| report.covers(cell))
     }
 
     pub(super) fn display_parcel(&self) -> Option<(i32, (RegionHandle, Uuid, i32))> {

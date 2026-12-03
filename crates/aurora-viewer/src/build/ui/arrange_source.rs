@@ -66,10 +66,6 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let size = egui::vec2(25., 23.);
             selection_options(ui, p, tool, world);
-            if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
-                tool.arrange_sample_cancel();
-                tool.enter_arrange_select(world);
-            }
             sample_buttons(ui, p, tool, world, highlights);
             if widgets::action_icon(ui, p, "search", tr!("arrange-search"), permitted && !sampling, size).clicked() {
                 tool.arrange_inventory_search(world);
@@ -126,12 +122,32 @@ pub(super) fn selection_options(ui: &mut egui::Ui, p: &Palette, tool: &mut Build
         ui,
         p,
         "adjustments-horizontal-filled",
-        tr!("arrange-selection-options"),
+        tr!("scene-advanced-settings"),
         true,
         egui::vec2(25., 22.),
     );
     egui::Popup::menu(&button).show(|ui| {
-        ui.strong(tr!("arrange-selection-options"));
+        ui.strong(tr!("scene-advanced-settings"));
+        ui.add_enabled_ui(tool.object_placer.max_li.is_none(), |ui| {
+            widgets::checkbox(ui, p, &mut tool.object_placer.allow_unmeasured, tr!("placer-allow-unknown"))
+        })
+        .inner
+        .on_hover_text(tr!("placer-allow-tip"));
+        ui.horizontal(|ui| {
+            let label = ui.label(tr!("scene-max-slope"));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut tool.object_placer.max_slope_degrees)
+                        .range(0.0..=90.)
+                        .fixed_decimals(0)
+                        .suffix("°"),
+                )
+                .labelled_by(label.id)
+                .changed()
+            {
+                tool.mark_line_dirty();
+            }
+        });
         let mut shared = tool.placement_group.shared;
         if widgets::checkbox(ui, p, &mut shared, tr!("placer-group-shared"))
             .on_hover_text(tr!("placer-group-ownership"))

@@ -16,33 +16,32 @@ pub(super) fn placement(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
         }
         widgets::radio_value(ui, p, mode, SurfaceMode::Terrain, tr!("placer-terrain"));
     });
-    if tool.object_placer.mode != SurfaceMode::Terrain {
-        widgets::checkbox(ui, p, &mut tool.arrange_brush.stable_ground, tr!("arrange-stable-ground"));
-    }
+    super::placer::alignment(ui, p, &mut tool.object_placer.follow_slope);
+    widgets::checkbox(ui, p, &mut tool.arrange_brush.stable_ground, tr!("arrange-stable-ground"));
     widgets::checkbox(ui, p, &mut tool.arrange_brush.avoid_crowding, tr!("arrange-avoid-crowding"));
 }
 
 pub(super) fn settings(ui: &mut egui::Ui, tool: &mut BuildTool) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(tr!("arrange-brush-radius"));
-        ui.add(
-            egui::DragValue::new(&mut tool.arrange_brush.radius)
-                .range(0.25..=32.)
-                .speed(0.05)
-                .suffix(" m"),
-        );
-
-        ui.label(tr!("arrange-brush-spacing"));
-        ui.add(
-            egui::DragValue::new(&mut tool.arrange_brush.spacing)
-                .range(0.25..=16.)
-                .speed(0.05)
-                .suffix(" m"),
-        );
-    });
-    ui.horizontal(|ui| {
-        ui.label(tr!("arrange-brush-density"));
-        ui.add(egui::DragValue::new(&mut tool.arrange_brush.density).range(1..=16));
+    egui::Grid::new("scene-brush-controls").num_columns(2).show(ui, |ui| {
+        for (caption, value, max) in [
+            (tr!("arrange-brush-radius"), &mut tool.arrange_brush.radius, 32.),
+            (tr!("arrange-brush-spacing"), &mut tool.arrange_brush.spacing, 16.),
+        ] {
+            let label = ui.label(caption);
+            ui.add(
+                egui::DragValue::new(value)
+                    .range(0.25..=max)
+                    .fixed_decimals(2)
+                    .speed(0.05)
+                    .suffix(" m"),
+            )
+            .labelled_by(label.id);
+            ui.end_row();
+        }
+        let label = ui.label(tr!("arrange-brush-density"));
+        ui.add(egui::DragValue::new(&mut tool.arrange_brush.density).range(1..=16))
+            .labelled_by(label.id);
+        ui.end_row();
     });
 }
 

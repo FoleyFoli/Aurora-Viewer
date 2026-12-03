@@ -595,15 +595,15 @@ fn arrange_local_copy_permission_change_uses_inventory_for_the_next_slot() {
 }
 
 #[test]
-fn arrange_local_finalize_after_edits_submits_direct_release_and_completed_brush_only() {
+fn arrange_local_place_and_brush_stay_local_until_explicit_publication() {
     let (mut h, scene, settings) = draft_gesture_fixture();
     let cursor = (300., 300.);
     let mods = Mods::default();
-    h.tool.set_finalize_after_edits(true);
     h.tool.arrange_down(&h.world, &settings, &scene, cursor, mods);
     assert!(!h.tool.draft_publishing());
     h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, mods);
-    assert!(h.tool.draft_publishing());
+    assert!(!h.tool.draft_publishing());
+    h.tool.publish_region_draft(&h.world);
     for _ in 0..160 {
         draft_frame(&mut h);
     }
@@ -617,7 +617,8 @@ fn arrange_local_finalize_after_edits_submits_direct_release_and_completed_brush
     assert!(stroke > 1);
     assert!(!h.tool.draft_publishing());
     h.tool.arrange_up(&h.world, &settings, Some(&scene), (406., 300.), mods);
-    assert!(h.tool.draft_publishing());
+    assert!(!h.tool.draft_publishing());
+    h.tool.publish_region_draft(&h.world);
     for _ in 0..500 {
         draft_frame(&mut h);
     }
@@ -668,7 +669,7 @@ fn arrange_local_duplicate_rechecks_member_versions_at_dispatch_and_falls_back_o
 }
 
 #[test]
-fn arrange_saved_line_compares_sources_and_spacing_before_finish_queues_the_final_members_once() {
+fn arrange_saved_line_compares_sources_and_spacing_before_publishing_the_final_members_once() {
     let (mut h, scene, settings) = draft_gesture_fixture();
     h.tool.leave_arrange_select();
     h.tool.object_placer.sources.select(&h.world.inventory, h.first);
@@ -685,7 +686,6 @@ fn arrange_saved_line_compares_sources_and_spacing_before_finish_queues_the_fina
     legacy.as_object_mut().unwrap().remove("inline_source");
     let restored: crate::build::local_draft::LineSource = serde_json::from_value(legacy).unwrap();
     assert_eq!(restored, original.source.unwrap());
-    h.tool.set_finalize_after_edits(true);
     h.tool.enter_arrange_select(&h.world);
     assert!(h.tool.edit_selected_local_line(&h.world, id));
     assert!(h.tool.arrange_selecting());
@@ -720,6 +720,8 @@ fn arrange_saved_line_compares_sources_and_spacing_before_finish_queues_the_fina
     h.tool.finish_local_line_edit(&h.world, &scene);
     assert_eq!(h.tool.active_line_id(), None);
     assert!(h.tool.arrange_selecting());
+    assert!(!h.tool.draft_publishing());
+    h.tool.publish_local_entries(&h.world, &updated.members);
     assert!(updated.members.iter().all(|id| h.tool.entry_queued_for_publish(*id)));
     for _ in 0..500 {
         draft_frame(&mut h);
@@ -794,13 +796,12 @@ fn arrange_random_line_keeps_realized_slots_when_cycling_the_folder_indicator() 
 }
 
 #[test]
-fn arrange_new_straight_and_continuous_publish_at_their_own_completion_points() {
+fn arrange_new_straight_and_continuous_stay_local_at_their_own_completion_points() {
     use crate::build::arrange_line::LineMode;
     for mode in [LineMode::Straight, LineMode::Continuous] {
         let (mut h, scene, settings) = draft_gesture_fixture();
         h.tool.leave_arrange_select();
         h.tool.object_placer.sources.select(&h.world.inventory, h.first);
-        h.tool.set_finalize_after_edits(true);
         h.tool.begin_arrange_line(&h.world);
         h.tool.set_line_mode(&h.world, mode);
         for cursor in [(280., 300.), (384., 300.)] {
@@ -817,7 +818,7 @@ fn arrange_new_straight_and_continuous_publish_at_their_own_completion_points() 
         }
         let book = h.tool.draft_book.as_ref().unwrap();
         let row = book.lines().next().unwrap();
-        assert!(row.members.iter().all(|id| h.tool.entry_queued_for_publish(*id)));
+        assert!(row.members.iter().all(|id| !h.tool.entry_queued_for_publish(*id)));
         assert!(h.tool.active_line_id().is_none());
         assert_eq!(h.tool.arrange_line.as_ref().unwrap().mode, mode);
     }

@@ -1,9 +1,6 @@
 //! Construction handles are local until a complete segment has been confirmed.
 //! Saved control points stay distinct from the path samples and placement slots.
-use super::super::{
-    arrange_line_geometry::{forward_tangent, right_angle, snap_path},
-    geom::Cam,
-};
+use super::super::{arrange_line_geometry::snap_path, geom::Cam};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +13,9 @@ pub(crate) enum LineSnapKind {
     Node,
     Path,
     RightAngle,
+    FortyFive,
+    OneThirtyFive,
+    Length,
 }
 
 // Reuse the projection query on frames where only the UI repaints. Surface
@@ -69,6 +69,7 @@ impl Draft {
         self.selected = None;
         self.pressed = None;
         self.snapped = None;
+        self.snapped_length = None;
         self.last_snap = None;
         self.valid = false;
         self.dirty = true;
@@ -186,22 +187,6 @@ impl Draft {
             .map(|(i, _)| i)
     }
 
-    /// Earlier controls define the direction of a turn. Yaw on the asset is
-    /// independent, and incoming segments can point in any map direction.
-    pub(super) fn angle_axes(&self, index: usize) -> Option<(Vec3, Vec3)> {
-        if index < 2 || index > self.points.len() {
-            return None;
-        }
-        let tail_index = index.saturating_sub(usize::from(self.leading_spans) * 2);
-        let use_angle = match self.mode {
-            LineMode::Curve => tail_index == 2,
-            LineMode::Complex => tail_index == 2 || tail_index == 3,
-            LineMode::Continuous => index % 2 == 0,
-            _ => false,
-        };
-        use_angle.then(|| (self.points[index - 2], self.points[index - 1]))
-    }
-
     /// Object joints and the painted centerline are physical positions.
     /// Their exact position wins when an angle guide would move it off-path.
     fn path_target(&mut self, cam: &Cam, cursor: Pixel) -> Option<(Vec3, LineSnapKind)> {
@@ -263,6 +248,7 @@ impl Draft {
         self.prior_shape = None;
         self.tentative = None;
         self.snapped = None;
+        self.snapped_length = None;
         self.dirty = true;
         if n >= MAX_POINTS || (self.mode == LineMode::Continuous && n + 1 == MAX_POINTS) {
             return false;
@@ -331,6 +317,7 @@ impl BuildTool {
         d.pressed = None;
         d.tentative = None;
         d.snapped = None;
+        d.snapped_length = None;
         d.finish_after_save = true;
         let surface = d.surface.unwrap_or(self.object_placer.mode);
         if d.spacing != saved.spacing
@@ -387,6 +374,7 @@ impl BuildTool {
         d.pressed = None;
         d.tentative = None;
         d.snapped = None;
+        d.snapped_length = None;
         d.insertion = None;
         d.save_on_refresh = false;
         d.finish_after_save = false;
@@ -408,6 +396,7 @@ impl BuildTool {
         }
         let hit = self.line_hit(world, s, scene, cursor);
         let d = self.arrange_line.as_mut()?;
+        let last_mark = d.snapped_length.take();
         d.snapped = None;
         if world.rlva_drops_picks() {
             return None;
@@ -416,29 +405,18 @@ impl BuildTool {
             d.snapped = Some(kind);
             return Some(guide);
         }
-        let candidate = if let Some(target) = d.path_target(&self.cam, cursor) {
-            Some(target)
-        } else if d.snap_right_angle {
-            hit.and_then(|p| {
-                if d.drawing && d.mode == LineMode::Continuous && index >= 3 && index % 2 == 1 && index == d.points.len() {
-                    return Some((
-                        forward_tangent(d.points[index - 3], d.points[index - 2], d.points[index - 1], p, 5.)?,
-                        LineSnapKind::Tangent,
-                    ));
-                }
-                let (before, pivot) = d.angle_axes(index)?;
-                Some((right_angle(before, pivot, p, 5.)?, LineSnapKind::RightAngle))
-            })
-        } else {
-            None
-        };
-        if let Some((point, kind)) = candidate {
+        let candidate = d
+            .path_target(&self.cam, cursor)
+            .map(|(point, kind)| (point, kind, None))
+            .or_else(|| d.construction_target(&self.cam, hit?, index, last_mark));
+        if let Some((point, kind, mark)) = candidate {
             let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
             if reach.is_none_or(|limit| point.distance(world.agent.position) <= limit)
                 && world.rlva_can_place_at(point)
                 && Self::region_at(world, point).is_some_and(|(handle, _)| Some(handle) == world.main_region)
             {
                 d.snapped = Some(kind);
+                d.snapped_length = mark;
                 return Some(point);
             }
         }

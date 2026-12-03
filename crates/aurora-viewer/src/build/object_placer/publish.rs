@@ -34,7 +34,6 @@ pub(in crate::build) struct DraftSession {
     pub(in crate::build) tried_open: bool,
     new_region: bool,
     pub(in crate::build) notice: String,
-    pub(in crate::build) finalize_after_edits: bool,
     pending: VecDeque<Uuid>,
     bypassed_front: Option<(Uuid, usize)>,
     missed_overlap: Option<(Uuid, Uuid, Instant)>,
@@ -290,7 +289,6 @@ impl BuildTool {
             state.measuring = None;
             state.notice.clear();
             state.held = false;
-            state.finalize_after_edits = false;
             state.tried_open = false;
             state.new_region = false;
             state.duplicate_seeds.clear();
@@ -353,7 +351,6 @@ impl BuildTool {
         self.draft_session.batch_ids.clear();
         self.draft_session.pending.clear();
         self.draft_session.held = true;
-        self.draft_session.finalize_after_edits = false;
         self.draft_session.duplicate_seeds.clear();
         self.draft_session.donor_items.clear();
         self.draft_session.batch_started = None;
@@ -527,13 +524,6 @@ impl BuildTool {
         }
     }
 
-    pub(crate) fn set_finalize_after_edits(&mut self, on: bool) {
-        self.draft_session.finalize_after_edits = on;
-        if on {
-            self.draft_session.held = false;
-        }
-    }
-
     pub(super) fn queued_publish_uses_item(&self, item: Uuid) -> bool {
         self.draft_book.as_ref().is_some_and(|book| {
             self.draft_session
@@ -552,18 +542,8 @@ impl BuildTool {
             || self.draft_session.pending.contains(&id)
     }
 
-    pub(crate) fn finalize_line_edit(&mut self, world: &World, members: &[Uuid]) {
-        self.finalize_local_edit(world, members);
-    }
-
-    pub(crate) fn finalize_local_edit(&mut self, world: &World, members: &[Uuid]) {
-        if self.local_mode && self.draft_session.finalize_after_edits {
-            self.submit_live_entries(world, members);
-        }
-    }
-
     pub(crate) fn submit_live_entries(&mut self, world: &World, ids: &[Uuid]) {
-        if self.local_mode && !self.draft_session.finalize_after_edits || self.draft_session.held || !self.can_queue_local_entries(world) {
+        if self.local_mode || self.draft_session.held || !self.can_queue_local_entries(world) {
             return;
         }
         // A sample retains its birth lane until identified; a known-cost

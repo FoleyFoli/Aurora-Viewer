@@ -87,6 +87,93 @@ impl BuildTool {
         ids
     }
 
+    pub(in crate::build) fn single_calibration_entry(&self) -> Option<&crate::build::local_draft::DraftEntry> {
+        let [LocalSelection::Object(id)] = self.arrange_select.order.as_slice() else {
+            return None;
+        };
+        let book = self.draft_book.as_ref()?;
+        let entry = book.entry(*id)?;
+        (self.arrange_selecting()
+            && self.placement_group.count() == 0
+            && book.line_for_member(*id).is_none()
+            && entry.status == DraftStatus::Local
+            && !self.entry_queued_for_publish(*id))
+        .then_some(entry)
+    }
+
+    /// Only the named single-asset Offset control calibrates the source. Dragging
+    /// a group, or changing the selected instance's world position, is an instance edit.
+    pub(crate) fn set_selected_source_offset(&mut self, world: &World, scene: &Scene, id: Uuid, value: f32) {
+        if !value.is_finite() || !self.draft_context_matches(world) || world.rlva.has("showinv") || world.rlva_drops_picks() {
+            return;
+        }
+        let Some(mut entry) = self.single_calibration_entry().filter(|e| e.id == id).cloned() else {
+            return;
+        };
+        let Some(old) = self.object_placer.prepare_offset(entry.item) else {
+            return;
+        };
+        let value = value.clamp(-super::OFFSET_LIMIT, super::OFFSET_LIMIT);
+        if value == old {
+            return;
+        }
+        let Some(origin) = world.main_region.and_then(|handle| world.region_offset(handle)) else {
+            return;
+        };
+        let pos = glam::Vec3::from(entry.position);
+        let axis = if self.placement_group_input.follow_slope {
+            let authored = scene.arrange_template_pose(world, entry.item).map_or(glam::Quat::IDENTITY, |p| p.0);
+            (glam::Quat::from_array(entry.rotation) * authored.inverse() * glam::Vec3::Z).normalize_or(glam::Vec3::Z)
+        } else {
+            glam::Vec3::Z
+        };
+        let corrected = pos + axis * (value - old);
+        if !world.rlva_can_place_at(corrected + origin) || Self::region_at(world, corrected + origin).map(|(h, _)| h) != world.main_region {
+            return;
+        }
+        let item = entry.item;
+        entry.position = corrected.to_array();
+        match self.draft_book.as_mut().unwrap().update(entry) {
+            Ok(()) => self.object_placer.set_current_offset(item, value),
+            Err(error) => self.status = aurora_i18n::tr!("arrange-draft-edit-error", error = error.to_string()),
+        }
+    }
+
+    pub(crate) fn remember_selected_size(
+        &mut self,
+        world: &World,
+        old: &crate::build::local_draft::DraftEntry,
+        new: &crate::build::local_draft::DraftEntry,
+    ) {
+        if old.id != new.id
+            || old.item != new.item
+            || old.scale == new.scale
+            || self.single_calibration_entry() != Some(new)
+            || !self.object_placer.draft_scalable(world, new.item)
+        {
+            return;
+        }
+        let Some(authored) = self.object_placer.draft_original_size(world, new.item) else {
+            return;
+        };
+        let factors = glam::Vec3::from(new.scale);
+        let percent = (factors.x * 100.)
+            .round()
+            .clamp(f32::from(super::MIN_SCALE_PERCENT), f32::from(super::MAX_SCALE_PERCENT)) as u16;
+        let uniform = factors.abs_diff_eq(glam::Vec3::splat(super::factor(percent)), 0.00001);
+        let (percent, axes) = if uniform {
+            (percent, super::AxisEdits::default())
+        } else {
+            (super::ORIGINAL, super::AxisEdits::exact(authored * factors))
+        };
+        let p = &mut self.object_placer;
+        p.remember_size(new.item, percent, axes);
+        if let Some(v) = p.variation.as_mut().filter(|v| v.item == new.item) {
+            v.edits.size = None;
+            v.edits.axes = axes;
+        }
+    }
+
     pub(crate) fn single_selected_local_line(&self) -> Option<Uuid> {
         let [LocalSelection::Line(id)] = self.arrange_select.order.as_slice() else {
             return None;
@@ -476,6 +563,9 @@ impl BuildTool {
         }
         self.show_selection_stretch(world, mods);
         if neutral && mods.ctrl && mods.shift && !mods.alt {
+            if let Some(item) = self.single_calibration_entry().map(|entry| entry.item) {
+                self.check_draft_resize(world, s, scene, item, std::time::Instant::now());
+            }
             // No Ctrl+Shift click or box may silently remove a selection.
             if self.draft_gizmo_mode() == crate::build::EditMode::Stretch && !self.world_gizmo_down(world, s, cursor) {
                 self.draft_gizmo_down(world, s, scene, cursor);

@@ -865,5 +865,3 @@ notecard-lsl-demo =
     { "    }" }
     { "}" }
     ```
-
-arrange-finalize-edits = Finalise after edits

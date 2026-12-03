@@ -236,10 +236,10 @@ pub struct BuildSettings {
     pub(crate) placement_examples: std::collections::BTreeMap<Uuid, placement_example::Setup>,
     /// Last shape explicitly chosen for new Arrange lines.
     pub(crate) arrange_line_shape: arrange_line::LineMode,
-    /// Allow visible appearance samples on received terrain beneath the avatar.
-    pub arrange_cache_on_surface: bool,
     /// Disclosure preferences are shared by the Scene Builder modes.
-    pub(crate) arrange_object_options_open: bool,
+    // Build 33 serialized its collapsed default even for untouched controls.
+    // Open the reorganized section once on upgrade, then remember the new choice.
+    #[serde(rename = "scene_placement_expanded")]
     pub(crate) arrange_placement_open: bool,
     pub(crate) arrange_transform_open: bool,
     /// Personal compact inspector arrangement, independent of edited objects.
@@ -1002,9 +1002,7 @@ impl Default for BuildSettings {
             legacy_window: false,
             placement_examples: Default::default(),
             arrange_line_shape: arrange_line::LineMode::Straight,
-            arrange_cache_on_surface: false,
-            arrange_object_options_open: false,
-            arrange_placement_open: false,
+            arrange_placement_open: true,
             arrange_transform_open: true,
             layout: layout::Layout::default(),
             transform_expanded: true,

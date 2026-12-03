@@ -171,7 +171,15 @@ impl App {
         if self.placement_input.group_edit {
             self.build.group_begin_adjustment(&self.world, mode)
         } else {
-            self.build.object_placer.begin_adjustment(&self.world, mode)
+            let started = self.build.object_placer.begin_adjustment(&self.world, mode);
+            if !started
+                && mode == PlacementAdjustment::Scale
+                && let Some(item) = self.build.object_placer.sources.current_item(&self.world)
+            {
+                self.build
+                    .check_draft_resize(&self.world, &self.settings.build, &self.scene, item, std::time::Instant::now());
+            }
+            started
         }
     }
 

@@ -17187,11 +17187,9 @@ placer-empty = No eligible objects or subfolders
 placer-pack-exists = A pack with that name already exists here.
 placer-no-new-objects = No links added. There are no new eligible objects in this selection.
 placer-random = Random Object
-placer-assets-from-subfolders = Include objects from subfolders
 placer-max-li = Max object LI
 placer-allow-unknown = Allow unmeasured objects
 placer-allow-tip = The first rez can exceed the available land impact. Requires at least 64 LI free and the object limit off. Capacity cannot be reserved.
-placer-place-on = Place on
 placer-navmesh = Navmesh
 placer-scene = Scene surface
 placer-terrain = Terrain only
@@ -17260,7 +17258,6 @@ placer-mode-assets = Place objects
 placer-mode-objects = Select objects
 placer-mode-assets-short = Place
 placer-mode-objects-short = Select
-arrange-selection-options = Selection options
 placer-group-shared = Include shared objects I can move
 placer-group-ownership = Select your own objects, plus objects you have permission to move. Turn this off to select only your own objects.
 arrange-brush-radius = Radius
@@ -17450,6 +17447,25 @@ arrange-line-measures = { $length } m · { $objects } objects
 arrange-selecting = Selecting
 arrange-select-help = Click or drag to select. Shift adds, Ctrl removes. Click a line member to select its line.
 arrange-local-precision = Edit transform
+scene-advanced-settings = Advanced Settings
+scene-include-subfolders = Include Subfolders
+scene-check-resize = Check resize permissions
+scene-check-resize-help = Temporarily rez one copy to check its dimensions, linkset, and modify permission.
+scene-restore-offset = Restore offset to 0.00 m
+scene-max-slope = Maximum stable slope
+scene-li-current = Land Impact   { $used } / { $cap }
+scene-li-waiting = Land Impact   — / —
+scene-li-draft = Draft · { $count } { $count ->
+    [one] object
+   *[other] objects
+} · +{ $known } LI est.
+scene-li-draft-unknown = Draft · { $count } { $count ->
+    [one] object
+   *[other] objects
+} · +{ $known } LI est. · { $unknown } unmeasured
+scene-draft-scope = Unsent objects across this region. The projected total appears when the draft has measured costs and fits within the reported parcel scope.
+scene-li-projected = After Make Live   { $total } / { $cap } est.
+scene-overhead-rez-refused = The region refused the overhead preview sample.
 arrange-clear-draft = Clear draft
 arrange-publish-skipped-size = { $name } remains in the draft. { $reason }
 arrange-live-measuring = Measuring original size
@@ -17463,7 +17479,6 @@ arrange-live-queue-progress = { $queued } queued · { $outstanding } in flight �
 arrange-live-measure-unavailable = Original dimensions could not be verified in the current scene.
 arrange-live-verified-root = Verified world object: { $id }
 arrange-clear-draft-help = Clear local placements and unconfirmed markers in this region. Already-sent placements can finish in the world.
-arrange-finalize-edits = Finalize after edits
 arrange-make-live = Make Live
 arrange-local-count = { $count } local
 arrange-publish-which = { $selected } of { $all } local objects selected. Which should be placed in the region?
@@ -17526,14 +17541,9 @@ arrange-cache-yielded = Released sample for Make Live
 arrange-cache-removed = Temporary sample removed
 arrange-cache-cold = Appearance not cached
 arrange-brush-live-buttons = Left-drag to paint · Right-drag moves tracked brush objects to Trash
-arrange-cache-terrain = Prepare previews on terrain
-arrange-cache-terrain-tip = Rez temporary samples on the terrain beneath your avatar. Other residents can see them. Turn this off for overhead sampling.
-arrange-overhead-rez-refused = The region refused the overhead rez. To retry on the ground, enable “Prepare previews on terrain”.
-arrange-cache-terrain-unavailable = No terrain within reach beneath your avatar. Move closer to the ground to prepare previews.
 
 arrange-object-measurement = Last measured { $li } LI at { $x } × { $y } × { $z } m. Resizing can change land impact.
 
-arrange-object-options = Object options
 arrange-placement = Placement
 
 arrange-source-pool-li = Asset pool · { $count } assets · { $li } LI
@@ -17543,3 +17553,13 @@ arrange-selection-li-unknown = Selection LI unknown
 arrange-selection-li-partial = Selection LI ≈ { $known } + { $unknown } unknown
 arrange-selection-li-complete = Selection LI { $known }
 arrange-selection-li-estimate = Estimated selection LI { $known }
+
+arrange-line-angle-45 = 45°
+arrange-line-angle-135 = 135°
+arrange-line-snap-increments-help = Snap turns in 45° or 90° increments, including a straight continuation at a join.
+arrange-line-length-guides = Length step
+arrange-line-match-previous = Match previous
+arrange-line-match-previous-help = Match the length along the connected segment, including a curve.
+arrange-line-length-match = { $length } m · Match previous
+arrange-line-length-step-hit = { $length } m
+arrange-line-combined-guides = { $angle } · { $length }

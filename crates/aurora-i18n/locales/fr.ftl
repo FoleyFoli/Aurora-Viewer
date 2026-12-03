@@ -17193,11 +17193,9 @@ placer-empty = Aucun objet admissible ni sous-dossier
 placer-pack-exists = Un pack de ce nom existe déjà ici.
 placer-no-new-objects = Aucun lien ajouté. Cette sélection ne contient aucun nouvel objet admissible.
 placer-random = Objet aléatoire
-placer-assets-from-subfolders = Inclure les objets des sous-dossiers
 placer-max-li = Impact maximal de l’objet
 placer-allow-unknown = Autoriser les objets non mesurés
 placer-allow-tip = Le premier rez peut dépasser la capacité du terrain. Il faut au moins 64 LI disponibles et désactiver la limite par objet. La capacité ne peut pas être réservée.
-placer-place-on = Placer sur
 placer-navmesh = Maillage de navigation
 placer-scene = Surface de la scène
 placer-terrain = Terrain uniquement
@@ -17266,7 +17264,6 @@ placer-mode-assets = Placer des objets
 placer-mode-objects = Sélectionner des objets
 placer-mode-assets-short = Placer
 placer-mode-objects-short = Sélectionner
-arrange-selection-options = Options de sélection
 placer-group-shared = Inclure les objets partagés que je peux déplacer
 placer-group-ownership = Sélectionnez vos objets et ceux que vous avez le droit de déplacer. Désactivez cette option pour ne sélectionner que vos objets.
 arrange-brush-radius = Rayon
@@ -17455,6 +17452,25 @@ arrange-line-measures = { $length } m · { $objects } objets
 arrange-selecting = Sélection
 arrange-select-help = Cliquez pour sélectionner un objet ou sa ligne. Maj ajoute, Ctrl retire. Faites glisser pour sélectionner une zone.
 arrange-local-precision = Modifier la transformation
+scene-advanced-settings = Paramètres avancés
+scene-include-subfolders = Inclure les sous-dossiers
+scene-check-resize = Vérifier le redimensionnement
+scene-check-resize-help = Créer temporairement une copie pour vérifier ses dimensions, ses liens et le droit de modification.
+scene-restore-offset = Rétablir le décalage à 0,00 m
+scene-max-slope = Pente stable maximale
+scene-li-current = Impact sur le terrain   { $used } / { $cap }
+scene-li-waiting = Impact sur le terrain   — / —
+scene-li-draft = Brouillon · { $count } { $count ->
+    [one] objet
+   *[other] objets
+} · +{ $known } LI est.
+scene-li-draft-unknown = Brouillon · { $count } { $count ->
+    [one] objet
+   *[other] objets
+} · +{ $known } LI est. · { $unknown } sans mesure
+scene-draft-scope = Objets non publiés de cette région. Le total prévu apparaît lorsque tous les coûts sont mesurés et que les objets se trouvent dans la zone couverte par le relevé de la parcelle.
+scene-li-projected = Après publication   { $total } / { $cap } est.
+scene-overhead-rez-refused = La région a refusé la création de l’aperçu en altitude.
 arrange-clear-draft = Effacer le brouillon
 arrange-publish-skipped-size = { $name } reste dans le brouillon. { $reason }
 arrange-live-measuring = Mesure de la taille d’origine
@@ -17468,7 +17484,6 @@ arrange-live-queue-progress = { $queued } en attente · { $outstanding } en cour
 arrange-live-measure-unavailable = Les dimensions d’origine n’ont pas pu être vérifiées dans la scène actuelle.
 arrange-live-verified-root = Objet en monde vérifié : { $id }
 arrange-clear-draft-help = Efface les placements locaux et les repères non confirmés de cette région. Les placements déjà envoyés peuvent se terminer dans le monde.
-arrange-finalize-edits = Placer dans la région après modification
 arrange-make-live = Placer dans la région
 arrange-local-count = { $count } en local
 arrange-publish-which = { $selected } objets locaux sélectionnés sur { $all }. Lesquels souhaitez-vous placer dans la région ?
@@ -17531,14 +17546,9 @@ arrange-cache-yielded = Échantillon libéré pour la mise en place
 arrange-cache-removed = Échantillon temporaire supprimé
 arrange-cache-cold = Apparence non mise en cache
 arrange-brush-live-buttons = Glisser avec le bouton gauche pour peindre · Le bouton droit déplace les objets de la brosse dans la corbeille
-arrange-cache-terrain = Préparer les aperçus sur le terrain
-arrange-cache-terrain-tip = Crée les copies temporaires sur le terrain sous votre avatar. Les autres résidents peuvent les voir. Désactivez cette option pour les créer en hauteur.
-arrange-overhead-rez-refused = La région a refusé la création en hauteur. Pour réessayer au sol, activez « Préparer les aperçus sur le terrain ».
-arrange-cache-terrain-unavailable = Aucun terrain à portée sous votre avatar. Rapprochez-vous du sol pour préparer les aperçus.
 
 arrange-object-measurement = Dernière mesure : { $li } LI à { $x } × { $y } × { $z } m. Le redimensionnement peut modifier l’impact sur le terrain.
 
-arrange-object-options = Options de l’objet
 arrange-placement = Placement
 
 arrange-selection-li-unknown = Impact de la sélection inconnu
@@ -17548,3 +17558,13 @@ arrange-selection-li-estimate = Impact estimé de la sélection { $known }
 
 arrange-source-pool-li = Sélection · { $count } objets · { $li } LI
 arrange-source-pool-li-partial = Sélection · { $count } objets · { $li } LI connus · { $unknown } non mesurés
+
+arrange-line-angle-45 = 45°
+arrange-line-angle-135 = 135°
+arrange-line-snap-increments-help = Aligne les angles par pas de 45° ou 90°, y compris dans le prolongement du segment précédent.
+arrange-line-length-guides = Pas de longueur
+arrange-line-match-previous = Longueur précédente
+arrange-line-match-previous-help = Reprend la longueur du segment raccordé, mesurée le long de sa courbe.
+arrange-line-length-match = { $length } m · Longueur précédente
+arrange-line-length-step-hit = { $length } m
+arrange-line-combined-guides = { $angle } · { $length }

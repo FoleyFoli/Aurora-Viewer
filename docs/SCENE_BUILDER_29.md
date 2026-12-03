@@ -32,7 +32,7 @@ The viewer saves expansion choices across modes and restarts. Line shape and Bru
 
 ## Checking the result on a region
 
-Use the [Windows walkthrough](../tools/arrange-windows/TRY.md) with the same cold pack and parcel as Build 28. Time the first usable appearance, the last pack member, and the last sample removal separately. For Make Live, record the click, first visible world object, last visible object, and final confirmation. Inspect the resulting world-object count and the positions left after Clear draft. The detailed session log is in `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`.
+Use the [Windows walkthrough](SCENE_BUILDER_33_WALKTHROUGH.md) with the same cold pack and parcel as Build 28. Time the first usable appearance, the last pack member, and the last sample removal separately. For Make Live, record the click, first visible world object, last visible object, and final confirmation. Inspect the resulting world-object count and the positions left after Clear draft. The detailed session log is in `%LOCALAPPDATA%\Aurora\AuroraViewer\data\logs\aurora-<pid>.log`.
 
 ## Offline verification
 

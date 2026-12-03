@@ -26,4 +26,4 @@ A measured, original-size placement can also start while known temporary samples
 
 ## Checking a build
 
-Use the Windows kit's [walkthrough](../tools/arrange-windows/TRY.md) with a prim linkset and a mesh, including an unchanged selection, a second login, a resized row and limited parcel capacity. Compare click to first visible copy, last visible copy and final confirmation separately on the same parcel. Build 27's [timing reference](SCENE_BUILDER_27.md) identifies the log fields. Use the eye immediately left of the eyedropper to toggle placement highlights.
+Use the Windows kit's [walkthrough](SCENE_BUILDER_33_WALKTHROUGH.md) with a prim linkset and a mesh, including an unchanged selection, a second login, a resized row and limited parcel capacity. Compare click to first visible copy, last visible copy and final confirmation separately on the same parcel. Build 27's [timing reference](SCENE_BUILDER_27.md) identifies the log fields. Use the eye immediately left of the eyedropper to toggle placement highlights.

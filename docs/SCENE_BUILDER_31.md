@@ -32,4 +32,4 @@ The 300-placement run confirmed all 300 distinct roots at their saved positions 
 
 ## Windows verification
 
-Use the [Windows walkthrough](../tools/arrange-windows/TRY.md) to compare a cold pack on roomy and constrained parcels, start Make Live while samples are outstanding, and publish a draft containing an unconfirmed marker. For timing comparisons use the same parcel, source mix, poses, sizes and optimized build profile. Measure time to the last visible object separately from time to final confirmation.
+Use the [Windows walkthrough](SCENE_BUILDER_33_WALKTHROUGH.md) to compare a cold pack on roomy and constrained parcels, start Make Live while samples are outstanding, and publish a draft containing an unconfirmed marker. For timing comparisons use the same parcel, source mix, poses, sizes and optimized build profile. Measure time to the last visible object separately from time to final confirmation.

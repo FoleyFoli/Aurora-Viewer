@@ -2658,6 +2658,18 @@ impl TextureStreamer {
         reserved_slot(id).is_some() || self.local_slots.contains_key(id) || self.is_loaded(id) || self.is_unavailable(id)
     }
 
+    /// Scene Builder freezes the sampled appearance after this check. The
+    /// general streamer's "decoded" also covers a refused first upload or an
+    /// exhausted slot table, either of which can still display placeholder pixels.
+    pub(super) fn arrange_base_ready(&self, id: &Uuid) -> bool {
+        reserved_slot(id).is_some()
+            || self.local_slots.contains_key(id)
+            || self
+                .entries
+                .get(id)
+                .is_some_and(|e| e.gone || (e.slot != NO_SLOT && e.decoded.is_some() && e.gpu_size.0 > 0 && e.gpu_size.1 > 0))
+    }
+
     /// Discard level on the GPU (None until the first upload).
     pub fn decoded_level(&self, id: &Uuid) -> Option<u8> {
         self.entries.get(id)?.decoded
@@ -2672,8 +2684,14 @@ impl TextureStreamer {
     /// Resolve a resident visual sample by id even if a local media surface
     /// was unregistered since capture. Never reuse an old numeric slot.
     pub(super) fn arrange_map_slot(&self, id: &Uuid, channel: usize) -> u32 {
-        reserved_slot(id).or_else(|| self.local_slots.get(id).copied()).or_else(|| self.slot_of(id))
-            .unwrap_or(if channel == 1 { aurora_render::textures::FLAT_NORMAL } else { aurora_render::textures::WHITE })
+        reserved_slot(id)
+            .or_else(|| self.local_slots.get(id).copied())
+            .or_else(|| self.slot_of(id))
+            .unwrap_or(if channel == 1 {
+                aurora_render::textures::FLAT_NORMAL
+            } else {
+                aurora_render::textures::WHITE
+            })
     }
 
     pub fn is_loaded(&self, id: &Uuid) -> bool {
@@ -4859,6 +4877,27 @@ mod tests {
         s.leak_at_exit();
         drop(s);
         assert_eq!(Arc::strong_count(&bytes), 2, "left behind, not freed");
+    }
+
+    #[test]
+    fn arrange_base_needs_uploaded_pixels_even_if_the_decode_is_settled() {
+        let mut streamer = TextureStreamer::new(PathBuf::new());
+        let id = Uuid::new_v4();
+        streamer.entries.insert(
+            id,
+            Entry {
+                slot: NO_SLOT,
+                gpu_size: (0, 0),
+                ..entry(Some(0), 1024.)
+            },
+        );
+        assert!(streamer.is_settled(&id));
+        assert!(!streamer.arrange_base_ready(&id));
+        // Getting a slot does not install the first pixels.
+        streamer.entries.get_mut(&id).unwrap().slot = 9;
+        assert!(!streamer.arrange_base_ready(&id));
+        streamer.entries.get_mut(&id).unwrap().gpu_size = (4, 4);
+        assert!(streamer.arrange_base_ready(&id));
     }
 
     /// A 1024 × 1024 texture in use, loaded at `decoded`, covering `need_px`

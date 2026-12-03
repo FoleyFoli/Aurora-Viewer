@@ -20,6 +20,8 @@ use precision::Unit;
 
 #[path = "arrange_layout.rs"]
 mod arrange_layout;
+#[path = "line_snap.rs"]
+mod line_snap;
 
 #[path = "draft_entries.rs"]
 mod draft_entries;
@@ -366,8 +368,10 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
 fn panel_contents(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World, settings: &mut BuildSettings, env: &mut Env) {
     tool.poll_arrange_sample(world);
     if tool.object_placer.sources.picker.is_none() {
-        make_live::controls(ui, p, tool, world, &mut settings.placement_highlights);
-        arrange_layout::layout(ui, p, tool, world);
+        if !tool.local_mode {
+            make_live::controls(ui, p, tool, world);
+        }
+        arrange_layout::layout(ui, p, tool, world, &mut settings.placement_highlights);
         if tool.local_mode {
             if matches!(
                 tool.object_placer.sources.sample,
@@ -422,10 +426,16 @@ fn panel_contents(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &
     filter_offers(tool);
     if tool.local_mode {
         inline_objects(ui, p, tool, &mut world.inventory, Some(env.scene));
-        arrange_source::selection_info(ui, tool, world);
     }
+    let has_selection = !tool.placement_group.roots().is_empty() || !tool.selected_draft_ids().is_empty();
     // Keep parcel feedback visible while the longer list of controls scrolls.
-    let height = parcel_footer_height(ui);
+    let draft_footer = tool.local_mode.then(|| draft_footer(ui, tool, world));
+    let height = if let Some((_, _, projection)) = &draft_footer {
+        let rows = 2 + usize::from(projection.is_some()) + usize::from(has_selection);
+        (rows as f32 + 1.) * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y) + 6.
+    } else {
+        parcel_footer_height(ui)
+    };
     let scroll_height = (ui.available_height() - height - ui.spacing().item_spacing.y).max(0.0);
     let width = crate::ui::widgets::scrolled_width(ui).max(1.0);
     egui::ScrollArea::vertical()
@@ -436,7 +446,32 @@ fn panel_contents(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &
         .show(ui, |ui| {
             ui.set_max_width(width);
             show(ui, p, tool, world, settings, env);
+            if tool.local_mode {
+                make_live::feedback(ui, p, tool, world);
+            }
         });
+    if let Some((current, draft, projection)) = draft_footer {
+        ui.separator();
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 23. - ui.spacing().item_spacing.x).max(1.);
+            ui.add_sized(
+                [w, ui.spacing().interact_size.y],
+                egui::Label::new(egui::RichText::new(&current).strong())
+                    .truncate()
+                    .halign(egui::Align::Min),
+            )
+            .on_hover_text(current);
+            browser_diagnostics::button(ui, p, tool, world);
+        });
+        arrange_source::selection_info(ui, tool, world);
+        ui.add(egui::Label::new(&draft).truncate())
+            .on_hover_text(format!("{draft}\n{}", tr!("scene-draft-scope")));
+        if let Some(summary) = projection {
+            ui.add(egui::Label::new(&summary).truncate()).on_hover_text(summary);
+        }
+        make_live::controls(ui, p, tool, world);
+        return;
+    }
     let engine = &tool.object_placer;
     let reading = engine.parcel.display_reading();
     let estimate = engine.sources.current_item(world).and_then(|id| engine.estimate(id));
@@ -754,27 +789,23 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
             s.queue(edit);
         }
     }
-    if section_header(
-        ui,
-        p,
-        "arrange-object-options",
-        tr!("arrange-object-options"),
-        &mut settings.arrange_object_options_open,
-    ) {
-        section_body(ui, |ui| {
-            if tool.local_mode {
-                widgets::checkbox(ui, p, &mut settings.arrange_cache_on_surface, tr!("arrange-cache-terrain"))
-                    .on_hover_text(tr!("arrange-cache-terrain-tip"));
-            }
-            object_options(ui, p, tool, world);
-        });
-    }
+    object_options(ui, p, tool, world);
+    ui.separator();
     if tool.arrange_line.is_some() {
         // A journal change can freeze or retire the editor between frames.
         tool.line_refresh(world, env.scene);
     }
     if tool.arrange_selecting() {
         if !tool.selected_draft_ids().is_empty() {
+            if let Some(item) = tool.single_calibration_entry().map(|entry| entry.item) {
+                match tool.object_placer.draft_scale_class(world, item) {
+                    PlacementScale::Waiting => resize_check(ui, p, tool, world, settings, env.scene, item),
+                    PlacementScale::Ready => {}
+                    class => {
+                        ui.weak(scale_help(class));
+                    }
+                }
+            }
             draft_entries::selection(ui, p, tool, world, env.scene);
         }
         if tool.placement_group.enabled && !tool.placement_group.roots().is_empty() {
@@ -795,6 +826,13 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     let batch = tool.arrange_batch_active();
     let line_publishing = line && tool.active_line_publishing();
     let frozen_line = tool.arrange_line.as_ref().is_some_and(|d| !d.existing && d.frozen);
+    arrange_layout::mode_picker(ui, p, tool, world);
+    if line && !frozen_line && !line_publishing {
+        line_snap::controls(ui, p, tool);
+    }
+    if brush && !batch {
+        super::arrange_brush::settings(ui, tool);
+    }
     if !batch
         && !frozen_line
         && !line_publishing
@@ -816,15 +854,12 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
             }
         });
     }
-    if brush && !batch {
-        super::arrange_brush::settings(ui, tool);
-    }
-    arrange_layout::mode_picker(ui, p, tool, world);
     let allow_transforms = !batch
         && ((!brush && !line) || tool.draft_inventory_input())
         && !tool.arrange_line.as_ref().is_some_and(|d| d.existing || d.frozen)
         && !line_publishing;
-    let show_transforms = allow_transforms
+    let spacing_available = line && !batch && !line_publishing && tool.arrange_line.as_ref().is_some_and(|d| !d.existing && !d.frozen);
+    let show_transforms = (allow_transforms || spacing_available)
         && section_header(
             ui,
             p,
@@ -835,7 +870,7 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     let current_item = tool.object_placer.sources.current_item(world);
     let scale = if show_transforms || (!line && !brush && tool.ui.placement_scale_requested) {
         current_item.map_or(PlacementScale::Waiting, |id| {
-            if brush || line {
+            if tool.local_mode || brush || line {
                 tool.object_placer.draft_scale_class(world, id)
             } else {
                 tool.object_placer.scale_availability(world, id)
@@ -854,7 +889,15 @@ fn show(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World,
     };
     if show_transforms {
         section_body(ui, |ui| {
-            transform_controls(ui, p, tool, world, current_item, offset, scale);
+            if spacing_available {
+                arrange_layout::spacing(ui, tool);
+            }
+            if allow_transforms {
+                if let Some(item) = current_item {
+                    resize_check(ui, p, tool, world, settings, env.scene, item);
+                }
+                transform_controls(ui, p, tool, world, current_item, offset, scale);
+            }
         });
     }
     if tool.arrange_line.is_some() {
@@ -940,10 +983,10 @@ fn object_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &
     let pool = s.has_pool(&world.inventory);
     let has_folders =
         s.pack_scope(&world.inventory).is_some() || s.inline_pool().iter().any(|row| world.inventory.folders.contains_key(row));
-    ui.add_enabled_ui(pool, |ui| widgets::checkbox(ui, p, &mut s.random, tr!("placer-random")));
-    ui.indent("placer-subpacks", |ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(pool, |ui| widgets::checkbox(ui, p, &mut s.random, tr!("placer-random")));
         ui.add_enabled_ui(has_folders && s.random, |ui| {
-            widgets::checkbox(ui, p, &mut s.include_subpacks, tr!("placer-assets-from-subfolders"))
+            widgets::checkbox(ui, p, &mut s.include_subpacks, tr!("scene-include-subfolders"))
         });
     });
     ui.horizontal(|ui| {
@@ -960,16 +1003,10 @@ fn object_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &
             engine.max_li = Some(value as u32);
         }
     });
-    ui.add_enabled_ui(engine.max_li.is_none(), |ui| {
-        widgets::checkbox(ui, p, &mut engine.allow_unmeasured, tr!("placer-allow-unknown"))
-    })
-    .inner
-    .on_hover_text(tr!("placer-allow-tip"));
 }
 
 fn place_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
     let engine = &mut tool.object_placer;
-    ui.label(tr!("placer-place-on"));
     ui.horizontal_wrapped(|ui| {
         let scene_mode = if engine.mode == SurfaceMode::Stable {
             SurfaceMode::Stable
@@ -980,16 +1017,55 @@ fn place_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
         widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Terrain, tr!("placer-terrain"));
         widgets::radio_value(ui, p, &mut engine.mode, SurfaceMode::Navmesh, tr!("placer-navmesh"));
     });
+    alignment(ui, p, &mut engine.follow_slope);
     if engine.mode.scene() {
         let mut stable = engine.mode == SurfaceMode::Stable;
         if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
             engine.mode = if stable { SurfaceMode::Stable } else { SurfaceMode::Scene };
         }
+    } else if engine.mode == SurfaceMode::Terrain {
+        widgets::checkbox(ui, p, &mut engine.stable_terrain, tr!("arrange-stable-ground"));
     }
+}
+
+pub(super) fn alignment(ui: &mut egui::Ui, p: &Palette, follow_slope: &mut bool) -> bool {
+    let before = *follow_slope;
     ui.horizontal_wrapped(|ui| {
-        widgets::radio_value(ui, p, &mut engine.follow_slope, false, tr!("placer-upright"));
-        widgets::radio_value(ui, p, &mut engine.follow_slope, true, tr!("placer-slope"));
+        widgets::radio_value(ui, p, follow_slope, false, tr!("placer-upright"));
+        widgets::radio_value(ui, p, follow_slope, true, tr!("placer-slope"));
     });
+    *follow_slope != before
+}
+
+fn resize_check(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    tool: &mut BuildTool,
+    world: &World,
+    settings: &BuildSettings,
+    scene: &crate::scene::Scene,
+    item: Uuid,
+) {
+    if !tool.resize_check_needed(world, scene, item) {
+        return;
+    }
+    if let Some((stage, _)) = tool.preparation.item_stage(item) {
+        ui.weak(stage);
+        return;
+    }
+    if ui
+        .add_enabled_ui(tool.can_prepare(world), |ui| widgets::flat_button(ui, p, tr!("scene-check-resize")))
+        .inner
+        .on_hover_text(tr!("scene-check-resize-help"))
+        .clicked()
+    {
+        tool.check_draft_resize(world, settings, scene, item, Instant::now());
+    }
+    if let Some((id, error)) = &tool.preparation.resize_error
+        && *id == item
+    {
+        ui.weak(error);
+    }
 }
 
 fn scale_help(scale: PlacementScale) -> &'static str {
@@ -1028,7 +1104,7 @@ fn transform_controls(
     let old = transform;
     let edited_offset = ui
         .push_id(("arrange-offset", item), |ui| {
-            number_row(
+            let (value, restore) = number_row(
                 ui,
                 tr!("placer-offset-amount"),
                 f64::from(offset.unwrap_or_default()),
@@ -1040,9 +1116,9 @@ fn transform_controls(
                 } else {
                     tr!("placer-offset-axis")
                 },
-                None,
-            )
-            .0
+                Some((p, tr!("scene-restore-offset"), offset.is_some_and(|value| value != 0.))),
+            );
+            if restore { Some(0.) } else { value }
         })
         .inner;
     let edited_lateral = tool.arrange_line.as_ref().and_then(|d| {
@@ -1143,6 +1219,64 @@ fn transform_controls(
         let press = ui.input(|i| i.pointer.press_start_time()).map(f64::to_bits);
         engine.finish_preview_edit(before, press);
     }
+}
+
+/// Reported capacity and unsent regional drafts have different scopes. Only
+/// project a total when every draft belongs to the reported land allocation.
+fn draft_footer(ui: &egui::Ui, tool: &BuildTool, world: &World) -> (String, String, Option<String>) {
+    let parcel = &tool.object_placer.parcel;
+    let reading = parcel.display_reading();
+    let current = reading.map_or_else(
+        || tr!("scene-li-waiting").to_owned(),
+        |(used, cap)| tr!("scene-li-current", used = used, cap = cap),
+    );
+    let totals = tool.draft_book.as_ref().map(|book| book.summary()).unwrap_or_default();
+    let draft = if totals.unknown_li == 0 {
+        tr!("scene-li-draft", count = totals.local, known = totals.estimated_li)
+    } else {
+        tr!(
+            "scene-li-draft-unknown",
+            count = totals.local,
+            known = totals.estimated_li,
+            unknown = totals.unknown_li
+        )
+    };
+    let projected = (|| {
+        let (used, cap) = reading?;
+        let book = tool.draft_book.as_ref()?;
+        if totals.local == 0 || totals.unknown_li > 0 || totals.in_flight > 0 || !tool.draft_context_matches(world) {
+            return None;
+        }
+        let revision = (book.revision(), parcel.display_revision()?);
+        let id = egui::Id::unique(("scene-draft-parcel", world.agent_id, world.main_region));
+        let cache = ui.data(|d| d.get_temp::<((u64, Instant), bool)>(id));
+        let same = if let Some((_, result)) = cache.filter(|(key, _)| *key == revision) {
+            result
+        } else {
+            let off = world.region_offset(world.main_region?)?;
+            let result = book
+                .entries()
+                .iter()
+                .filter(|e| e.status == crate::build::local_draft::DraftStatus::Local)
+                .all(|e| parcel.display_covers(world, off + glam::Vec3::from_array(e.position)));
+            ui.data_mut(|d| d.insert_temp(id, (revision, result)));
+            result
+        };
+        same.then(|| {
+            tr!(
+                "scene-li-projected",
+                total = totals.estimated_li.saturating_add(used.max(0) as u64),
+                cap = cap
+            )
+        })
+    })();
+    let denied = parcel.build_right(world, Instant::now()) == BuildRight::Denied;
+    let note = if denied {
+        Some(tr!("placer-no-build-rights").to_owned())
+    } else {
+        projected
+    };
+    (current, draft, note)
 }
 
 fn parcel_footer_height(ui: &egui::Ui) -> f32 {
@@ -1286,7 +1420,6 @@ fn axis_fields(
     let scale = super::common::font_scale(ui);
     let mut changed = None;
     let width = ui.available_width();
-    let stacked = width < 320. * scale;
     let mut cell = |ui: &mut egui::Ui, axis: usize, width: f32| {
         let name = ["X", "Y", "Z"][axis];
         let label = ui.label(name).on_hover_text(tr!("placer-local-size"));
@@ -1307,18 +1440,14 @@ fn axis_fields(
             transform.toggle_lock(axis, value);
             changed = Some(axis);
         }
-        let space = (width - label.rect.width() - side - 2. * ui.spacing().item_spacing.x).max(1.);
-        let field_width = if stacked { space.min(precision::width(ui)) } else { space };
-        if stacked && space - field_width > ui.spacing().item_spacing.x {
-            ui.add_space(space - field_width - ui.spacing().item_spacing.x);
-        }
+        let field_width = (width - label.rect.width() - side - 2. * ui.spacing().item_spacing.x).max(1.);
         if let Some(value) = value {
             let field = ui.add_enabled_ui(enabled && !transform.locked(axis), |ui| {
                 precision::field_sized(
                     ui,
                     field_width,
                     f64::from(value),
-                    Unit::Dimension,
+                    Unit::Metres,
                     f64::from(limits.min)..=f64::from(limits.max),
                     precision::Caption::Label(label.id),
                 )
@@ -1336,21 +1465,18 @@ fn axis_fields(
             .on_hover_text(scale_help);
         }
     };
-    if !stacked {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
+    let row_height = (22. * scale).max(ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, row_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
             let width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
             for axis in 0..3 {
                 ui.push_id(("placer-axis", axis), |ui| cell(ui, axis, width));
             }
-        });
-    } else {
-        for axis in 0..3 {
-            ui.horizontal(|ui| {
-                ui.push_id(("placer-axis", axis), |ui| cell(ui, axis, width));
-            });
-        }
-    }
+        },
+    );
     changed
 }
 
@@ -1579,7 +1705,7 @@ fn budget_lines(reading: Option<(i32, i32)>, estimate: Option<u32>, receipt: Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_lines, navigation, preview_card, single_line};
+    use super::{LayoutTransform, axis_fields, budget_lines, navigation, preview_card, single_line};
 
     #[test]
     fn placer_tree_and_preview_use_inventory_skin_keys() {
@@ -1618,6 +1744,40 @@ mod tests {
                 egui::Shape::Mesh(mesh) if mesh.texture_id == sized.id() => (mesh.calc_bounds().width() - points).abs() < 0.01,
                 _ => false,
             }));
+        }
+    }
+
+    #[test]
+    fn scene_builder_dimensions_fit_one_row_without_rounding_the_authored_size() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::Theme::default().palette();
+        let authored = glam::vec3(1.234, 2.346, 3.456);
+        let mut transform = LayoutTransform::default();
+        for width in [250., 320., 510.] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                let changed = axis_fields(ui, &palette, &mut transform, Default::default(), Some(authored), true, "");
+                assert!(changed.is_none());
+            });
+            output.textures_delta.clear();
+            let position = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at width {width}"))
+            };
+            let [x, y, z] = ["X", "Y", "Z"].map(position);
+            assert!(x.x < y.x && y.x < z.x && z.x - x.x < width);
+            assert!((x.y - y.y).abs() < 1. && (y.y - z.y).abs() < 1.);
+            // egui paints the numeric value and its unit as separate atoms.
+            for field in ["1.23", "2.35", "3.46"] {
+                assert!(position(field).x - x.x < width);
+            }
+            assert_eq!(transform.dimensions(authored), authored);
         }
     }
 

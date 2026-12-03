@@ -2,7 +2,7 @@
 //! Each item has its own file, so independent edits in two viewer instances
 //! cannot overwrite the rest of the pack. Links always supply their target ID.
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -19,6 +19,8 @@ pub(super) struct AssetOffsets {
     folder: Option<PathBuf>,
     values: HashMap<Uuid, Value>,
     dirty: HashMap<Uuid, f32>,
+    pending: HashSet<Uuid>,
+    revision: u64,
     last_edit: Option<Instant>,
 }
 
@@ -28,6 +30,8 @@ impl AssetOffsets {
             folder: Some(account_dir.join("asset_placement_offsets").join(grid)),
             values: HashMap::new(),
             dirty: HashMap::new(),
+            pending: Default::default(),
+            revision: 0,
             last_edit: None,
         }
     }
@@ -43,6 +47,7 @@ impl AssetOffsets {
             crate::saves::change(file.clone(), move || {
                 let _ = tx.send(read(&file));
             });
+            self.pending.insert(id);
             Value::Loading(rx)
         });
         match value {
@@ -54,9 +59,20 @@ impl AssetOffsets {
                     Err(TryRecvError::Disconnected) => 0.,
                 };
                 *value = Value::Ready(offset);
+                self.pending.remove(&id);
+                self.revision = self.revision.wrapping_add(1);
                 Some(offset)
             }
         }
+    }
+
+    pub(super) fn poll_revision(&mut self) -> u64 {
+        if !self.pending.is_empty() {
+            for id in self.pending.iter().copied().collect::<Vec<_>>() {
+                self.prepare(id);
+            }
+        }
+        self.revision
     }
 
     pub(super) fn get(&self, id: Uuid) -> f32 {
@@ -75,6 +91,8 @@ impl AssetOffsets {
             return;
         }
         self.values.insert(id, Value::Ready(value));
+        self.pending.remove(&id);
+        self.revision = self.revision.wrapping_add(1);
         if self.folder.is_some() {
             self.dirty.insert(id, value);
             self.last_edit = Some(Instant::now());

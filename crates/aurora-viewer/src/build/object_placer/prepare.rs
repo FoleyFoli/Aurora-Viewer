@@ -25,7 +25,14 @@ enum Purpose {
     #[cfg(test)]
     Manual,
     Warm,
-    Measure,
+    PublishMeasure,
+    ResizeMeasure,
+}
+
+impl Purpose {
+    fn measures(self) -> bool {
+        matches!(self, Self::PublishMeasure | Self::ResizeMeasure)
+    }
 }
 
 struct Offer {
@@ -39,7 +46,7 @@ struct Offer {
 
 impl Offer {
     fn automatic(&self) -> bool {
-        matches!(self.purpose, Purpose::Warm | Purpose::Measure)
+        self.purpose == Purpose::Warm || self.purpose.measures()
     }
 }
 
@@ -50,7 +57,6 @@ struct Run {
     total: usize,
     done: usize,
     contact: Vec3,
-    on_terrain: bool,
     queued: Instant,
     admitted: Instant,
     first_update: Option<Instant>,
@@ -91,7 +97,6 @@ struct Automatic {
     blocked_site: Option<(Vec3, Instant, String)>,
     passive: HashMap<Uuid, Passive>,
     paused: bool,
-    on_terrain: bool,
     pack_key: Option<(Option<Uuid>, u64, u64, u64)>,
     pack_queue: VecDeque<Uuid>,
     pack_queued: Option<Instant>,
@@ -124,6 +129,7 @@ pub(in crate::build) struct Preparation {
     automatic: Automatic,
     account: Option<(Uuid, Uuid)>,
     measurement_error: Option<(Uuid, String)>,
+    pub(in crate::build) resize_error: Option<(Uuid, String)>,
     trace: VecDeque<(u64, String)>,
     trace_sequence: u64,
 }
@@ -166,7 +172,7 @@ impl Preparation {
                 }
                 Some(r) if r.root.is_none() => (aurora_i18n::tr!("arrange-cache-identifying"), r.started),
                 Some(r) => (
-                    if run.offer.purpose == Purpose::Measure {
+                    if run.offer.purpose.measures() {
                         aurora_i18n::tr!("arrange-cache-measuring")
                     } else {
                         aurora_i18n::tr!("arrange-cache-appearance")
@@ -413,7 +419,7 @@ impl BuildTool {
                         && (submitted_warm
                             || (!self.arrange_sample_busy() && !self.placement_group.active() && !self.placement_group_input.carrying()))
                 }
-                Purpose::Measure => !self.arrange_sample_busy() && !self.placement_group.active(),
+                Purpose::PublishMeasure | Purpose::ResizeMeasure => !self.arrange_sample_busy() && !self.placement_group.active(),
                 #[cfg(test)]
                 Purpose::Manual => true,
             }
@@ -440,7 +446,39 @@ impl BuildTool {
         item: Uuid,
         now: Instant,
     ) -> Result<(), String> {
-        if self.preparation.measurement_error.as_ref().is_some_and(|(id, _)| *id == item) {
+        self.request_source_measurement(world, settings, scene, item, now, Purpose::PublishMeasure)
+    }
+
+    pub(in crate::build) fn resize_check_needed(&self, world: &World, scene: &Scene, item: Uuid) -> bool {
+        self.local_mode
+            && self.draft_context_matches(world)
+            && scene.has_arrange_template(item)
+            && self.object_placer.draft_scale_class(world, item) == PlacementScale::Waiting
+            && crate::app::inventory_drag::placer_cargo(world, item).is_some_and(|row| row.id == item && row.owner == world.agent_id)
+    }
+
+    /// Invoked only by the resize control or an explicit viewport scale gesture.
+    pub(crate) fn check_draft_resize(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, item: Uuid, now: Instant) {
+        if !self.resize_check_needed(world, scene, item) || !self.can_prepare(world) || self.preparing_items().any(|active| active == item)
+        {
+            return;
+        }
+        self.preparation.resize_error = self
+            .request_source_measurement(world, settings, scene, item, now, Purpose::ResizeMeasure)
+            .err()
+            .map(|error| (item, error));
+    }
+
+    fn request_source_measurement(
+        &mut self,
+        world: &World,
+        settings: &BuildSettings,
+        scene: &Scene,
+        item: Uuid,
+        now: Instant,
+        purpose: Purpose,
+    ) -> Result<(), String> {
+        if purpose == Purpose::PublishMeasure && self.preparation.measurement_error.as_ref().is_some_and(|(id, _)| *id == item) {
             return Err(self.preparation.measurement_error.take().unwrap().1);
         }
         let Some(region) = world.main_region else {
@@ -458,7 +496,7 @@ impl BuildTool {
         {
             return Err(failure.message.clone());
         }
-        if !self.queued_publish_uses_item(item)
+        if (purpose == Purpose::PublishMeasure && !self.queued_publish_uses_item(item))
             || !self.open
             || !self.draft_context_matches(world)
             || self.tool != Tool::ObjectPlacer
@@ -479,7 +517,7 @@ impl BuildTool {
             agent: world.agent_id,
             region,
             selected: self.object_placer.sources.selected,
-            purpose: Purpose::Measure,
+            purpose,
             revision: self.object_placer.sources.manual_revision,
             items: VecDeque::from([item]),
         };
@@ -496,23 +534,11 @@ impl BuildTool {
             .into_iter()
             .chain(world.rlva_select_limit())
             .reduce(f32::min);
-        let on_terrain = settings.arrange_cache_on_surface;
-        let site = if on_terrain {
-            crate::build::placer_surface::terrain(world, world.agent.position)
-                .map(|hit| hit.point)
-                .filter(|p| p.distance(world.agent.position) <= reach.unwrap_or(f32::INFINITY).min(scene.draw_distance))
-        } else {
-            overhead_site(world.agent.position, scene.draw_distance, reach)
-        };
+        let site = overhead_site(world.agent.position, scene.draw_distance, reach);
         let Some(contact) =
             site.filter(|p| Self::region_at(world, *p).is_some_and(|(region, _)| region == offer.region) && world.rlva_can_place_at(*p))
         else {
-            let reason = if on_terrain {
-                aurora_i18n::tr!("arrange-cache-terrain-unavailable")
-            } else {
-                aurora_i18n::tr!("arrange-overhead-unavailable")
-            }
-            .to_owned();
+            let reason = aurora_i18n::tr!("arrange-overhead-unavailable").to_owned();
             self.preparation.automatic.blocked_site = Some((world.agent.position, now + Duration::from_secs(2), reason.clone()));
             self.preparation.notice = reason;
             return;
@@ -553,7 +579,6 @@ impl BuildTool {
             total,
             done: 0,
             contact,
-            on_terrain,
             deadline: now + REPLY_TIMEOUT,
             removed: None,
             identity_ready: None,
@@ -802,19 +827,6 @@ impl BuildTool {
                 self.reset_auto_preparation();
             }
             return;
-        }
-        if self.preparation.automatic.on_terrain != settings.arrange_cache_on_surface {
-            // A different site can recover a refused rez. It cannot establish
-            // whether a previously unanswered creation left a copy on the land.
-            let automatic = &mut self.preparation.automatic;
-            let mut unresolved = std::mem::take(&mut automatic.attempted);
-            unresolved.retain(|_, failure| failure.uncertain_origin.is_some());
-            *automatic = Automatic {
-                scope: automatic.scope,
-                attempted: unresolved,
-                on_terrain: settings.arrange_cache_on_surface,
-                ..Default::default()
-            };
         }
         self.arrange_sync_recipes(world, now);
         let sources = &self.object_placer.sources;
@@ -1082,7 +1094,12 @@ impl BuildTool {
             end = SampleEnd::Unconfirmed;
             reason = aurora_i18n::tr!("arrange-cache-birth-unconfirmed").into();
         }
-        if run.offer.purpose == Purpose::Measure
+        if run.offer.purpose == Purpose::ResizeMeasure
+            && let Some(&item) = run.offer.items.front()
+        {
+            self.preparation.resize_error = Some((item, reason.clone()));
+        }
+        if run.offer.purpose == Purpose::PublishMeasure
             && let Some(&item) = run.offer.items.front()
             && self.queued_publish_uses_item(item)
         {
@@ -1090,7 +1107,7 @@ impl BuildTool {
         }
         if run.offer.automatic()
             && run.offer.agent == world.agent_id
-            && (run.offer.purpose != Purpose::Measure || matches!(end, SampleEnd::Unconfirmed))
+            && (!run.offer.purpose.measures() || matches!(end, SampleEnd::Unconfirmed))
             && !matches!(end, SampleEnd::Interrupted)
             && let Some(&id) = run.offer.items.front()
             && let Some(row) = world.inventory.items.get(&id)
@@ -1165,6 +1182,7 @@ impl BuildTool {
             self.preparation.account = Some(account);
             self.preparation.automatic = Automatic::default();
             self.preparation.measurement_error = None;
+            self.preparation.resize_error = None;
             self.preparation.trace.clear();
         }
         self.resume_prepare_cleanup(world, now);
@@ -1212,7 +1230,7 @@ impl BuildTool {
     fn advance_cache_run(&mut self, mut run: Run, world: &World, s: &BuildSettings, scene: Option<&Scene>, now: Instant) -> Option<Run> {
         if self.draft_publishing()
             && run.offer.automatic()
-            && run.offer.purpose != Purpose::Measure
+            && run.offer.purpose != Purpose::PublishMeasure
             && run.stage.receipt.is_none()
             && run.removed.is_none()
         {
@@ -1223,8 +1241,7 @@ impl BuildTool {
         let submitted_warm = run.offer.purpose == Purpose::Warm && run.stage.receipt.is_some();
         let current = self.current_offer(world, &run.offer, submitted_warm);
         let valid = !run.interrupted
-            && (run.offer.purpose != Purpose::Measure || run.offer.items.front().is_some_and(|id| self.queued_publish_uses_item(*id)))
-            && s.arrange_cache_on_surface == run.on_terrain
+            && (run.offer.purpose != Purpose::PublishMeasure || run.offer.items.front().is_some_and(|id| self.queued_publish_uses_item(*id)))
             && current
             && scene.is_some()
             && now < run.deadline
@@ -1280,7 +1297,7 @@ impl BuildTool {
         run.next = now + Duration::from_millis(40);
         // A different legitimate placement or the eyedropper may have supplied
         // the appearance since confirmation. Skip it without a world command.
-        if run.offer.purpose != Purpose::Measure && run.stage.receipt.is_none() {
+        if !run.offer.purpose.measures() && run.stage.receipt.is_none() {
             while run.offer.items.front().is_some_and(|id| scene.has_arrange_template(*id)) {
                 if let Some(id) = run.offer.items.pop_front() {
                     self.preparation.automatic.attempted.remove(&id);
@@ -1293,7 +1310,9 @@ impl BuildTool {
             return None;
         };
         if run.stage.receipt.is_none() && self.publication_sample_conflicts(world, id, run.contact) {
-            if run.offer.purpose == Purpose::Measure {
+            if run.offer.purpose == Purpose::ResizeMeasure {
+                self.preparation.resize_error = Some((id, aurora_i18n::tr!("arrange-cache-conflict").into()));
+            } else if run.offer.purpose == Purpose::PublishMeasure {
                 self.preparation.measurement_error = Some((id, aurora_i18n::tr!("arrange-cache-conflict").into()));
             }
             return None;
@@ -1313,7 +1332,7 @@ impl BuildTool {
         if run.stage.sources.selected != Some(id) {
             run.stage.select_account(world.agent_id);
             run.stage.sources.select(&world.inventory, id);
-            let policy = if run.offer.purpose == Purpose::Measure {
+            let policy = if run.offer.purpose == Purpose::PublishMeasure {
                 self.queued_measurement_policy(id)
             } else {
                 None
@@ -1408,13 +1427,11 @@ impl BuildTool {
                     .filter(|r| !r.cancelled && !r.disputed && r.root.is_none())
             {
                 if let Some(alert) = receipt.fresh_rez_refusal(world) {
-                    reason = Some(
-                        if !run.on_terrain && alert.to_ascii_lowercase().contains("failed to calculate rez position") {
-                            aurora_i18n::tr!("arrange-overhead-rez-refused").into()
-                        } else {
-                            alert.to_owned()
-                        },
-                    );
+                    reason = Some(if alert.to_ascii_lowercase().contains("failed to calculate rez position") {
+                        aurora_i18n::tr!("scene-overhead-rez-refused").into()
+                    } else {
+                        alert.to_owned()
+                    });
                 } else if now.saturating_duration_since(receipt.started) >= REPLY_TIMEOUT {
                     end = SampleEnd::Unconfirmed;
                     reason = Some(aurora_i18n::tr!("arrange-cache-birth-unconfirmed").into());
@@ -1487,13 +1504,8 @@ impl BuildTool {
                     axes: Default::default(),
                 };
                 self.object_placer.aim = Some(aim);
-                let birth = if run.on_terrain {
-                    PlacementBirth::Terrain
-                } else {
-                    PlacementBirth::AtPosition
-                };
                 let fresh = self.object_placer.parcel.fresh_for_publication(now);
-                self.send_placement_birth(world, s, aim, run.offer.region, now, birth, None);
+                self.send_placement_birth(world, s, aim, run.offer.region, now, PlacementBirth::AtPosition, None);
                 if fresh && self.object_placer.receipt.is_some() {
                     self.object_placer.parcel.refresh_reserved_cache();
                 }
@@ -1531,7 +1543,7 @@ impl BuildTool {
                 self.preparation.record(
                     world,
                     id,
-                    if run.offer.purpose == Purpose::Measure {
+                    if run.offer.purpose.measures() {
                         aurora_i18n::tr!("arrange-cache-measuring")
                     } else {
                         aurora_i18n::tr!("arrange-cache-appearance")
@@ -1540,7 +1552,7 @@ impl BuildTool {
                 );
             }
         }
-        if run.offer.purpose != Purpose::Measure
+        if !run.offer.purpose.measures()
             && let Some(receipt) = run.stage.receipt.as_ref()
             && !receipt.cancelled
             && !receipt.disputed
@@ -1571,7 +1583,7 @@ impl BuildTool {
                 run.shared_quote = true;
             }
         }
-        if run.offer.purpose == Purpose::Measure
+        if run.offer.purpose.measures()
             && let Some(r) = run.stage.receipt.as_ref().filter(|r| r.root.is_some())
             && run
                 .identity_ready
@@ -1597,7 +1609,7 @@ impl BuildTool {
             self.retire_prepare_sample(&mut run, world, now);
             return None;
         }
-        if run.offer.purpose != Purpose::Measure
+        if !run.offer.purpose.measures()
             && let Some(receipt) = run.stage.receipt.as_ref()
             && receipt.root.is_some()
             && scene.has_arrange_template(id)

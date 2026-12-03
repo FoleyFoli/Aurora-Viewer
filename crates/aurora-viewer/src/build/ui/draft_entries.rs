@@ -78,6 +78,11 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
     else {
         return;
     };
+    if let Some(offset) = tool.object_placer.prepare_offset(entry.item)
+        && let Some(updated) = source_offset(ui, p, entry.id, offset)
+    {
+        tool.set_selected_source_offset(world, scene, entry.id, updated);
+    }
     widgets::collapsing(ui, p, "arrange-local-precision", tr!("arrange-local-precision"), false, |ui| {
         let mut editor = Editor::new(&entry);
         if let Some((original, values)) = tool.scene_history.fields.absolute.get(id)
@@ -91,8 +96,8 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
             match result {
                 Ok(()) => {
                     std::sync::Arc::make_mut(&mut tool.scene_history.fields).absolute.remove(id);
-                    if tool.draft_book.as_ref().and_then(|b| b.entry(*id)).is_some() {
-                        tool.finalize_local_edit(world, &[*id]);
+                    if let Some(new_entry) = tool.draft_book.as_ref().and_then(|b| b.entry(*id)).cloned() {
+                        tool.remember_selected_size(world, &entry, &new_entry);
                     }
                     return;
                 }
@@ -109,6 +114,46 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
             }
         }
     });
+}
+
+/// Scrub locally, then journal one calibration and one placement adjustment on
+/// release. An interrupted gesture must not commit when the row is reopened.
+fn source_offset(ui: &mut egui::Ui, p: &Palette, entry: uuid::Uuid, offset: f32) -> Option<f32> {
+    let key = ui.make_persistent_id(("scene-source-offset", entry));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pending = ui
+        .data(|d| d.get_temp::<(u64, f32, f32)>(key))
+        .filter(|(previous, original, _)| previous.saturating_add(1) >= frame && *original == offset)
+        .map(|(_, _, value)| value);
+    let displayed = pending.unwrap_or(offset);
+    let (value, restore) = super::number_row(
+        ui,
+        tr!("placer-offset-amount"),
+        f64::from(displayed),
+        Unit::Metres,
+        -128.0..=128.0,
+        true,
+        tr!("placer-offset-axis"),
+        Some((p, tr!("scene-restore-offset"), displayed != 0.)),
+    );
+    let candidate = value.map(|n| n as f32).or(pending);
+    let cancelled = ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape));
+    if !restore
+        && !cancelled
+        && ui.input(|i| i.pointer.primary_down())
+        && let Some(value) = candidate
+    {
+        ui.data_mut(|d| d.insert_temp(key, (frame, offset, value)));
+        return None;
+    }
+    ui.data_mut(|d| d.remove::<(u64, f32, f32)>(key));
+    if restore {
+        Some(0.)
+    } else if cancelled {
+        None
+    } else {
+        candidate.filter(|value| *value != offset)
+    }
 }
 
 fn relative_fields(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, ids: &[uuid::Uuid]) {

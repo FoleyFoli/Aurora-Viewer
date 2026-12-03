@@ -4,7 +4,7 @@
 
 # Aurora Viewer
 
-**Scene Builder 33 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Scene Builder controls](docs/ARRANGE_INTERACTIONS.md)
+**Scene Builder 34 for Windows x64** · [Build and launch this fork](tools/arrange-windows/README.md) · [Build 34 changes](docs/SCENE_BUILDER_34.md) · [Scene Builder controls](docs/ARRANGE_INTERACTIONS.md)
 
 Open **Build → Scene Builder** to place objects, draw lines, paint with a brush, or edit a regional draft. Build 33 reuses eligible inventory-object previews across viewer restarts on Aurora `455492caf`. See the [Build 33 release notes](docs/SCENE_BUILDER_33.md) and [Windows checks](tools/arrange-windows/TRY.md). To build the optimized viewer, run `tools\arrange-windows\Build Release.cmd`. The download buttons below lead to official Aurora builds.
 

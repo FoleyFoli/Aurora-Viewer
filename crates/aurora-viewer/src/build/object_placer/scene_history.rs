@@ -27,6 +27,8 @@ const LIMIT: usize = 256;
 struct Settings {
     surface: SurfaceMode,
     slope: bool,
+    stable_terrain: bool,
+    max_slope: f32,
     random_items: bool,
     nested: bool,
     limit: Option<u32>,
@@ -73,6 +75,7 @@ enum Controls {
 struct State {
     settings: Settings,
     controls: Controls,
+    source: Option<(Uuid, f32, (u16, AxisEdits))>,
 }
 
 pub(in crate::build) struct Capture {
@@ -174,11 +177,19 @@ impl BuildTool {
                 range: [p.min_scale_percent, p.max_scale_percent],
             }
         };
+        let source = match &controls {
+            Controls::Place { item, .. } => *item,
+            Controls::Select { .. } => self.single_calibration_entry().map(|e| e.item),
+            _ => None,
+        };
         State {
             controls,
+            source: source.map(|id| (id, p.offsets.get(id), p.source_size(id))),
             settings: Settings {
                 surface: p.mode,
                 slope: p.follow_slope,
+                stable_terrain: p.stable_terrain,
+                max_slope: p.max_slope_degrees,
                 random_items: p.sources.random,
                 nested: p.sources.include_subpacks,
                 limit: p.max_li,
@@ -197,8 +208,14 @@ impl BuildTool {
     }
 
     fn record_scene_edit(&mut self, world: &World, before: Option<Capture>) {
-        let Some(before) = before else { return };
-        let Some(after) = self.capture_scene_edit(world) else { return };
+        let Some(mut before) = before else { return };
+        let Some(mut after) = self.capture_scene_edit(world) else { return };
+        // Selecting a different instance changes which original the controls
+        // inspect. A selection click alone is not a calibration undo step.
+        if before.state.source.map(|s| s.0) != after.state.source.map(|s| s.0) {
+            before.state.source = None;
+            after.state.source = None;
+        }
         if before.group_commit != after.group_commit
             || before.state == after.state
             || std::mem::discriminant(&before.state.controls) != std::mem::discriminant(&after.state.controls)
@@ -304,6 +321,19 @@ impl BuildTool {
         let p = &mut self.object_placer;
         p.mode = s.settings.surface;
         p.follow_slope = s.settings.slope;
+        p.stable_terrain = s.settings.stable_terrain;
+        p.max_slope_degrees = s.settings.max_slope;
+        if let Some((item, offset, (percent, axes))) = s.source {
+            p.remember_size(item, percent, axes);
+            if p.offsets.get(item) != offset {
+                p.set_current_offset(item, offset);
+                p.offsets.flush();
+            }
+            if let Some(v) = p.variation.as_mut().filter(|v| v.item == item) {
+                v.edits.size = None;
+                v.edits.axes = axes;
+            }
+        }
         p.sources.random = s.settings.random_items;
         p.sources.include_subpacks = s.settings.nested;
         p.max_li = s.settings.limit;

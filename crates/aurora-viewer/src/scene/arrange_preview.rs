@@ -57,6 +57,7 @@ struct Template {
     max: Vec3,
     authored: Option<(Vec3, Quat)>,
     native_plant: bool,
+    base: std::sync::OnceLock<Option<(Vec3, Vec3)>>,
     static_flex: bool,
     persistable: bool,
     // Immutable shape inputs allow a distant instance to stream its own LOD
@@ -295,8 +296,9 @@ fn marker_radius(bounds: Option<(Vec3, Vec3)>) -> f32 {
 // can finish streaming through the ordinary pinned texture references.
 fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &[Uuid; 4], repeats: f32) -> bool {
     let pixels = texture_importance::per_repeats(256., repeats);
+    let base_ready = streamer.arrange_base_ready(&maps[0]);
     for (channel, id) in maps.iter().enumerate().filter(|(_, id)| !id.is_nil()) {
-        if !streamer.is_settled(id) {
+        if (channel == 0 && !base_ready) || !streamer.is_settled(id) {
             if channel == 0 {
                 streamer.note_usage_boosted(id, pixels);
             } else {
@@ -304,7 +306,7 @@ fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &
             }
         }
     }
-    streamer.is_settled(&maps[0]) && (!streamer.is_unavailable(&maps[0]) || streamer.is_server_missing(&maps[0]))
+    base_ready
 }
 
 fn put_record(renderer: &mut Renderer, slots: &mut Vec<u32>, used: &mut usize, record: DrawRecord) -> u32 {
@@ -660,6 +662,65 @@ impl Scene {
         Some((turn, size, t.min, t.max, t.native_plant))
     }
 
+    /// The lower band of the rendered mesh approximates the part touching the
+    /// ground. Inspect it once per template; canopy and eaves do not widen it.
+    /// Measuring in the authored world orientation also handles sideways roots.
+    pub(crate) fn arrange_base_bounds(&self, world: &World, item: Uuid) -> Option<(Vec3, Vec3)> {
+        let (authored, ..) = self.arrange_template_pose(world, item)?;
+        let t = self.arrange_preview.templates.get(&item)?;
+        *t.base.get_or_init(|| {
+            let vertices = || {
+                t.faces
+                    .iter()
+                    .filter_map(|face| {
+                        let super::GeomState::Ready(geometry) = &self.geoms.get(&face.geometry)?.state else {
+                            return None;
+                        };
+                        let pick = geometry.pick_faces.get(usize::from(face.draw.te_index))?.as_ref()?;
+                        let pose = Mat4::from_quat(authored) * face.local;
+                        Some(pick.positions.iter().map(move |p| pose.transform_point3(Vec3::from(*p))))
+                    })
+                    .flatten()
+            };
+            let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+            for p in vertices() {
+                low = low.min(p.z);
+                high = high.max(p.z);
+            }
+            let band = ((high - low) * 0.06).clamp(0.015, 0.20);
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for p in vertices().filter(|p| p.z <= low + band) {
+                min = min.min(p);
+                max = max.max(p);
+            }
+            (min.is_finite() && max.is_finite()).then_some((min, max))
+        })
+    }
+
+    fn arrange_material_pending(&self, object: &crate::world::objects::Object, gpu: &super::ObjGpu) -> Option<&'static str> {
+        // An absent TextureEntry uses a default face when drawing a partially
+        // received prim. An intentionally blank face has an actual TextureEntry.
+        // Built-in plants take their appearance directly from their species.
+        if object.pcode == aurora_prim::params::LL_PCODE_VOLUME && object.te.as_ref().is_none_or(|te| te.faces.is_empty()) {
+            return Some("simulator texture entry");
+        }
+        if self
+            .mat_changes
+            .stale(&gpu.material_ids, gpu.mat_generation, self.materials.generation)
+        {
+            return Some("rebuilt material faces");
+        }
+        if gpu
+            .material_ids
+            .iter()
+            .any(|id| !id.is_nil() && !self.materials.is_loaded(id) && self.legacy_mats.peek(id).is_none())
+        {
+            return Some("material assets");
+        }
+        None
+    }
+
     fn capture_arrange_template(
         &mut self,
         renderer: &mut Renderer,
@@ -706,6 +767,7 @@ impl Scene {
         // waiting for an earlier link's geometry must not starve later links.
         let mut ready_parts = family.len();
         let mut base_pending = false;
+        let mut material_pending = None;
         for idx in &family {
             let object = world.objects.get(*idx)?;
             let Some(gpu) = self.gpu.get(*idx) else { continue };
@@ -726,15 +788,19 @@ impl Scene {
             ready_parts += usize::from(high_built);
             // A slow mesh on an earlier link must not postpone the texture
             // requests of a later link whose faces already exist.
-            for face in gpu
-                .faces
-                .iter()
-                .filter(|face| face.pass != Pass::Hidden && !face.fully_transparent() && !face.water_exclusion())
-            {
-                let maps = [face.tex_id, face.aux_tex[0], face.aux_tex[1], face.aux_tex[2]];
-                let base_ready = request_preview_maps(&mut self.textures, &maps, face.repeats);
-                base_pending |= !base_ready;
-                ready_parts += usize::from(base_ready);
+            if let Some(reason) = self.arrange_material_pending(object, gpu) {
+                material_pending.get_or_insert(reason);
+            } else {
+                for face in gpu
+                    .faces
+                    .iter()
+                    .filter(|face| face.pass != Pass::Hidden && !face.fully_transparent() && !face.water_exclusion())
+                {
+                    let maps = [face.tex_id, face.aux_tex[0], face.aux_tex[1], face.aux_tex[2]];
+                    let base_ready = request_preview_maps(&mut self.textures, &maps, face.repeats);
+                    base_pending |= !base_ready;
+                    ready_parts += usize::from(base_ready);
+                }
             }
             // Queue the real high-detail shape for every eligible link during
             // the first pass. An offscreen sample can still be drawn at a low
@@ -751,6 +817,10 @@ impl Scene {
             }
         }
         progress.insert(item, ready_parts);
+        if let Some(reason) = material_pending {
+            *stage = reason;
+            return None;
+        }
         if !membership_ready || base_pending {
             *stage = if !membership_ready && base_pending {
                 "linkset stability and base textures"
@@ -785,6 +855,7 @@ impl Scene {
             authored,
             static_flex: false,
             persistable: tool.arrange_persistable_sample(item, source),
+            base: Default::default(),
             shapes: Default::default(),
             lower: Default::default(),
             checked_lod: Default::default(),
@@ -827,14 +898,6 @@ impl Scene {
             if !gpu.geometry_built() || gpu.built_faces == 0 || object.shape_dirty || object.render.needs_records || object.material_dirty {
                 return None;
             }
-            *stage = "material assets";
-            if gpu
-                .material_ids
-                .iter()
-                .any(|id| !id.is_nil() && !self.materials.is_loaded(id) && self.legacy_mats.peek(id).is_none())
-            {
-                return None;
-            }
             if object.pcode == aurora_prim::params::LL_PCODE_VOLUME {
                 sample.shapes.insert(key, object.volume);
             }
@@ -853,7 +916,10 @@ impl Scene {
                     return None;
                 }
                 *stage = "draw records and face assembly";
-                let material = *renderer.records.get(f.record)?;
+                let mut material = *renderer.records.get(f.record)?;
+                for (channel, id) in maps.iter().enumerate().filter(|(_, id)| !id.is_nil()) {
+                    material.tex[channel] = self.textures.arrange_map_slot(id, channel);
+                }
                 let mut model = Mat4::from_cols_array_2d(&material.model);
                 if let Some(anchor) = material.anchor() {
                     model = Mat4::from_cols_array_2d(self.palettes.get(anchor as usize)?) * model;
@@ -1437,6 +1503,37 @@ mod tests {
         let refs = scene.geoms[&low].refs;
         template.load_draw_lod(&mut scene, 0);
         assert_eq!(scene.geoms[&low].refs, refs, "a second instance shares the same low LOD");
+    }
+
+    #[test]
+    fn cold_volume_waits_for_received_faces_and_for_current_material_draws() {
+        let (mut world, mut scene, member, _) = crate::scene::picking::tests::scene_with_two_objects();
+        let object = world.objects.get_mut(member).unwrap();
+        object.pcode = aurora_prim::params::LL_PCODE_VOLUME;
+        object.te = None;
+        assert_eq!(
+            scene.arrange_material_pending(object, &scene.gpu[member]),
+            Some("simulator texture entry")
+        );
+
+        // A simulator-authored blank face is ready without any texture donor.
+        let mut te = aurora_prim::te::TextureEntry::default();
+        te.faces[0].texture = aurora_prim::te::BLANK_TEXTURE;
+        object.te = Some(std::sync::Arc::new(te));
+        assert_eq!(scene.arrange_material_pending(object, &scene.gpu[member]), None);
+
+        let id = crate::scene::meshes::BLANK_MATERIAL;
+        scene.gpu[member].material_ids = vec![id];
+        assert_eq!(scene.arrange_material_pending(object, &scene.gpu[member]), Some("material assets"));
+        scene.materials.resolve(&id);
+        scene.materials.generation = 1;
+        scene.mat_changes.note(id, 1);
+        assert_eq!(
+            scene.arrange_material_pending(object, &scene.gpu[member]),
+            Some("rebuilt material faces")
+        );
+        scene.gpu[member].mat_generation = 1;
+        assert_eq!(scene.arrange_material_pending(object, &scene.gpu[member]), None);
     }
 
     #[test]

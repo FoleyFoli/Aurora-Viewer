@@ -206,7 +206,7 @@ fn load(root: &Path, key: PreviewKey) -> Option<PreviewRecipe> {
     reader.read_to_end(&mut json).ok()?;
     crate::disk_io::read(crate::disk_io::Origin::Objects, length as usize);
     let recipe: PreviewRecipe = serde_json::from_slice(&json).ok()?;
-    if !recipe.valid() {
+    if !recipe.can_restore() {
         return None;
     }
     super::touch(&path);

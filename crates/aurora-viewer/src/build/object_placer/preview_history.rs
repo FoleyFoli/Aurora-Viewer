@@ -10,6 +10,7 @@ pub(crate) struct State {
     pub(super) locked_axes: [Option<f32>; 3],
     pub(super) offset: f32,
     pub(super) manual_heading: f32,
+    pub(super) source_size: (u16, super::AxisEdits),
 }
 
 struct Change {
@@ -71,10 +72,19 @@ impl ObjectPlacer {
             locked_axes: self.locked_axes,
             offset: self.offsets.get(v.item),
             manual_heading: self.manual_heading,
+            source_size: self.source_size(v.item),
         })
     }
 
     pub(crate) fn finish_preview_edit(&mut self, before: Option<State>, press: Option<u64>) {
+        if !self.random_scale
+            && let Some(v) = self.variation.as_ref()
+            && let Some(old) = before
+            && (old.edits.size != v.edits.size || old.edits.axes != v.edits.axes)
+        {
+            let (id, size, axes) = (v.item, self.current_scale_percent(), v.edits.axes);
+            self.remember_size(id, size, axes);
+        }
         if let Some((before, after)) = before.zip(self.preview_edit_state())
             && before != after
         {
@@ -125,6 +135,8 @@ impl ObjectPlacer {
             self.offsets.set(v.item, state.offset);
             self.offsets.flush();
         }
+        let item = v.item;
+        self.remember_size(item, state.source_size.0, state.source_size.1);
         true
     }
 }
@@ -140,6 +152,7 @@ mod tests {
             locked_axes: Default::default(),
             offset,
             manual_heading: 0.,
+            source_size: (super::super::ORIGINAL, Default::default()),
         }
     }
 

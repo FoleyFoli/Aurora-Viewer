@@ -18,6 +18,12 @@ fn arrange_complex_repeat_saves_the_visible_basic_or_straight_shape_and_remember
     }
     let book = h.tool.draft_book.as_ref().unwrap();
     let basic = book.line(last_saved_line(&h.tool)).unwrap().clone();
+    let controls: Vec<_> = basic.anchors.iter().copied().map(Vec3::from_array).collect();
+    let length = crate::build::arrange_line_geometry::Path::with_prefix(basic.mode, &controls, false, 0).length();
+    assert!(
+        (length - length.round()).abs() < 0.001,
+        "the chosen tip must exercise length snapping"
+    );
     let positions: Vec<_> = basic.members.iter().map(|id| book.entry(*id).unwrap().position).collect();
     // Repeat the exact coordinates without selecting or snapping to the first guide.
     h.tool.draft_book.as_mut().unwrap().undo().unwrap();
@@ -73,7 +79,7 @@ fn arrange_complex_repeat_saves_the_visible_basic_or_straight_shape_and_remember
 }
 
 #[test]
-fn arrange_continuous_forward_tangent_then_repeat_endpoint_queues_only_completed_row() {
+fn arrange_continuous_forward_tangent_then_repeat_endpoint_keeps_the_completed_row_local() {
     use crate::build::arrange_line::{LineMode, LineSnapKind};
     let (mut h, scene, settings) = draft_gesture_fixture();
     h.tool.leave_arrange_select();
@@ -81,7 +87,10 @@ fn arrange_continuous_forward_tangent_then_repeat_endpoint_queues_only_completed
     h.tool.begin_arrange_line(&h.world);
     h.tool.set_line_mode(&h.world, LineMode::Continuous);
     h.tool.arrange_line.as_mut().unwrap().snap_lines = false;
-    h.tool.set_finalize_after_edits(true);
+    // Isolate the tangent: the reverse ray may independently match a length.
+    let guides = &mut h.tool.arrange_line.as_mut().unwrap().guides;
+    guides.length = false;
+    guides.previous = false;
     let (start, bend, end) = ((265., 320.), (350., 320.), (350., 250.));
     for cursor in [start, bend, end] {
         click_line_guide(&mut h, &scene, &settings, cursor);
@@ -97,11 +106,11 @@ fn arrange_continuous_forward_tangent_then_repeat_endpoint_queues_only_completed
     let incoming = (guide.points[2] - guide.points[1]).truncate().normalize();
     let outgoing = (guide.tentative.unwrap() - guide.points[2]).truncate().normalize();
     assert!(incoming.dot(outgoing) > 0.99999);
-    h.tool.arrange_line.as_mut().unwrap().snap_right_angle = false;
+    h.tool.arrange_line.as_mut().unwrap().guides.angle = crate::build::arrange_line::snapping::AngleStep::Off;
     h.tool
         .arrange_hover(&h.world, &settings, Some(&scene), next, Mods::default(), false);
     assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, None);
-    h.tool.arrange_line.as_mut().unwrap().snap_right_angle = true;
+    h.tool.arrange_line.as_mut().unwrap().guides.angle = crate::build::arrange_line::snapping::AngleStep::Diagonal;
     h.tool
         .arrange_hover(&h.world, &settings, Some(&scene), (351., 285.), Mods::default(), false);
     assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, None, "reverse ray remains free");
@@ -109,7 +118,7 @@ fn arrange_continuous_forward_tangent_then_repeat_endpoint_queues_only_completed
     assert!(h.tool.active_line_id().is_none());
     assert_eq!(h.tool.arrange_line.as_ref().unwrap().mode, LineMode::Continuous);
     assert_eq!(h.tool.draft_book.as_ref().unwrap().line(id).unwrap().anchors, line.anchors);
-    assert!(line.members.iter().all(|id| h.tool.entry_queued_for_publish(*id)));
+    assert!(line.members.iter().all(|id| !h.tool.entry_queued_for_publish(*id)));
 }
 
 #[test]
@@ -120,7 +129,6 @@ fn arrange_escape_in_continuous_discards_only_unfinished_span_and_never_publishe
     h.tool.object_placer.sources.select(&h.world.inventory, h.first);
     h.tool.begin_arrange_line(&h.world);
     h.tool.set_line_mode(&h.world, LineMode::Continuous);
-    h.tool.set_finalize_after_edits(true);
     for cursor in [(265., 320.), (350., 320.), (350., 250.), (345., 190.)] {
         click_line_guide(&mut h, &scene, &settings, cursor);
     }
@@ -142,7 +150,6 @@ fn arrange_switch_mid_curve_retains_pins_and_switching_back_restores_the_handles
     h.tool.leave_arrange_select();
     h.tool.object_placer.sources.select(&h.world.inventory, h.first);
     h.tool.begin_arrange_line(&h.world);
-    h.tool.set_finalize_after_edits(true);
     h.tool.set_line_mode(&h.world, LineMode::Curve);
     for pt in [(265., 310.), (345., 298.)] {
         click_line_guide(&mut h, &scene, &settings, pt);
@@ -280,7 +287,6 @@ fn arrange_line_back_stops_continuous_before_and_after_the_first_saved_span() {
     h.tool.object_placer.sources.select(&h.world.inventory, h.first);
     h.tool.begin_arrange_line(&h.world);
     h.tool.set_line_mode(&h.world, LineMode::Continuous);
-    h.tool.set_finalize_after_edits(true);
     let (start, bend, end) = ((265., 320.), (350., 320.), (350., 250.));
     for pt in [start, bend] {
         click_line_guide(&mut h, &scene, &s, pt);
@@ -454,4 +460,54 @@ fn scene_builder_saved_line_reopens_its_multi_selection_and_reads_older_recipes(
     assert_eq!(h.tool.object_placer.sources.inline_pool(), rows.as_slice());
     assert_eq!(h.tool.object_placer.sources.selected, Some(h.second));
     assert!(h.tool.object_placer.sources.random);
+}
+
+#[test]
+fn scene_builder_straight_lines_share_a_freehand_length_and_angle_at_a_connected_endpoint() {
+    use crate::build::arrange_line::{LineMode, LineSnapKind, snapping::AngleStep};
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_new_line(&h.world);
+    h.tool.set_line_mode(&h.world, LineMode::Straight);
+    // Use the hit returned by the ordinary hover. This same camera projects
+    // the intended metre offsets back to real press/release coordinates.
+    h.tool
+        .arrange_hover(&h.world, &settings, Some(&scene), (300., 300.), Mods::default(), false);
+    let start = h.tool.arrange_line.as_ref().unwrap().tentative.unwrap();
+    let cam = h.tool.cam;
+    let px = |at| cam.project_px(at).unwrap();
+    let join = start + 1.4 * Vec3::X;
+    for point in [start, join] {
+        click_line_guide(&mut h, &scene, &settings, px(point));
+    }
+    let first = last_saved_line(&h.tool);
+    let row = h.tool.draft_book.as_ref().unwrap().line(first).unwrap();
+    let anchors: Vec<_> = row.anchors.iter().copied().map(Vec3::from_array).collect();
+    assert!((anchors[0].distance(anchors[1]) - 1.4).abs() < 0.005);
+    click_line_guide(&mut h, &scene, &settings, px(join));
+    let hover = |h: &mut Harness, delta| {
+        h.tool
+            .arrange_hover(&h.world, &settings, Some(&scene), px(join + delta), Mods::default(), false);
+        let d = h.tool.arrange_line.as_ref().unwrap();
+        (d.tentative.unwrap() - join, d.snapped)
+    };
+    let (p, kind) = hover(&mut h, Vec3::new(0.02, 1.44, 0.));
+    assert_eq!(kind, Some(LineSnapKind::RightAngle));
+    assert!(p.abs_diff_eq(Vec3::Y * 1.4, 0.005));
+    let diagonal = Vec3::new(1., 1., 0.).normalize();
+    let (p, kind) = hover(&mut h, diagonal * 1.45 + Vec3::X * 0.015);
+    assert_eq!(kind, Some(LineSnapKind::FortyFive));
+    assert!(p.abs_diff_eq(diagonal * 1.4, 0.005));
+    h.tool.arrange_line.as_mut().unwrap().guides.angle = AngleStep::Right;
+    let (_, kind) = hover(&mut h, diagonal * 1.45 + Vec3::X * 0.015);
+    assert_eq!(kind, Some(LineSnapKind::Length));
+    let (p, kind) = hover(&mut h, Vec3::new(0.03, 5.09, 0.));
+    assert_eq!(kind, Some(LineSnapKind::RightAngle));
+    assert!(p.abs_diff_eq(Vec3::Y * 5., 0.005));
+    click_line_guide(&mut h, &scene, &settings, px(join + Vec3::new(0.03, 5.09, 0.)));
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().lines().count(), 2);
+    let row = h.tool.draft_book.as_ref().unwrap().line(last_saved_line(&h.tool)).unwrap();
+    let length = Vec3::from_array(row.anchors[0]).distance(Vec3::from_array(row.anchors[1]));
+    assert!((length - 5.).abs() < 0.005);
 }

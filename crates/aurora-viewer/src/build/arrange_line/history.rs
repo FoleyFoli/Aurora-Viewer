@@ -23,7 +23,7 @@ pub(in crate::build) struct LineEdit {
     group_surface: Option<(Option<SurfaceMode>, bool)>,
     selection_gizmo: Option<crate::build::EditMode>,
     snap_lines: bool,
-    snap_right_angle: bool,
+    guides: Guides,
     source: Option<(Uuid, Uuid, bool)>,
     source_rows: std::sync::Arc<[Uuid]>,
 }
@@ -57,7 +57,7 @@ impl BuildTool {
                 .then_some((self.placement_group_input.surface, self.placement_group_input.follow_slope)),
             selection_gizmo: self.arrange_selecting().then(|| self.draft_gizmo_mode()),
             snap_lines: d.snap_lines,
-            snap_right_angle: d.snap_right_angle,
+            guides: d.guides,
             source_rows: src.shared_pool(),
             source: src
                 .selected
@@ -118,7 +118,8 @@ impl BuildTool {
         d.follow_path = edit.follow_path;
         d.surface = edit.surface;
         d.snap_lines = edit.snap_lines;
-        d.snap_right_angle = edit.snap_right_angle;
+        d.guides = edit.guides;
+        d.snapped_length = None;
         d.save_on_refresh = false;
         d.finish_after_save = false;
         d.replace_slots = false;

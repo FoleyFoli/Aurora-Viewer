@@ -88,9 +88,7 @@ fn arrange_make_live_keeps_one_unconfirmed_row_and_queues_nine_locals_after_reop
     assert!(h.tool.can_make_live(&h.world));
     h.tool.menu_make_live(&ctx, &h.world);
     assert!(!h.tool.draft_publishing(), "manual mode waits for the normal confirmation");
-    h.tool.set_finalize_after_edits(true);
-    assert!(!h.tool.draft_publishing(), "enabling auto-finalize applies to future edits");
-    h.tool.menu_make_live(&ctx, &h.world);
+    h.tool.publish_local_entries(&h.world, &ids[1..]);
     assert!(!h.tool.can_make_live(&h.world), "the active queue owns the button");
     assert!(ids[1..].iter().all(|id| h.tool.entry_queued_for_publish(*id)));
     assert!(!h.tool.entry_queued_for_publish(ids[0]));
@@ -116,7 +114,7 @@ fn arrange_make_live_keeps_one_unconfirmed_row_and_queues_nine_locals_after_reop
 }
 
 #[test]
-fn arrange_auto_finalize_queues_only_fresh_edits_after_an_unconfirmed_submission() {
+fn arrange_explicit_make_live_queues_only_selected_locals_after_an_unconfirmed_submission() {
     let mut h = Harness::new();
     let ids = saved_entries(&mut h, 4);
     let book = h.tool.draft_book.as_mut().unwrap();
@@ -124,10 +122,8 @@ fn arrange_auto_finalize_queues_only_fresh_edits_after_an_unconfirmed_submission
     book.begin_publish(ids[1]).unwrap();
     book.confirm_publish(ids[1], Uuid::new_v4()).unwrap();
     h.tool.draft_session.held = true;
-    h.tool.finalize_local_edit(&h.world, &ids);
     assert!(!h.tool.draft_publishing());
-    h.tool.set_finalize_after_edits(true);
-    h.tool.finalize_local_edit(&h.world, &[ids[0], ids[1], ids[2], ids[2]]);
+    h.tool.publish_local_entries(&h.world, &[ids[0], ids[1], ids[2], ids[2]]);
     assert!(h.tool.entry_queued_for_publish(ids[2]));
     for id in [ids[0], ids[1], ids[3]] {
         assert!(!h.tool.entry_queued_for_publish(id));
@@ -410,7 +406,7 @@ fn arrange_delete_removes_only_the_selected_continuous_junction_and_undo_restore
     h.tool.set_line_mode(&h.world, LineMode::Continuous);
     let d = h.tool.arrange_line.as_mut().unwrap();
     d.snap_lines = false;
-    d.snap_right_angle = false;
+    d.guides.angle = crate::build::arrange_line::snapping::AngleStep::Off;
     for point in [(265., 320.), (350., 320.), (350., 250.), (349., 190.), (414., 190.)] {
         click_line_guide(&mut h, &scene, &s, point);
     }

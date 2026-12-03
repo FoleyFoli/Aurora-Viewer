@@ -395,11 +395,14 @@ impl BuildTool {
                     .cloned()
             })
             .collect::<Vec<_>>();
-        let ids = entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
+        let single_resize = match (g.originals.as_slice(), entries.as_slice()) {
+            ([old], [new]) if old.entry.scale != new.scale => Some((old.entry.clone(), new.clone())),
+            _ => None,
+        };
         match self.draft_book.as_mut().unwrap().transform_selection(rows, entries) {
             Ok(()) => {
-                if self.single_selected_local_line().is_none_or(|id| self.active_line_id() != Some(id)) {
-                    self.finalize_local_edit(world, &ids);
+                if let Some((old, new)) = single_resize {
+                    self.remember_selected_size(world, &old, &new);
                 }
             }
             Err(error) => self.status = tr!("arrange-draft-edit-error", error = error.to_string()),

@@ -359,7 +359,7 @@ fn hold_cache_rez(h: &mut Harness, scene: &Scene, settings: &BuildSettings) -> N
 }
 
 #[test]
-fn arrange_cache_position_refusal_releases_queue_and_terrain_opt_in_retries_failed_item() {
+fn arrange_cache_position_refusal_releases_queue_without_ground_rez() {
     let (mut h, mut scene, _) = batch_fixture();
     h.world.agent.position = h.point + Vec3::Z;
     h.tool.use_memory_draft(&h.world);
@@ -391,7 +391,7 @@ fn arrange_cache_position_refusal_releases_queue_and_terrain_opt_in_retries_fail
     assert!(
         h.tool
             .auto_preview_problem(selected)
-            .is_some_and(|reason| reason == aurora_i18n::tr!("arrange-overhead-rez-refused"))
+            .is_some_and(|reason| reason == aurora_i18n::tr!("scene-overhead-rez-refused"))
     );
     assert!(matches!(&next, NetCommand::Build(BuildCmd::RezInventory(rez)) if rez.item.id == sibling));
     assert!(h.deletes.is_empty(), "an unidentified object was deleted");
@@ -404,37 +404,6 @@ fn arrange_cache_position_refusal_releases_queue_and_terrain_opt_in_retries_fail
     }
     assert_eq!(h.sends, 1, "failed asset resubmitted in the same mode");
     assert_eq!(h.deletes, [local]);
-    let terrain_settings = BuildSettings {
-        arrange_cache_on_surface: true,
-        ..settings
-    };
-    let NetCommand::Build(BuildCmd::RezInventory(terrain)) = hold_cache_rez(&mut h, &scene, &terrain_settings) else {
-        unreachable!()
-    };
-    assert_eq!(terrain.item.id, selected);
-    assert!(terrain.target.is_nil());
-    assert!(h.tool.auto_preview_problem(selected).is_none());
-    assert_eq!(terrain.ray_start, h.point + Vec3::Z);
-    assert_eq!(terrain.ray_end, h.point - Vec3::Z * 0.5);
-    h.tool.out.push(NetCommand::Build(BuildCmd::RezInventory(terrain)));
-    h.pump(None);
-    let mut terrain_root = None;
-    for _ in 0..32 {
-        h.now += Duration::from_millis(250);
-        h.tool.update_placer_receipt(&h.world, h.now);
-        h.tool.advance_preparation(&h.world, &terrain_settings, Some(&scene), h.now);
-        h.pump(None);
-        if let Some((item, root, ..)) = h.tool.prepare_sample() {
-            assert_eq!(item, selected);
-            terrain_root = Some(root);
-            scene.install_test_arrange_template(item);
-        }
-    }
-    let root = terrain_root.expect("terrain sample matched its inventory item");
-    assert!(h.world.objects.index_of_uuid(&root).is_none());
-    assert_eq!(h.sends, 2);
-    assert_eq!(h.deletes.len(), 2);
-    assert!(!h.tool.placer_cleanup_pending());
 }
 
 #[test]
@@ -517,7 +486,7 @@ fn scene_builder_slow_cache_keeps_indistinguishable_names_out_of_the_birth_windo
 }
 
 #[test]
-fn arrange_cache_changing_site_does_not_repeat_an_unconfirmed_birth() {
+fn arrange_cache_old_terrain_preference_does_not_repeat_an_unconfirmed_birth() {
     let (mut h, scene, _) = batch_fixture();
     h.world.agent.position = h.point + Vec3::Z;
     h.tool.use_memory_draft(&h.world);
@@ -525,10 +494,7 @@ fn arrange_cache_changing_site_does_not_repeat_an_unconfirmed_birth() {
     h.tool.object_placer.sources.select(&h.world.inventory, selected);
     let dropped = hold_cache_rez(&mut h, &scene, &BuildSettings::default());
     assert!(matches!(dropped, NetCommand::Build(BuildCmd::RezInventory(_))));
-    let terrain = BuildSettings {
-        arrange_cache_on_surface: true,
-        ..Default::default()
-    };
+    let terrain: BuildSettings = serde_json::from_str(r#"{"arrange_cache_on_surface":true}"#).unwrap();
     for _ in 0..220 {
         h.now += Duration::from_millis(250);
         h.tool.update_placer_receipt(&h.world, h.now);
@@ -939,6 +905,36 @@ fn scene_builder_reopened_pack_uses_disk_before_rez_and_only_samples_a_changed_o
         );
         if change_second {
             assert!(h.tool.prepare_samples().any(|(id, ..)| id == h.second));
+        } else {
+            let item = h.first;
+            assert!(h.tool.resize_check_needed(&h.world, &scene, item));
+            let settings = BuildSettings::default();
+            h.tool.check_draft_resize(&h.world, &settings, &scene, item, h.now);
+            h.tool.check_draft_resize(&h.world, &settings, &scene, item, h.now);
+            for _ in 0..80 {
+                auto_preparation_frame(&mut h, &scene);
+                if !h.deletes.is_empty() && !h.tool.preparing_previews() {
+                    break;
+                }
+            }
+            assert!(h.tool.object_placer.draft_scalable(&h.world, item), "{}", h.tool.preparation.notice);
+            assert!(!h.tool.resize_check_needed(&h.world, &scene, item));
+            assert_eq!((h.sends, h.deletes.len()), (1, 1), "one scoped measurement and cleanup");
+            let engine = &mut h.tool.object_placer;
+            engine.prime_panel_variation(item);
+            let original = engine.draft_original_size(&h.world, item).unwrap();
+            let previous = engine.panel_transform(Some(item));
+            let changed = LayoutTransform {
+                scale_percent: 120,
+                ..previous
+            };
+            engine.apply_panel_transform(Some(item), previous, changed);
+            engine.variation = None;
+            engine.prime_panel_variation(item);
+            assert!(same_dimensions(
+                engine.panel_transform(Some(item)).dimensions(original),
+                original * 1.2
+            ));
         }
     }
     for key in keys {

@@ -21,7 +21,9 @@ use uuid::Uuid;
 mod adjust;
 mod history;
 mod interaction;
+pub(in crate::build) mod snapping;
 pub(in crate::build) use history::LineEdit;
+use snapping::{Guides, LengthMark};
 mod transformed;
 pub(crate) use interaction::LineSnapKind;
 
@@ -101,7 +103,8 @@ pub(crate) struct Draft {
     pub(crate) tentative: Option<Vec3>,
     pub(crate) drawing: bool,
     pub(crate) snap_lines: bool,
-    pub(crate) snap_right_angle: bool,
+    pub(crate) guides: Guides,
+    snapped_length: Option<LengthMark>,
     pub(crate) snapped: Option<LineSnapKind>,
     seed: u64,
     pub(crate) points: Vec<Vec3>,
@@ -244,12 +247,13 @@ fn revised_slot_pose(
 fn rebuild_slots(
     world: &World,
     scene: &Scene,
-    placer: &super::object_placer::ObjectPlacer,
+    placer: &mut super::object_placer::ObjectPlacer,
     hits: &[SurfaceHit],
     headings: &[f32],
     line: &SavedLine,
     transform: LayoutTransform,
     seed: u64,
+    stable_height: Option<f32>,
 ) -> Vec<DraftEntry> {
     if world.teleporting || world.rlva.has("showinv") || !world.rlva_can_rez(None) || world.rlva_drops_picks() {
         return vec![];
@@ -261,7 +265,7 @@ fn rebuild_slots(
         .filter_map(|(i, hit)| {
             let original_index = i % line.slots.len();
             let slot = &line.slots[original_index];
-            let frame = slot_frame(hit.normal, headings[i], line.follow_slope);
+            let frame = slot_frame(hit.normal, headings[i], placer.follow_slope);
             let previous = line.transform.unwrap_or_default();
             // A repeated non-random source keeps the archived asset and origin.
             // Only the per-slot rotation/scale draw changes on a new interval.
@@ -300,6 +304,30 @@ fn rebuild_slots(
                     .any(|p| !world.rlva_can_place_at(*p) || BuildTool::region_at(world, *p).is_none_or(|(r, _)| r != handle))
             {
                 return None;
+            }
+            if let Some(height) = stable_height {
+                let (authored, size) = scene
+                    .arrange_template_pose(world, slot.item)
+                    .map(|(r, s, ..)| (r, s))
+                    .unwrap_or_else(|| (Quat::IDENTITY, placer.draft_original_size(world, slot.item).unwrap_or(Vec3::ONE)));
+                let raw = SurfaceHit {
+                    point: hit.point - Vec3::Z * height,
+                    ..*hit
+                };
+                let shape = super::placer_surface::SupportAsset {
+                    root_on_surface: root - Vec3::Z * height,
+                    item: slot.item,
+                    rotation,
+                    scale,
+                    authored,
+                    size: size * scale,
+                };
+                if !placer
+                    .base_surfaces
+                    .supports_asset(world, scene, raw, shape, placer.max_slope_degrees)
+                {
+                    return None;
+                }
             }
             let estimate = if scale.to_array() == slot.scale {
                 slot.estimated_li
@@ -369,8 +397,8 @@ impl BuildTool {
         } else {
             LineMode::Legacy
         };
-        let (spacing, follow_path, yaw_deg, lateral, height, snap_lines, snap_right_angle) =
-            prior.map_or((2., self.local_mode, 0., 0., 0., true, true), |line| {
+        let (spacing, follow_path, yaw_deg, lateral, height, snap_lines, guides) =
+            prior.map_or((2., self.local_mode, 0., 0., 0., true, Guides::default()), |line| {
                 (
                     line.spacing,
                     line.follow_path,
@@ -378,7 +406,7 @@ impl BuildTool {
                     line.lateral,
                     line.height,
                     line.snap_lines,
-                    line.snap_right_angle,
+                    line.guides,
                 )
             });
         let transform = prior.map(|d| d.transform).unwrap_or_default();
@@ -395,7 +423,8 @@ impl BuildTool {
             tangents: vec![],
             drawing: true,
             snap_lines,
-            snap_right_angle,
+            guides,
+            snapped_length: None,
             snapped: None,
             region: world.main_region,
             saved: None,
@@ -525,6 +554,9 @@ impl BuildTool {
                 );
             }
             p.follow_slope = line.follow_slope;
+            if line.terrain {
+                p.stable_terrain = line.stable_ground;
+            }
             d.seed = source.map_or(line.id.as_u128() as u64, |s| s.seed);
         }
         d.source_controls = SourceControls::read(&self.object_placer);
@@ -737,7 +769,9 @@ impl BuildTool {
         } else {
             d.surface.unwrap_or(self.object_placer.mode)
         };
-        let hit = d.surfaces.aim(world, scene, ray, far, mode, &d.excluded)?;
+        let hit = d
+            .surfaces
+            .aim(world, scene, ray, far, if d.existing { mode } else { mode.exact() }, &d.excluded)?;
         let reach = world.rlva_select_limit().into_iter().chain(s.select_limit()).reduce(f32::min);
         reach
             .is_none_or(|limit| hit.point.distance(world.agent.position) <= limit)
@@ -1045,9 +1079,16 @@ impl BuildTool {
                     // Sample the floor under the offset row so a hedge on a bank
                     // follows the ground on its own side of the guide.
                     let foot = lateral_position(at, tangent, d.lateral);
-                    let Some(mut hit) = d.surfaces.below(world, scene, foot, mode, &d.excluded) else {
+                    let Some(mut hit) = d.surfaces.below(world, scene, foot, mode.exact(), &d.excluded) else {
                         break;
                     };
+                    if mode == SurfaceMode::Stable
+                        && (hit.point.z - foot.z).abs() > 0.8
+                        && hits.last().is_some_and(|old: &SurfaceHit| old.target != hit.target)
+                    {
+                        // Crossing a deck edge cannot move the row to a different floor.
+                        break;
+                    }
                     if !world.rlva_can_place_at(hit.point) {
                         break;
                     }
@@ -1065,22 +1106,26 @@ impl BuildTool {
                     } else {
                         hits.len()
                     };
+                    let stable_height = (mode == SurfaceMode::Stable || mode == SurfaceMode::Terrain && self.object_placer.stable_terrain)
+                        .then_some(d.height);
+                    self.object_placer.base_surfaces.sample_roots = sample_root;
                     let mut entries = rebuild_slots(
                         world,
                         scene,
-                        &self.object_placer,
+                        &mut self.object_placer,
                         &hits[..kept],
                         &headings[..kept],
                         line,
                         d.transform,
                         seed,
+                        stable_height,
                     );
                     if kept < hits.len() {
-                        entries.extend(self.draft_at_hits(world, scene, &hits[kept..], seed, kept, Some(&headings[kept..]), false));
+                        entries.extend(self.draft_at_hits(world, scene, &hits[kept..], seed, kept, Some(&headings[kept..]), false, None));
                     }
                     entries
                 } else {
-                    self.draft_at_hits(world, scene, &hits, seed, 0, Some(&headings), false)
+                    self.draft_at_hits(world, scene, &hits, seed, 0, Some(&headings), false, None)
                 };
                 let d = self.arrange_line.as_mut().unwrap();
                 d.hits = hits;
@@ -1153,7 +1198,7 @@ impl BuildTool {
         }
         let book = self.draft_book.as_mut().unwrap();
         let old = d.saved.as_ref();
-        let follow_slope = old.map_or(self.object_placer.follow_slope, |line| line.follow_slope);
+        let follow_slope = self.object_placer.follow_slope;
         let recipe = if old.is_none() || d.replace_slots {
             let p = &self.object_placer;
             p.sources.selected.zip(p.sources.current_item(world)).map(|(row, item)| LineSource {
@@ -1213,7 +1258,11 @@ impl BuildTool {
             follow_path: d.follow_path,
             follow_slope,
             terrain: d.surface.unwrap_or(self.object_placer.mode) == SurfaceMode::Terrain,
-            stable_ground: d.surface.unwrap_or(self.object_placer.mode) == SurfaceMode::Stable,
+            stable_ground: match d.surface.unwrap_or(self.object_placer.mode) {
+                SurfaceMode::Stable => true,
+                SurfaceMode::Terrain => self.object_placer.stable_terrain,
+                _ => false,
+            },
             slots,
             members: entries.iter().map(|e| e.id).collect(),
         };
@@ -1247,15 +1296,10 @@ impl BuildTool {
     }
 
     fn finish_new_line(&mut self, world: &World) {
-        let members = self.arrange_line.as_ref().and_then(|d| d.saved.as_ref()).map(|s| s.members.clone());
         self.begin_new_line(world);
-        if let Some(members) = members {
-            self.finalize_line_edit(world, &members);
-        }
     }
 
-    /// Edits are journaled while the resident compares sources and settings.
-    /// Only the explicit end of this edit session may trigger automatic publication.
+    /// Keep the edited row in the local journal until Make Live.
     pub(crate) fn finish_local_line_edit(&mut self, world: &World, scene: &Scene) {
         self.line_refresh(world, scene);
         let Some(d) = &self.arrange_line else { return };
@@ -1276,20 +1320,6 @@ impl BuildTool {
         }
         if !d.preview_members.is_empty() && !self.save_current_line(world) {
             return;
-        }
-        let Some(d) = &self.arrange_line else { return };
-        let (Some(opened), Some(saved)) = (&d.opened_line, &d.saved) else {
-            return;
-        };
-        if opened != saved && self.draft_session.finalize_after_edits {
-            // A stopped or unresolved queue keeps this row editable. Never
-            // dismiss a Finish request as successful if it could not enqueue.
-            let members = saved.members.clone();
-            self.finalize_line_edit(world, &members);
-            if !members.iter().all(|id| self.entry_queued_for_publish(*id)) {
-                self.status = aurora_i18n::tr!("arrange-draft-paused").into();
-                return;
-            }
         }
         if self.arrange_selecting() {
             self.enter_arrange_select(world);
@@ -1418,6 +1448,22 @@ impl BuildTool {
                         LineSnapKind::Node => aurora_i18n::tr!("arrange-line-snap-node"),
                         LineSnapKind::Path => aurora_i18n::tr!("arrange-line-hit-path"),
                         LineSnapKind::RightAngle => aurora_i18n::tr!("arrange-line-hit-right"),
+                        LineSnapKind::FortyFive => aurora_i18n::tr!("arrange-line-angle-45"),
+                        LineSnapKind::OneThirtyFive => aurora_i18n::tr!("arrange-line-angle-135"),
+                        LineSnapKind::Length => "",
+                    };
+                    let details = d.snapped_length.map(|mark| {
+                        let metres = aurora_i18n::number(f64::from(mark.metres), 2);
+                        if mark.previous {
+                            aurora_i18n::tr!("arrange-line-length-match", length = metres)
+                        } else {
+                            aurora_i18n::tr!("arrange-line-length-step-hit", length = metres)
+                        }
+                    });
+                    let label = match details {
+                        Some(details) if label.is_empty() => details,
+                        Some(details) => aurora_i18n::tr!("arrange-line-combined-guides", angle = label, length = details),
+                        None => label.to_owned(),
                     };
                     if kind == LineSnapKind::Tangent
                         && let Some(pivot) = d.points.last()
@@ -1429,7 +1475,7 @@ impl BuildTool {
                             Some(LinePress::Point(_, Some(i), _)) => i,
                             _ => d.points.len(),
                         };
-                        if let Some((before, pivot)) = d.angle_axes(index) {
+                        if let Some((before, pivot, _)) = d.construction_axes(index) {
                             let incoming = (before - pivot).truncate();
                             let outgoing = (at - pivot).truncate();
                             let arm = p
@@ -1449,7 +1495,7 @@ impl BuildTool {
                     p.painter.text(
                         origin + egui::vec2(1., 1.),
                         egui::Align2::LEFT_BOTTOM,
-                        label,
+                        &label,
                         font.clone(),
                         p.pal.navy,
                     );

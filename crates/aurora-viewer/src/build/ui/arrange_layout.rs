@@ -7,7 +7,7 @@ use crate::build::{
 use crate::scene::Scene;
 use aurora_i18n::tr;
 
-pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
+pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, highlights: &mut bool) {
     let line = tool.arrange_line.is_some();
     let brush = tool.brush_enabled();
     let inventory = tool.object_placer.sources.current_item(world).is_some();
@@ -42,10 +42,7 @@ pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world
         ui.horizontal(|ui| {
             let changed = widgets::segmented(ui, p, &mut chosen, &options);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
-                    tool.arrange_sample_cancel();
-                    tool.enter_arrange_select(world);
-                }
+                super::arrange_source::sample_buttons(ui, p, tool, world, highlights);
             });
             changed
         })
@@ -169,6 +166,20 @@ pub(super) fn placement(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
         widgets::radio_value(ui, p, &mut mode, Some(scene_mode), tr!("placer-scene"));
         widgets::radio_value(ui, p, &mut mode, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
     });
+    let follow = if existing {
+        &mut tool.placement_group_input.follow_slope
+    } else {
+        &mut tool.object_placer.follow_slope
+    };
+    if ui.add_enabled_ui(mode.is_some(), |ui| super::alignment(ui, p, follow)).inner {
+        tool.line_setting_changed();
+    }
+    if !existing
+        && mode == Some(SurfaceMode::Terrain)
+        && widgets::checkbox(ui, p, &mut tool.object_placer.stable_terrain, tr!("arrange-stable-ground")).changed()
+    {
+        tool.line_setting_changed();
+    }
     if mode.is_some_and(SurfaceMode::scene) {
         let mut stable = mode == Some(SurfaceMode::Stable);
         if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
@@ -273,47 +284,11 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     {
         tool.set_line_source(source == 1);
     }
-    let line = tool.arrange_line.as_ref().unwrap();
-    let (mut smooth, existing, spacing) = (line.smooth, line.existing, line.spacing);
-    let d = tool.arrange_line.as_mut().unwrap();
-    if d.mode == LineMode::Legacy {
+    if tool.arrange_line.as_ref().is_some_and(|d| d.mode == LineMode::Legacy) {
+        let mut smooth = tool.arrange_line.as_ref().unwrap().smooth;
         if widgets::checkbox(ui, p, &mut smooth, tr!("arrange-smooth")).changed() {
             tool.change_line_curve(smooth);
         }
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            widgets::checkbox(ui, p, &mut d.snap_lines, tr!("arrange-line-snap-paths")).on_hover_text(tr!("arrange-line-snap-paths-help"));
-            widgets::checkbox(ui, p, &mut d.snap_right_angle, tr!("arrange-line-angle-assist"))
-                .on_hover_text(tr!("arrange-line-angle-assist-help"));
-        });
-    }
-    if !existing {
-        let legacy = tool.arrange_line.as_ref().unwrap().mode == LineMode::Legacy;
-        ui.horizontal_wrapped(|ui| {
-            let r = if legacy {
-                ui.label(tr!("arrange-spacing"))
-            } else {
-                ui.label(tr!("arrange-line-spacing"))
-                    .on_hover_text(tr!("arrange-line-spacing-help"))
-            };
-            ui.spacing_mut().slider_width = (ui.available_width() - precision::width(ui) - 12.).clamp(50., 140.);
-            let mut slider = spacing;
-            if ui
-                .add(
-                    egui::Slider::new(&mut slider, 0.25..=256.)
-                        .logarithmic(true)
-                        .step_by(0.01)
-                        .show_value(false),
-                )
-                .labelled_by(r.id)
-                .changed()
-            {
-                tool.set_line_spacing(slider);
-            }
-            if let Some(val) = precision::field(ui, slider.into(), Unit::Metres, 0.25..=256., r.id) {
-                tool.set_line_spacing(val as f32);
-            }
-        });
     }
     tool.line_refresh(world, scene);
     if !ui.input(|input| input.pointer.primary_down()) {
@@ -332,7 +307,7 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     } else {
         tr!(
             "arrange-line-measures",
-            length = aurora_i18n::number(line.length.into(), 2),
+            length = aurora_i18n::number(line.length.abs().into(), 2),
             objects = objects
         )
     };
@@ -344,16 +319,16 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
     if tool.local_mode && limit {
         ui.add(egui::Label::new(egui::RichText::new(summary).color(p.amber)).truncate())
             .on_hover_text(limit_help);
-    } else {
+    } else if points > 0 || objects > 0 {
         ui.add(egui::Label::new(summary).truncate());
     }
     if !tool.local_mode {
         ui.weak(tr!("arrange-line-help"));
     }
+    let existing = line.existing;
     let continuous = line.mode == LineMode::Continuous && line.drawing;
     let continuous_saved = tool.active_line_id().is_some();
     let back = !selection && line.can_back_out();
-    let auto_finalize = tool.draft_session.finalize_after_edits;
     let edit = tool.local_mode && continuous_saved && !line.drawing;
     let show_apply = !edit && (existing || !tool.local_mode || line.mode == LineMode::Legacy || (!line.drawing && !continuous_saved));
     let valid = valid && (line.mode == LineMode::Legacy || !line.drawing || line.can_save_geometry());
@@ -368,7 +343,7 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         }
     }
     ui.horizontal_wrapped(|ui| {
-        if back && !(continuous && continuous_saved && !auto_finalize) {
+        if back && !(continuous && continuous_saved) {
             let label = if continuous {
                 tr!("arrange-line-stop-drawing")
             } else {
@@ -397,4 +372,66 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
             tool.apply_arrange_line(world, scene);
         }
     });
+}
+
+pub(super) fn spacing(ui: &mut egui::Ui, tool: &mut BuildTool) {
+    let Some(line) = tool.arrange_line.as_ref().filter(|line| !line.existing) else {
+        return;
+    };
+    let mut value = line.spacing;
+    let edited = ui
+        .horizontal(|ui| {
+            let field_width = precision::width(ui);
+            let width = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let caption = if line.mode == LineMode::Legacy {
+                tr!("arrange-spacing")
+            } else {
+                tr!("arrange-line-spacing")
+            };
+            let label = ui
+                .add_sized(
+                    [
+                        (width - field_width - 32. - 2. * gap)
+                            .min(
+                                ui.painter()
+                                    .layout_no_wrap(caption.into(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color())
+                                    .size()
+                                    .x,
+                            )
+                            .max(1.),
+                        ui.spacing().interact_size.y,
+                    ],
+                    egui::Label::new(caption).truncate().halign(egui::Align::Min),
+                )
+                .on_hover_text(tr!("arrange-line-spacing-help"));
+            let slider_width = (width - label.rect.width() - field_width - 2. * gap).clamp(1., 140.);
+            ui.spacing_mut().slider_width = slider_width;
+            let changed = ui
+                .add(
+                    egui::Slider::new(&mut value, 0.25..=256.)
+                        .logarithmic(true)
+                        .step_by(0.01)
+                        .show_value(false),
+                )
+                .labelled_by(label.id)
+                .changed();
+            let edited = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    precision::field_sized(
+                        ui,
+                        field_width,
+                        value.into(),
+                        Unit::Metres,
+                        0.25..=256.,
+                        precision::Caption::Label(label.id),
+                    )
+                })
+                .inner;
+            edited.map(|v| v as f32).or_else(|| changed.then_some(value))
+        })
+        .inner;
+    if let Some(value) = edited {
+        tool.set_line_spacing(value);
+    }
 }

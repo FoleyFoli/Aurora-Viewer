@@ -40,7 +40,6 @@ pub(super) struct Brush {
     seed: u64,
     group: Uuid,
     painted: usize,
-    pub(in crate::build) pending_finalize: Vec<Uuid>,
     hover: Option<(
         Vec3,
         Vec3,
@@ -49,6 +48,7 @@ pub(super) struct Brush {
         f32,
         u32,
         f32,
+        bool,
         bool,
         SurfaceMode,
         super::object_placer::LayoutInputs,
@@ -127,7 +127,6 @@ impl Default for Brush {
             seed: 1,
             group: Uuid::nil(),
             painted: 0,
-            pending_finalize: vec![],
             hover: None,
             surfaces: Default::default(),
             excluded: Default::default(),
@@ -135,6 +134,14 @@ impl Default for Brush {
             mode: None,
         }
     }
+}
+
+// The neighbouring ground can be many metres below a deck. Keep a stable
+// stroke on its aimed sheet, allowing ordinary curvature on rolling terrain.
+fn same_brush_surface(center: SurfaceHit, sample: SurfaceHit) -> bool {
+    let delta = sample.point - center.point;
+    let allowance = (0.20 + delta.truncate().length() * 0.20).min(0.8);
+    delta.dot(center.normal.normalize_or(Vec3::Z)).abs() <= allowance
 }
 
 fn unit(seed: &mut u64) -> f32 {
@@ -151,7 +158,6 @@ impl Brush {
         self.erasing = false;
         self.group = Uuid::nil();
         self.painted = 0;
-        self.pending_finalize.clear();
         self.hover = None;
         self.last = None;
         self.drawing = false;
@@ -251,7 +257,6 @@ impl BuildTool {
             }
             self.arrange_brush.group = Uuid::nil();
             self.arrange_brush.painted = 0;
-            self.arrange_brush.pending_finalize.clear();
             self.arrange_brush.dots.clear();
             self.arrange_brush.hover = None;
             self.clear_draft_aims();
@@ -283,9 +288,12 @@ impl BuildTool {
             return;
         }
         brush.cursor = brush.anchor().or_else(|| {
-            brush.surfaces.aim(world, scene, ray, far, mode, &brush.excluded).filter(|h| {
-                world.rlva_can_place_at(h.point) && s.select_limit().is_none_or(|d| h.point.distance(world.agent.position) <= d)
-            })
+            brush
+                .surfaces
+                .aim(world, scene, ray, far, if drafts { mode.exact() } else { mode }, &brush.excluded)
+                .filter(|h| {
+                    world.rlva_can_place_at(h.point) && s.select_limit().is_none_or(|d| h.point.distance(world.agent.position) <= d)
+                })
         });
         let Some(hit) = brush.cursor else {
             brush.last = None;
@@ -527,7 +535,6 @@ impl BuildTool {
         if down {
             brush.group = Uuid::new_v4();
             brush.painted = 0;
-            brush.pending_finalize.clear();
             brush.drawing = true;
             brush.last = None;
             brush.dots.clear();
@@ -556,6 +563,7 @@ impl BuildTool {
                 brush.density,
                 brush.height,
                 brush.avoid_crowding,
+                brush.stable_ground,
                 mode,
                 self.object_placer
                     .layout_inputs(world, scene, brush.transform, self.object_info.revision),
@@ -580,7 +588,8 @@ impl BuildTool {
                     brush.radius * unit(&mut scatter_seed).sqrt()
                 };
                 let hint = center + Vec3::new(angle.cos(), angle.sin(), 0.) * radius;
-                if let Some(h) = brush.surfaces.below(world, scene, hint, mode, &brush.excluded)
+                if let Some(h) = brush.surfaces.below(world, scene, hint, mode.exact(), &brush.excluded)
+                    && (!brush.stable_ground || same_brush_surface(hit, h))
                     && Self::region_at(world, h.point).map(|(r, _)| r) == world.main_region
                     && world.rlva_can_place_at(h.point)
                     && brush
@@ -608,11 +617,16 @@ impl BuildTool {
                 ..*h
             })
             .collect();
-        let mut entries = self.draft_at_hits(world, scene, &shifted, draw_seed, start, None, false);
+        let mut accepted = Vec::with_capacity(hits.len());
+        let mut entries = self.draft_at_hits(world, scene, &shifted, draw_seed, start, None, false, Some(&mut accepted));
         let b = &self.arrange_brush;
         let mut added = Vec::new();
         if b.avoid_crowding {
-            entries.retain(|e| b.crowding.permit(world, scene, e));
+            (entries, accepted) = entries
+                .into_iter()
+                .zip(accepted)
+                .filter(|(e, _)| b.crowding.permit(world, scene, e))
+                .unzip();
             if drawing {
                 added = crowding::Crowding::positions(world, scene, &entries);
             }
@@ -626,7 +640,7 @@ impl BuildTool {
             }
             b.seed = scatter_seed;
             b.painted += count;
-            b.dots.extend(hits.into_iter().map(|h| h.point));
+            b.dots.extend(accepted.into_iter().map(|i| hits[i].point));
             if b.dots.len() > LIMIT * 4 {
                 b.dots.drain(..b.dots.len() - LIMIT * 4);
             }

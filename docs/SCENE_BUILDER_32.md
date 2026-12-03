@@ -36,7 +36,7 @@ The exact recovery patch reproduces the original Build 32 tree. This documentati
 
 ## Build and verification
 
-Extract the original Build 32 Windows kit or use `tools\arrange-windows\Build Release.cmd` inside the recovered checkout. Launch `Viewer-32-Release\aurora-viewer.exe` from the build-kit directory (or its output directory in the source checkout). Confirm About reports `scene-builder.32`; the build script checks Windows file/product version `0.9.14.32`. Use **Trace Scene Builder.cmd** for cache/publication timings. See the [Windows build guide](../tools/arrange-windows/README.md) and [regression walkthrough](../tools/arrange-windows/TRY.md).
+Extract the original Build 32 Windows kit or use `tools\arrange-windows\Build Release.cmd` inside the recovered checkout. Launch `Viewer-32-Release\aurora-viewer.exe` from the build-kit directory (or its output directory in the source checkout). Confirm About reports `scene-builder.32`; the build script checks Windows file/product version `0.9.14.32`. Use **Trace Scene Builder.cmd** for cache/publication timings. See the [Windows build guide](../tools/arrange-windows/README.md) and [regression walkthrough](SCENE_BUILDER_33_WALKTHROUGH.md).
 
 The December 1 delivery reported 327 focused Linux tests and PowerShell/package checks for Build 32. Those are historical reports, not newly executed tests. On December 2, archive checks, Git tree checks, original commit reconstruction, clean patch application and reverse applicability passed. The recovery environment lacked Rust/Cargo and a Windows simulator session; compilation, native Windows execution and live-grid timing were not rerun. Build 32 was delivered, but a successful user-run Build 32 session has not been established.
 

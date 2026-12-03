@@ -515,6 +515,11 @@ pub(crate) struct ObjectPlacer {
     pub(crate) sources: PlacerSources,
     pub(crate) mode: SurfaceMode,
     offsets: AssetOffsets,
+    // Between placements, remember only the resident's deliberate size for each original.
+    manual_sizes: HashMap<Uuid, (u16, AxisEdits)>,
+    pub(in crate::build) base_surfaces: super::placer_surface::GroupSurfaces,
+    pub(crate) stable_terrain: bool,
+    pub(crate) max_slope_degrees: f32,
     manual_heading: f32,
     locked_axes: [Option<f32>; 3],
     pub(crate) random_rotation: bool,
@@ -564,6 +569,10 @@ impl Default for ObjectPlacer {
             sources: Default::default(),
             mode: SurfaceMode::default(),
             offsets: AssetOffsets::default(),
+            manual_sizes: HashMap::new(),
+            stable_terrain: true,
+            base_surfaces: Default::default(),
+            max_slope_degrees: 60.,
             manual_heading: 0.0,
             locked_axes: Default::default(),
             random_rotation: false,
@@ -875,7 +884,10 @@ impl ObjectPlacer {
                 angle,
                 seed: (seed >> 64) as u64,
                 size: None,
-                edits: PreviewEdits::default(),
+                edits: PreviewEdits {
+                    axes: self.source_size(item).1,
+                    ..Default::default()
+                },
                 edit_history: Default::default(),
             });
         }
@@ -897,7 +909,7 @@ impl ObjectPlacer {
             return manual;
         }
         if !self.random_scale {
-            return ORIGINAL;
+            return self.source_size(item).0;
         }
         if let Some((previous_range, size)) = v.size
             && previous_range == range
@@ -993,9 +1005,27 @@ impl ObjectPlacer {
         }
     }
 
+    fn source_size(&self, item: Uuid) -> (u16, AxisEdits) {
+        self.manual_sizes.get(&item).copied().unwrap_or((ORIGINAL, AxisEdits::default()))
+    }
+
+    fn remember_size(&mut self, item: Uuid, percent: u16, mut axes: AxisEdits) {
+        axes.locked_metres = Default::default();
+        if percent == ORIGINAL && axes == AxisEdits::default() {
+            self.manual_sizes.remove(&item);
+        } else {
+            self.manual_sizes.insert(item, (percent, axes));
+        }
+    }
+
     pub(crate) fn current_scale_percent(&self) -> u16 {
         if let Some(percent) = self.variation.as_ref().and_then(|v| v.edits.size) {
             return percent;
+        }
+        if !self.random_scale
+            && let Some(v) = &self.variation
+        {
+            return self.source_size(v.item).0;
         }
         if let Some(a) = self.aim
             && self.variation.as_ref().is_some_and(|v| v.item == a.item)
@@ -1020,7 +1050,11 @@ impl ObjectPlacer {
     pub(crate) fn panel_transform(&self, item: Option<Uuid>) -> LayoutTransform {
         LayoutTransform {
             rotation_deg: self.current_heading(),
-            scale_percent: self.current_scale_percent(),
+            scale_percent: if let Some(id) = item.filter(|id| self.variation.as_ref().is_none_or(|v| v.item != *id)) {
+                self.source_size(id).0
+            } else {
+                self.current_scale_percent()
+            },
             random_rotation: self.random_rotation,
             random_scale: self.random_scale,
             min_scale_percent: self.min_scale_percent,
@@ -1030,11 +1064,10 @@ impl ObjectPlacer {
     }
 
     fn effective_axes(&self, item: Option<Uuid>) -> AxisEdits {
-        let mut axes = self
-            .variation
-            .as_ref()
-            .filter(|v| Some(v.item) == item)
-            .map_or_else(AxisEdits::default, |v| v.edits.axes);
+        let mut axes = self.variation.as_ref().filter(|v| Some(v.item) == item).map_or_else(
+            || item.map_or_else(AxisEdits::default, |id| self.source_size(id).1),
+            |v| v.edits.axes,
+        );
         axes.locked_metres = self.locked_axes;
         axes
     }
@@ -1051,6 +1084,12 @@ impl ObjectPlacer {
             if let Some(v) = self.variation.as_mut().filter(|v| Some(v.item) == item) {
                 v.edits.axes.dimensions_at_percent = new.axes.dimensions_at_percent;
             }
+        }
+        if !new.random_scale
+            && let Some(item) = item
+            && (old.axes != new.axes || old.scale_percent != new.scale_percent)
+        {
+            self.remember_size(item, new.scale_percent, new.axes);
         }
         self.random_rotation = new.random_rotation;
         self.random_scale = new.random_scale;
@@ -1721,7 +1760,8 @@ impl BuildTool {
                 target: a.aim.support.and_then(|id| world.objects.index_of_uuid(&id)),
             })
         } else {
-            p.parcel.pick(world, scene, ray, far, p.mode, &mut p.candidates, now, excluded)
+            p.parcel
+                .pick(world, scene, ray, far, p.mode.exact(), &mut p.candidates, now, excluded)
         };
         if p.parcel.surface_rejected() {
             p.released = None;
@@ -1831,6 +1871,28 @@ impl BuildTool {
                 // linked assembly keeps the authored root-to-bounds offset.
                 aim.root = landing.apply(if single { bounds.center } else { origin });
                 aim.rotation = Some(desired);
+            }
+        }
+        if p.mode == SurfaceMode::Stable || (p.mode == SurfaceMode::Terrain && p.stable_terrain) {
+            let (authored, original) = scene
+                .arrange_template_pose(world, id)
+                .map(|(r, s, ..)| (r, s))
+                .or_else(|| p.samples.get(&id).map(|s| (s.authored_rotation, s.authored_size)))
+                .unwrap_or((Quat::IDENTITY, Vec3::ONE));
+            let size = aim.dimensions(original);
+            let shape = super::placer_surface::SupportAsset {
+                root_on_surface: aim.root - axis * offset,
+                item: id,
+                authored,
+                rotation: aim.rotation.unwrap_or(turn * authored),
+                scale: size / original,
+                size,
+            };
+            p.base_surfaces.sample_roots = excluded;
+            if !p.base_surfaces.supports_asset(world, scene, hit, shape, p.max_slope_degrees) {
+                p.aim = None;
+                self.park_cross_parcel_preview(world);
+                return;
             }
         }
         if !world.rlva_can_place_at(aim.root) || s.select_limit().is_some_and(|d| aim.root.distance(world.agent.position) > d) {
@@ -3525,6 +3587,88 @@ mod tests {
     }
 
     #[test]
+    fn scene_builder_manual_size_carries_only_to_same_original_and_random_draws_continue() {
+        let mut p = ObjectPlacer::default();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let size = Vec3::new(1., 2., 3.);
+        p.sample_angle(a);
+        let old = p.panel_transform(Some(a));
+        let mut edit = old;
+        edit.scale_percent = 125;
+        edit.set_axis(1, 4.);
+        p.apply_panel_transform(Some(a), old, edit);
+        p.variation = None;
+        p.sample_angle(a);
+        assert_eq!(p.sample_size(a), 125);
+        assert_eq!(p.panel_transform(Some(a)).dimensions(size), Vec3::new(1.25, 4., 3.75));
+        p.sample_angle(b);
+        assert_eq!(p.panel_transform(Some(b)).dimensions(size), size);
+        p.sample_angle(a);
+        p.random_scale = true;
+        p.min_scale_percent = 90;
+        p.max_scale_percent = 90;
+        assert_eq!(p.sample_size(a), 90);
+        p.random_scale = false;
+        assert_eq!(p.sample_size(a), 125);
+    }
+
+    #[test]
+    fn scene_builder_select_offset_updates_one_instance_and_original_then_line_and_brush_read_it() {
+        let (mut h, mut scene, settings) = draft_gesture_fixture();
+        let at = (300., 300.);
+        let click = |h: &mut Harness, scene: &Scene| {
+            h.tool.arrange_down(&h.world, &settings, scene, at, Mods::default());
+            h.tool.arrange_up(&h.world, &settings, Some(scene), at, Mods::default());
+        };
+        click(&mut h, &scene);
+        h.tool.enter_arrange_select(&h.world);
+        scene.load_test_arrange_instances(&h.world, &h.tool);
+        click(&mut h, &scene);
+        let entry = h.tool.single_calibration_entry().unwrap().clone();
+        let before = h.tool.capture_scene_edit(&h.world);
+        h.tool.set_selected_source_offset(&h.world, &scene, entry.id, -0.25);
+        h.tool.finish_panel_history(&h.world, before, false);
+        assert_eq!(h.tool.object_placer.prepare_offset(entry.item), Some(-0.25));
+        assert_eq!(h.tool.single_calibration_entry().unwrap().position[2], entry.position[2] - 0.25);
+        h.tool.scene_history_shortcut(&h.world, false);
+        assert_eq!(h.tool.object_placer.prepare_offset(entry.item), Some(0.));
+        assert_eq!(h.tool.single_calibration_entry(), Some(&entry));
+        h.tool.scene_history_shortcut(&h.world, true);
+        h.tool.object_placer.sources.random = false;
+        h.tool.object_placer.sources.select(&h.world.inventory, entry.item);
+        h.tool.object_placer.sources.refresh(&mut h.world.inventory);
+        let ground = super::super::placer_surface::terrain(&h.world, h.point).unwrap();
+        let first = h.tool.draft_at_hits(&h.world, &scene, &[ground], 1, 0, None, true, None);
+        assert_eq!(first.len(), 1);
+        for headings in [None, Some(&[0.0][..])] {
+            let entries = h.tool.draft_at_hits(&h.world, &scene, &[ground], 1, 0, headings, false, None);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].position, first[0].position);
+        }
+        assert_eq!(h.tool.object_placer.prepare_offset(h.second), Some(0.));
+    }
+
+    #[test]
+    fn scene_builder_stable_ground_checks_both_sides_of_the_scaled_base_and_the_actual_slope() {
+        let (mut h, scene, _) = batch_fixture();
+        let handle = h.world.main_region.unwrap();
+        let mut patch = [32.; 256];
+        for y in 0..16 {
+            for x in 10..=12 {
+                patch[y * 16 + x] = 34.;
+            }
+        }
+        h.world.regions.get_mut(&handle).unwrap().heightmap.apply_patch(8, 8, 16, &patch);
+        let hit = super::super::placer_surface::terrain(&h.world, Vec3::new(139., 132., 0.)).unwrap();
+        let mut surfaces = super::super::placer_surface::GroupSurfaces::default();
+        assert!(surfaces.supports_base(&h.world, &scene, hit, [Vec3::X * 0.3, Vec3::Y * 0.3], 60.));
+        assert!(!surfaces.supports_base(&h.world, &scene, hit, [Vec3::X * 2., Vec3::Y * 0.3], 60.));
+        let steep = super::super::placer_surface::terrain(&h.world, Vec3::new(137.5, 132., 0.)).unwrap();
+        assert!(!surfaces.supports_base(&h.world, &scene, steep, [Vec3::X * 0.05, Vec3::Y * 0.05], 60.));
+        assert!(surfaces.supports_base(&h.world, &scene, steep, [Vec3::X * 0.05, Vec3::Y * 0.05], 70.));
+    }
+
+    #[test]
     fn arrange_local_native_handle_previews_then_commits_one_undoable_edit() {
         let (mut h, mut scene, settings) = draft_gesture_fixture();
         let mods = Mods::default();
@@ -4058,10 +4202,10 @@ mod tests {
         assert!(h.tool.active_line_id().is_none(), "the first bend guide alone cannot save a curve");
         h.tool.arrange_hover(&h.world, &settings, Some(&scene), end, Mods::default(), false);
         assert_eq!(h.tool.arrange_line.as_ref().unwrap().snapped, Some(LineSnapKind::RightAngle));
-        h.tool.arrange_line.as_mut().unwrap().snap_right_angle = false;
+        h.tool.arrange_line.as_mut().unwrap().guides.angle = crate::build::arrange_line::snapping::AngleStep::Off;
         h.tool.arrange_hover(&h.world, &settings, Some(&scene), end, Mods::default(), false);
         assert!(h.tool.arrange_line.as_ref().unwrap().snapped.is_none());
-        h.tool.arrange_line.as_mut().unwrap().snap_right_angle = true;
+        h.tool.arrange_line.as_mut().unwrap().guides.angle = crate::build::arrange_line::snapping::AngleStep::Diagonal;
         h.tool.arrange_down(&h.world, &settings, &scene, end, Mods::default());
         h.tool.suspend_arrange_pointer();
         h.tool.arrange_up(&h.world, &settings, Some(&scene), end, Mods::default());
