@@ -352,7 +352,7 @@ impl Input {
             }
             let mut normals = vec![Vec3::ZERO; shape.positions.len()];
             for triangle in shape.indices.as_chunks::<3>().0 {
-                let [a, b, c]: [u16; 3] = triangle.try_into().ok()?;
+                let [a, b, c] = *triangle;
                 let [a, b, c] = [a, b, c].map(usize::from);
                 let p = |i| shape.positions.get(i).copied().map(Vec3::from_array);
                 let n = (p(b)? - p(a)?).cross(p(c)? - p(a)?);

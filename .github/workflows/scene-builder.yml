@@ -16,6 +16,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  AURORA_BUILD_SLOTS: '1'
 
 jobs:
   validate:
@@ -33,6 +35,10 @@ jobs:
           rustup toolchain install --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup component add rustfmt clippy
+      - name: Coordinate heavy compiler jobs
+        run: |
+          . ./scripts/common.ps1
+          Sync-BuildCache (Get-Location).Path
       # Read main's test cache; feature branches never save over it.
       - uses: ./.github/actions/rust-cache
         with:
