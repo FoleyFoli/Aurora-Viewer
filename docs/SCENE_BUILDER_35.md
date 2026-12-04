@@ -42,4 +42,6 @@ Affected draft objects are highlighted when their shared owner pool is over capa
 
 ## Validation
 
+The [Scene Builder workflow](../.github/workflows/scene-builder.yml) validates pushes to `feature/arrange` on Windows with the repository's CI profile, full workspace Clippy and tests. A parallel job uses the Windows kit's default Dev build and records the exact commit in `BUILD-INFO.txt`. Its artifact is uploaded only after executable, version, packaging and startup-stack checks pass; the separate validation job must also be checked before treating the build as tested. This is an experimental Dev package, without release signing or a release tag. Use the source kit's Release launcher for performance comparisons.
+
 Automated validation and the Windows source-kit manifest are recorded with the delivered build. Live simulator behavior and Windows rendering require resident testing. The [Build 35 walkthrough](../tools/arrange-windows/TRY.md) covers tool keys versus gestures and typing, eyedropper variants, cold/warm progressive textures, mixed parcels, resize permissions, confirmation actions and toolbar placement around Stand up.
