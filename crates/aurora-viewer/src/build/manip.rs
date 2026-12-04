@@ -2419,7 +2419,7 @@ mod tests {
                 let cursor = cam.project_px(pivot + unit(axis) * cam.meters_for_pixels(pivot, 85.0)).unwrap();
                 let before = world.objects.get(idx).unwrap().position;
                 let mut manip = Manip::default();
-                assert!(manip.try_grab(&mut world, &settings, &cam, &[key], false, EditMode::Move, start, now));
+                assert!(manip.try_grab(&world, &settings, &cam, &[key], false, EditMode::Move, start, now));
                 assert_eq!(manip.drag.as_ref().unwrap().part, Part::Arrow(axis));
                 let mut out = Vec::new();
                 let shift = Mods {
@@ -2533,7 +2533,7 @@ mod tests {
                         );
                         let start = cam.project_px(center + Vec3::X * cam.meters_for_pixels(center, 45.0)).unwrap();
                         let mut manip = Manip::default();
-                        assert!(manip.try_grab(&mut world, &settings, &cam, &tool.selection, linked, EditMode::Move, start, now));
+                        assert!(manip.try_grab(&world, &settings, &cam, &tool.selection, linked, EditMode::Move, start, now));
                         let mut drag = manip.drag.take().unwrap();
                         drag.mode = mode;
                         let mover = &drag.movers[0];
@@ -2664,15 +2664,15 @@ mod tests {
                 None,
             );
             assert!(manip.hover.is_none());
-            assert!(!manip.try_grab(&mut world, &settings, &cam, &[key], false, EditMode::Move, start, now));
+            assert!(!manip.try_grab(&world, &settings, &cam, &[key], false, EditMode::Move, start, now));
         }
         // Shared editing rights are effective even when the owner is someone else.
         world.objects.get_mut(idx).unwrap().update_flags = OBJECT_MOVE;
         world.objects.get_mut(idx).unwrap().owner_id = uuid::Uuid::new_v4();
         world.objects.get_mut(other).unwrap().update_flags = 0;
-        assert!(!manip.try_grab(&mut world, &settings, &cam, &[key, other_key], false, EditMode::Move, start, now));
-        assert!(!manip.try_grab(&mut world, &settings, &cam, &[key], true, EditMode::Move, start, now));
-        assert!(manip.try_grab(&mut world, &settings, &cam, &[key], false, EditMode::Move, start, now));
+        assert!(!manip.try_grab(&world, &settings, &cam, &[key, other_key], false, EditMode::Move, start, now));
+        assert!(!manip.try_grab(&world, &settings, &cam, &[key], true, EditMode::Move, start, now));
+        assert!(manip.try_grab(&world, &settings, &cam, &[key], false, EditMode::Move, start, now));
         world.objects.get_mut(idx).unwrap().update_flags = 0;
         manip.update(
             &mut world,
@@ -3042,14 +3042,14 @@ mod tests {
         );
         let mut manip = Manip::default();
         let start = cam.project_px(anchor + Vec3::X * cam.meters_for_pixels(anchor, 40.0)).unwrap();
-        assert!(manip.try_grab(&mut world, &settings, &cam, &[key], true, EditMode::Move, start, now));
+        assert!(manip.try_grab(&world, &settings, &cam, &[key], true, EditMode::Move, start, now));
         assert_eq!(manip.drag.as_ref().unwrap().part, Part::Arrow(0));
         assert!(manip.drag.as_ref().unwrap().pivot.abs_diff_eq(anchor, 1e-5));
         manip.cancel();
 
         // A positive local-Z resize grows from the unchanged negative-Z base.
         let start = cam.project_px(handle_pos(&f.bounds, Part::Face(2, true))).unwrap();
-        assert!(manip.try_grab(&mut world, &settings, &cam, &[key], true, EditMode::Stretch, start, now));
+        assert!(manip.try_grab(&world, &settings, &cam, &[key], true, EditMode::Stretch, start, now));
         let d = manip.drag.as_mut().unwrap();
         assert_eq!(d.part, Part::Face(2, true));
         assert!(d.anchor.abs_diff_eq(anchor, 1e-5));
@@ -3106,7 +3106,7 @@ mod tests {
         let mid = cam.project_px(bounds.center).unwrap();
         let cursor = (start.0 + (start.0 - mid.0) * 0.5, start.1 + (start.1 - mid.1) * 0.5);
         let mut manip = Manip::default();
-        assert!(manip.try_grab(&mut world, &settings, &cam, &[key], false, EditMode::Stretch, start, now));
+        assert!(manip.try_grab(&world, &settings, &cam, &[key], false, EditMode::Stretch, start, now));
         assert_eq!(manip.drag.as_ref().unwrap().part, Part::Corner(7));
         let mut out = Vec::new();
         let step = |world: &mut World, manip: &mut Manip, projection: &Cam, at, out: &mut Vec<BuildCmd>| {
@@ -3198,7 +3198,7 @@ mod tests {
                         .project_px(bounds.center + Vec3::Y * cam.meters_for_pixels(bounds.center, 45.0))
                         .unwrap();
                     let mut manip = Manip::default();
-                    assert!(manip.try_grab(&mut world, &s, &cam, &[key], false, EditMode::Move, start, now));
+                    assert!(manip.try_grab(&world, &s, &cam, &[key], false, EditMode::Move, start, now));
                     assert_eq!(manip.drag.as_ref().unwrap().part, Part::Arrow(1));
                     let mut out = Vec::new();
                     manip.update(
@@ -3254,7 +3254,7 @@ mod tests {
             .project_px(bounds.center + Vec3::Y * cam.meters_for_pixels(bounds.center, 45.0))
             .unwrap();
         let mut manip = Manip::default();
-        assert!(manip.try_grab(&mut world, &s, &cam, &[key], false, EditMode::Move, start, now));
+        assert!(manip.try_grab(&world, &s, &cam, &[key], false, EditMode::Move, start, now));
         let mut out = Vec::new();
         manip.update(
             &mut world,
@@ -3300,7 +3300,7 @@ mod tests {
         };
         let start = cam.project_px(before + Vec3::Y * cam.meters_for_pixels(before, 45.0)).unwrap();
         let mut manip = Manip::default();
-        assert!(manip.try_grab(&mut world, &s, &cam, &[key], true, EditMode::Move, start, now));
+        assert!(manip.try_grab(&world, &s, &cam, &[key], true, EditMode::Move, start, now));
         let mut out = Vec::new();
         manip.update(
             &mut world,
@@ -3420,7 +3420,7 @@ mod tests {
                 (start, end, Part::Ring(0))
             };
             let mut manip = Manip::default();
-            assert!(manip.try_grab(&mut world, &settings, &cam, &[key], false, mode, start, now));
+            assert!(manip.try_grab(&world, &settings, &cam, &[key], false, mode, start, now));
             assert_eq!(manip.drag.as_ref().unwrap().part, part);
             let mut out = Vec::new();
             manip.update(
@@ -3474,7 +3474,7 @@ mod tests {
         };
         let start = cam.project_px(before + Vec3::Y * cam.meters_for_pixels(before, 45.0)).unwrap();
         let mut manip = Manip::default();
-        assert!(manip.try_grab(&mut world, &settings, &cam, &[key], true, EditMode::Move, start, now));
+        assert!(manip.try_grab(&world, &settings, &cam, &[key], true, EditMode::Move, start, now));
         let mut out = Vec::new();
         manip.update(
             &mut world,

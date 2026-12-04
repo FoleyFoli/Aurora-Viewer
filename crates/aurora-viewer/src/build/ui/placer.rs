@@ -1813,9 +1813,11 @@ mod tests {
 
         let palette = crate::theme::Theme::default().palette();
         let ctx = egui::Context::default();
-        let mut engine = LayoutTransform::default();
-        engine.min_scale_percent = 999;
-        engine.max_scale_percent = 1000;
+        let mut engine = LayoutTransform {
+            min_scale_percent: 999,
+            max_scale_percent: 1000,
+            ..Default::default()
+        };
         let tally = ("340 (+13)".to_owned(), "353 / 800".to_owned());
         for width in [175., 286., 410.] {
             let mut previous = None;

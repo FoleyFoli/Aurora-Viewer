@@ -364,6 +364,7 @@ fn between(object: &str, from: &str, to: &str) -> String {
 fn shader_source() -> String {
     let object = include_str!("shaders/object.wgsl").replace("\r\n", "\n");
     let mut production = between(&object, "struct BlendOrderInfo {", "const BLEND_OPAQUE: f32 = 8.3;");
+    production += &between(&object, "const REZ_GLINT:", ";");
     for name in [
         "water_clip",
         "blend_pixel",

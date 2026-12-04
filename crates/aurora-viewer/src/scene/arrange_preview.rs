@@ -1653,8 +1653,8 @@ mod tests {
     fn cold_marker_is_a_small_flat_ring_with_valid_winding() {
         let (vertices, indices) = marker_mesh();
         assert_eq!(indices.len(), 24 * 6);
-        for face in indices.chunks_exact(3) {
-            let v = [face[0], face[1], face[2]].map(|i| vertices[i as usize]);
+        for &[i, j, k] in indices.as_chunks::<3>().0 {
+            let v = [i, j, k].map(|i| vertices[i as usize]);
             let [a, b, c] = v.map(|v| Vec3::from_array(v.pos));
             let n = Vec3::new(v[0].normal[0] as f32, v[0].normal[1] as f32, v[0].normal[2] as f32);
             assert!((b - a).cross(c - a).dot(n) > 0.);

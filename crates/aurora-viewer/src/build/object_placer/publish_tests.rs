@@ -921,15 +921,15 @@ fn arrange_publish_only_overlaps_a_verified_duplicate_with_room_on_the_same_parc
         for tick in 0..130 {
             h.now += Duration::from_millis(100);
             h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
-            if delayed.is_none() && tick < 50 {
-                if let Some(i) = h
+            if delayed.is_none()
+                && tick < 50
+                && let Some(i) = h
                     .tool
                     .out
                     .iter()
                     .position(|cmd| matches!(cmd, NetCommand::Build(BuildCmd::Cap { cap, .. }) if cap == "GetObjectCost"))
-                {
-                    delayed = Some(h.tool.out.remove(i));
-                }
+            {
+                delayed = Some(h.tool.out.remove(i));
             }
             max_flight = max_flight.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
             if tick == 50 {

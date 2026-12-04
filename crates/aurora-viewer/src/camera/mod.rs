@@ -8358,7 +8358,7 @@ mod tests {
                 .unwrap();
             assert!(
                 tool.manip
-                    .try_grab(&mut w, &settings, &tool.cam, &[key], false, EditMode::Move, start, Instant::now())
+                    .try_grab(&w, &settings, &tool.cam, &[key], false, EditMode::Move, start, Instant::now())
             );
             assert_eq!(tool.manip.drag.as_ref().unwrap().part, Part::Arrow(1));
             let mut f = frame(1.0 / 60.0);

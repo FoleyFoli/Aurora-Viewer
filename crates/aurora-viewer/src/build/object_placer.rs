@@ -4047,10 +4047,10 @@ mod tests {
             assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins[n]);
             assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
         }
-        for n in 1..=4 {
+        for expected in &pins[1..=4] {
             h.tool.scene_history_shortcut(&h.world, true);
             h.tool.line_refresh(&h.world, &scene);
-            assert_eq!(h.tool.arrange_line.as_ref().unwrap().points, pins[n]);
+            assert_eq!(&h.tool.arrange_line.as_ref().unwrap().points, expected);
         }
         assert_eq!(h.tool.draft_book.as_ref().unwrap().line(complete.id), Some(&complete));
         assert!(h.tool.out.is_empty());

@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(g.first().copied(), Some(points[0]));
         assert_eq!(g.last().copied(), Some(points[2]));
         assert!(g.iter().any(|p| p.abs_diff_eq(Vec3::new(65., 64.25, 3.), 0.0001)));
-        assert!(g.edges.iter().any(|e| *e == 1));
+        assert!(g.edges.contains(&1));
         let free = GuidePath::new(&world, &points, &points, None);
         assert_eq!(&free[..], &points);
     }

@@ -312,8 +312,10 @@ mod tests {
         let inv = inventory();
         let ctx = egui::Context::default();
         let mut st = InventoryUi::default();
-        let mut prefs = InventoryPreferences::default();
-        prefs.confirm_delete = true;
+        let prefs = InventoryPreferences {
+            confirm_delete: true,
+            ..Default::default()
+        };
         let facts = Facts::default();
         let mut actions = Vec::new();
         let at = egui::Pos2::ZERO;

@@ -1898,9 +1898,11 @@ pub(crate) mod tests {
     fn placer_link_shuffle_preserves_aliases_scope_and_the_manual_pin_when_toggled_off() {
         let mut inv = inventory();
         item(&mut inv, 23, 4, "Direct elm", Some(12));
-        let mut s = PlacerSources::default();
-        s.random = true;
-        s.include_subpacks = true;
+        let mut s = PlacerSources {
+            random: true,
+            include_subpacks: true,
+            ..Default::default()
+        };
         s.browse(&inv);
         s.picker_item = Some(id(20));
         assert!(s.confirm_pack_row(&inv, id(20)));
@@ -1982,8 +1984,10 @@ pub(crate) mod tests {
     fn placer_explicit_asset_is_never_silently_swapped_for_a_cheaper_sibling_and_external_sources_are_pinned() {
         let mut inv = inventory();
         item(&mut inv, 23, 4, "Elm alias", Some(12));
-        let mut s = PlacerSources::default();
-        s.random = true;
+        let mut s = PlacerSources {
+            random: true,
+            ..Default::default()
+        };
         s.select(&inv, id(3));
         s.browse(&inv);
         s.picker_item = Some(id(23));
