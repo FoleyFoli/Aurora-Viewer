@@ -815,8 +815,8 @@ fn arrange_random_line_keeps_realized_slots_when_cycling_the_folder_indicator() 
         Some(next),
         "reloading the same guide preserves the focused member"
     );
-    // Choosing a row explicitly *does* replace this line, including when the
-    // clicked object happens to be the folder's already-focused member.
+    // Choosing a row explicitly replaces this line and disables Random, including
+    // when the clicked object is the folder's already-focused member.
     h.tool.object_placer.sources.select_inline(&h.world.inventory, next);
     h.tool.object_placer.sources.refresh(&mut h.world.inventory);
     h.tool.object_placer.sources.apply_filter(vec![next]);
@@ -824,7 +824,7 @@ fn arrange_random_line_keeps_realized_slots_when_cycling_the_folder_indicator() 
     let replacement = h.tool.draft_book.as_ref().unwrap().line(id).unwrap();
     assert_eq!(replacement.anchors, saved.anchors);
     assert_eq!(replacement.members, saved.members);
-    assert!(replacement.source.is_some_and(|recipe| recipe.random && recipe.row == next));
+    assert!(replacement.source.is_some_and(|recipe| !recipe.random && recipe.row == next));
     assert!(replacement.slots.iter().all(|slot| slot.item == next));
 }
 
@@ -1094,9 +1094,8 @@ fn scene_builder_overlaps_four_measured_placements_across_two_originals() {
     }
     assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 2);
     let pool = h.tool.object_placer.parcel.display_parcel().unwrap().1;
-    let baseline = h
-        .tool
-        .draft_reserved_usage(pool, h.world.parcel.as_ref().unwrap().sim_total_prims, h.now);
+    let (observed, sampled) = h.tool.draft_pool_usage(pool).unwrap();
+    let baseline = h.tool.draft_reserved_usage(pool, observed.used, sampled);
     let reserved: i32 = ids[2..]
         .iter()
         .map(|id| {
@@ -1126,13 +1125,14 @@ fn scene_builder_overlaps_four_measured_placements_across_two_originals() {
         }
         max_flight = max_flight.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
         if h.tool.draft_book.as_ref().unwrap().summary().in_flight == 4 {
-            let projected = h.tool.draft_reserved_usage(pool, baseline, h.now);
+            let (observed, sampled) = h.tool.draft_pool_usage(pool).unwrap();
+            let projected = h.tool.draft_reserved_usage(pool, observed.used, sampled);
             assert!(
                 projected >= baseline + reserved,
                 "four outstanding jobs share an accumulated floor, not four independent baselines"
             );
             assert_eq!(
-                h.tool.draft_reserved_usage(pool, projected, h.now),
+                h.tool.draft_reserved_usage(pool, projected, sampled),
                 projected,
                 "a simulator total that already counts the reservations must not add them again"
             );

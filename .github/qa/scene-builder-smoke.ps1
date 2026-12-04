@@ -1,6 +1,9 @@
 # A bounded UI capture, using this run's unmodified Dev package and a temporary
 # software Vulkan loader. The screenshot still requires visual inspection.
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or ![Environment]::Is64BitProcess) {
+    throw 'This capture script is restricted to a disposable x64 GitHub-hosted Windows runner'
+}
 $output = Join-Path $env:GITHUB_WORKSPACE 'evidence/scene-builder'
 $client = Join-Path $env:GITHUB_WORKSPACE 'scene-builder-client'
 $root = Join-Path $env:RUNNER_TEMP "scene-builder-smoke-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
@@ -25,6 +28,8 @@ function Read-SharedLog {
     } finally { $stream.Dispose() }
 }
 $proc = $null
+$driverRegistry = $null
+$registeredDriver = $false
 try {
     $identity = Get-Content -LiteralPath (Join-Path $client 'BUILD-INFO.txt') -Raw
     if ($identity -notmatch ('(?m)^Commit: ' + [regex]::Escape($env:GITHUB_SHA) + '\r?$')) {
@@ -53,9 +58,22 @@ try {
     Copy-Item -LiteralPath $loader -Destination $target
     $env:PATH = "$bin;$env:PATH"
     $env:VK_DRIVER_FILES = $manifest
+    $env:VK_LOADER_DEBUG = 'error,warn,driver'
     $env:AURORA_GPU = 'llvmpipe'
+    # Elevated Windows processes ignore VK_DRIVER_FILES. Install the signed
+    # package's software driver through the loader's documented discovery path:
+    # https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md#driver-discovery-on-windows
+    # This runner is disposable; remove only our new value in finally, preserving
+    # any existing driver registration. The downloadable package stays untouched.
+    $driverRegistry = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Khronos\Vulkan\Drivers')
+    if ($driverRegistry.GetValueNames() -contains $manifest) { throw 'Mesa driver registration already exists; refusing to replace it' }
+    $driverRegistry.SetValue($manifest, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+    $registeredDriver = $true
+    if ($driverRegistry.GetValueKind($manifest) -ne [Microsoft.Win32.RegistryValueKind]::DWord -or $driverRegistry.GetValue($manifest) -ne 0) {
+        throw 'Software Vulkan driver registration did not persist correctly'
+    }
+    $result.driver_discovery = 'temporary-hosted-runner-registration'
     # This existing test-root contract isolates settings, logs and credentials.
-    # No registry registration or changes to the runner's saved viewer settings.
     @{
         schema = 1
         feed = 'http://127.0.0.1:1/feed.json'
@@ -78,7 +96,7 @@ try {
         $exited = $proc.WaitForExit(1000)
         $runtimeLog = Read-SharedLog
         if ($runtimeLog -match 'Vulkan lists no graphics card after all retries|no native GPU adapter can present to the window') {
-            throw 'No presentable software Vulkan adapter; process-only driver discovery failed (registry fallback is disabled)'
+            throw 'No presentable software Vulkan adapter after Mesa registration; inspect the loader diagnostics'
         }
         if (!$exited -and [DateTime]::UtcNow -ge $deadline) { throw 'Timed out after 10 minutes waiting for Scene Builder frame 320' }
     } while (!$exited)
@@ -104,8 +122,20 @@ try {
     $result.detail = $_.Exception.Message
 } finally {
     if ($null -ne $proc) {
-        if (!$proc.HasExited) { $proc.Kill($true); [void]$proc.WaitForExit(10000) }
-        $proc.Dispose()
+        try {
+            if (!$proc.HasExited) { $proc.Kill($true); [void]$proc.WaitForExit(10000) }
+        } catch {
+            $result.status = 'failed'
+            $result.process_cleanup_error = $_.Exception.Message
+        } finally { $proc.Dispose() }
+    }
+    if ($null -ne $driverRegistry) {
+        try {
+            if ($registeredDriver) { $driverRegistry.DeleteValue($manifest, $false) }
+        } catch {
+            $result.status = 'failed'
+            $result.cleanup_error = $_.Exception.Message
+        } finally { $driverRegistry.Dispose() }
     }
     if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination (Join-Path $output 'viewer.log') }
     $result | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $output 'result.json') -Encoding utf8NoBOM

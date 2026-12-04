@@ -120,7 +120,7 @@ pub(super) fn selection(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wo
 /// release. An interrupted gesture must not commit when the row is reopened.
 fn source_offset(ui: &mut egui::Ui, p: &Palette, entry: uuid::Uuid, offset: f32) -> Option<f32> {
     let key = ui.make_persistent_id(("scene-source-offset", entry));
-    let frame = ui.ctx().cumulative_frame_nr();
+    let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
     let pending = ui
         .data(|d| d.get_temp::<(u64, f32, f32)>(key))
         .filter(|(previous, original, _)| previous.saturating_add(1) >= frame && *original == offset)

@@ -524,23 +524,38 @@ impl BuildTool {
             row.entries.push(entry.id);
             row.addition = row.addition.saturating_add(u64::from(cost.unwrap_or(0)));
             row.unknown += usize::from(cost.is_none());
-            let usage = crate::world::land::PrimUsage::of(parcel, region_max);
+            let current = (crate::world::land::PrimUsage::of(parcel, region_max), report.sampled);
+            let (mut usage, sampled) = self
+                .draft_pool_usage(row.pool)
+                .map_or(current, |observation| super::placer_surface::merge_pool_usage(current, observation));
+            if region_max > 0 {
+                usage.max = usage.max.min(i32::try_from(region_max).unwrap_or(i32::MAX));
+            }
+            let committed = self.draft_reserved_usage(row.pool, usage.used, sampled).max(0) as u64;
             let pool = pools.entry(row.pool).or_insert_with(|| DraftPoolRow {
                 key: row.pool,
                 parcels: 0,
                 current: usage.used as u64,
-                committed: self.draft_reserved_usage(row.pool, usage.used, report.sampled).max(0) as u64,
+                committed,
                 maximum: usage.max as u64,
                 addition: 0,
                 unknown: 0,
                 unresolved: self.unresolved_publications_in_pool(row.pool),
-                sampled: report.sampled,
+                sampled,
             });
-            if report.sampled > pool.sampled {
-                pool.current = usage.used as u64;
-                pool.committed = self.draft_reserved_usage(row.pool, usage.used, report.sampled).max(0) as u64;
-                pool.maximum = usage.max as u64;
-                pool.sampled = report.sampled;
+            match sampled.cmp(&pool.sampled) {
+                std::cmp::Ordering::Greater => {
+                    pool.current = usage.used as u64;
+                    pool.committed = committed;
+                    pool.maximum = usage.max as u64;
+                    pool.sampled = sampled;
+                }
+                std::cmp::Ordering::Equal => {
+                    pool.current = pool.current.max(usage.used as u64);
+                    pool.committed = pool.committed.max(committed);
+                    pool.maximum = pool.maximum.min(usage.max as u64);
+                }
+                std::cmp::Ordering::Less => {}
             }
             pool.addition = pool.addition.saturating_add(u64::from(cost.unwrap_or(0)));
             pool.unknown += usize::from(cost.is_none());

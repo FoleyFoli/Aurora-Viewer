@@ -71,6 +71,23 @@ impl Fixture {
             },
         );
     }
+
+    fn publication_report(&mut self, id: i32, x: f32, owner: Uuid, used: i32, maximum: i32, sampled: Instant) {
+        let cell = self.cell(x);
+        let point = self.world.region_offset(cell.region).unwrap() + Vec3::new(x, 10., 25.);
+        self.tool.object_placer.parcel.invalidate();
+        let Some(BuildCmd::ParcelRequest { sequence, .. }) = self.tool.object_placer.parcel.track(&self.world, Some(point), sampled) else {
+            panic!("publication requested a correlated parcel reading")
+        };
+        let mut parcel = parcel(cell, id);
+        parcel.owner_id = owner;
+        parcel.sim_total_prims = used;
+        parcel.sim_max_prims = maximum;
+        self.tool
+            .object_placer
+            .parcel
+            .reply(cell.region, sequence, Arc::new(parcel), sampled);
+    }
 }
 
 impl Drop for Fixture {
@@ -140,6 +157,28 @@ fn owner_pools_share_capacity_without_counting_the_same_region_usage_twice() {
 }
 
 #[test]
+fn same_time_parcels_in_one_owner_pool_keep_conservative_counts_in_both_orders() {
+    for (first, second) in [((80, 90), (96, 110)), ((96, 110), (80, 90))] {
+        let mut f = Fixture::new();
+        let now = Instant::now();
+        let a = f.add(10., 1., None);
+        let b = f.add(70., 1., None);
+        f.report(1, 10., OWNER, first.0, first.1, now);
+        f.report(2, 70., OWNER, second.0, second.1, now);
+        let summary = f.tool.draft_parcel_review_at(&f.world, None, now);
+        assert_eq!(summary.pools.len(), 1);
+        let pool = &summary.pools[0];
+        assert_eq!(
+            (pool.parcels, pool.current, pool.committed, pool.maximum, pool.projected()),
+            (2, 96, 96, 90, 108)
+        );
+        assert_eq!(summary.issues.get(&a), Some(&DraftParcelIssue::Error));
+        assert_eq!(summary.issues.get(&b), Some(&DraftParcelIssue::Error));
+        assert!(summary.preflight().is_err());
+    }
+}
+
+#[test]
 fn nominal_parcel_share_is_not_the_same_owners_enforced_pool_limit() {
     let mut f = Fixture::new();
     let now = Instant::now();
@@ -176,6 +215,66 @@ fn reservation_is_a_floor_and_is_not_added_again_after_the_simulator_counts_it()
         (90, 90, 96)
     );
     assert!(after.preflight().is_ok());
+}
+
+#[test]
+fn same_time_draft_and_publication_counts_use_the_higher_usage_and_lower_capacity() {
+    for (draft, publication) in [((80, 90), (96, 110)), ((96, 110), (80, 90))] {
+        let mut f = Fixture::new();
+        let now = Instant::now();
+        f.add(10., 1., None);
+        f.report(1, 10., OWNER, draft.0, draft.1, now);
+        f.publication_report(1, 10., OWNER, publication.0, publication.1, now);
+        let summary = f.tool.draft_parcel_review_at(&f.world, None, now);
+        let pool = &summary.pools[0];
+        assert_eq!((pool.current, pool.committed, pool.maximum, pool.projected()), (96, 96, 90, 102));
+        assert!(summary.preflight().is_err());
+    }
+}
+
+#[test]
+fn publication_catch_up_remains_in_review_after_its_reservation_is_cleared_or_the_pointer_changes_owner() {
+    let mut f = Fixture::new();
+    let now = Instant::now();
+    let entry = f.add(10., 1., None);
+    f.report(1, 10., OWNER, 80, 100, now);
+    let pool = (f.world.main_region.unwrap(), OWNER, 0);
+    f.tool.object_placer.parcel.reserve_publication(pool, 90, now);
+    f.publication_report(1, 10., OWNER, 96, 100, now + Duration::from_secs(1));
+    assert_eq!(
+        f.tool.object_placer.parcel.reserved_usage(pool, 80, now),
+        80,
+        "the publisher has reconciled and removed its floor"
+    );
+    for second in [1, 2] {
+        if second == 2 {
+            f.publication_report(3, 130., OTHER_OWNER, 10, 100, now + Duration::from_secs(second));
+        }
+        let summary = f.tool.draft_parcel_review_at(&f.world, None, now + Duration::from_secs(second));
+        let usage = &summary.pools[0];
+        assert_eq!((usage.current, usage.committed, usage.projected(), usage.over()), (96, 96, 102, 2));
+        assert_eq!(summary.issues.get(&entry), Some(&DraftParcelIssue::Error));
+        assert!(
+            summary.preflight().is_err(),
+            "the old review reading must not understate a confirmed charge"
+        );
+    }
+    f.report(1, 10., OWNER, 83, 90, now + Duration::from_secs(3));
+    let fresh = f.tool.draft_parcel_review_at(&f.world, None, now + Duration::from_secs(3));
+    assert_eq!(
+        (fresh.pools[0].current, fresh.pools[0].projected(), fresh.pools[0].maximum),
+        (83, 89, 90),
+        "a newer lower simulator count supersedes the historical publication observation"
+    );
+    assert!(fresh.preflight().is_ok());
+    f.publication_report(1, 10., OWNER, 82, 88, now + Duration::from_secs(4));
+    let newer = f.tool.draft_parcel_review_at(&f.world, None, now + Duration::from_secs(4));
+    assert_eq!(
+        (newer.pools[0].current, newer.pools[0].projected(), newer.pools[0].maximum),
+        (82, 88, 88),
+        "publication observations preserve the latest capacity as well as its count"
+    );
+    assert!(newer.preflight().is_ok());
 }
 
 #[test]

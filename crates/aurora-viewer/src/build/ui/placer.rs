@@ -687,7 +687,7 @@ fn inline_objects(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, inv: &mu
     if let Some(row) = cycle {
         s.choose_member(inv, row);
     }
-    state.confirm_removal(ui, s, inv);
+    state.confirm_removal(ui, p, s, inv);
 }
 
 fn filter_offers(tool: &mut BuildTool) {

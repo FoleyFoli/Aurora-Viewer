@@ -179,7 +179,11 @@ fn details(
                             if chosen || response.hovered() {
                                 ui.painter().set(
                                     backdrop,
-                                    egui::Shape::rect_filled(rect, 2., p.violet.gamma_multiply(if chosen { 0.22 } else { 0.10 })),
+                                    egui::Shape::rect_filled(
+                                        rect,
+                                        ui.visuals().window_corner_radius,
+                                        p.violet.gamma_multiply(if chosen { 0.22 } else { 0.10 }),
+                                    ),
                                 );
                             }
                             if selected.is_some() {

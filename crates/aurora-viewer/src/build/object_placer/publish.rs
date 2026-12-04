@@ -4,7 +4,7 @@
 use super::*;
 use crate::build::local_draft::{DraftBook, DraftEntry, DraftStatus};
 use crate::build::object_placer_source;
-use crate::build::placer_surface::{GroupSurfaces, SurfaceHit, SurfaceMode, terrain};
+use crate::build::placer_surface::{GroupSurfaces, SurfaceHit, SurfaceMode, merge_pool_usage, terrain};
 use crate::scene::arrange_preview::PreviewInstance;
 use std::collections::VecDeque;
 
@@ -814,6 +814,23 @@ impl BuildTool {
                 && self.receipt_for_row(entry.id).is_none_or(|receipt| receipt.origin_pool == pool)
             })
             .count()
+    }
+
+    /// Reconcile the review's independent parcel cache with newer publication
+    /// readings before applying reservation floors. A confirmed floor may
+    /// already be gone, while the review still holds the pre-publication count.
+    pub(in crate::build) fn draft_pool_usage(&self, pool: (RegionHandle, Uuid, i32)) -> Option<(crate::world::land::PrimUsage, Instant)> {
+        std::iter::once(&self.object_placer.parcel)
+            .chain(
+                self.draft_session
+                    .active
+                    .iter()
+                    .chain(&self.draft_session.settling)
+                    .chain(&self.draft_session.late)
+                    .map(|job| &job.stage.parcel),
+            )
+            .filter_map(|budget| budget.observed_usage(pool))
+            .reduce(merge_pool_usage)
     }
 
     pub(in crate::build) fn draft_reserved_usage(&self, pool: (RegionHandle, Uuid, i32), observed: i32, sampled: Instant) -> i32 {

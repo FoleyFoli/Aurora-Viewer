@@ -3,6 +3,7 @@
 //! confirms which candidate belongs to the region's baked navigation mesh.
 use super::BuildTool;
 use crate::scene::picking::SupportPick;
+use crate::world::land::PrimUsage;
 use crate::{scene::Scene, world::World};
 use aurora_net::{ParcelInfo, RegionHandle, build::BuildCmd};
 use glam::Vec3;
@@ -489,6 +490,23 @@ const PARCEL_THROTTLE: Duration = Duration::from_millis(300);
 const PARCEL_REFRESH: Duration = Duration::from_secs(3);
 const PARCEL_TTL: Duration = Duration::from_secs(6);
 
+/// Requests issued in one frame can share a sample time. Their replies have
+/// no trustworthy ordering, so retain both conservative bounds until a
+/// strictly newer observation can replace them, including a lower total.
+pub(in crate::build) fn merge_pool_usage(current: (PrimUsage, Instant), next: (PrimUsage, Instant)) -> (PrimUsage, Instant) {
+    match next.1.cmp(&current.1) {
+        std::cmp::Ordering::Greater => next,
+        std::cmp::Ordering::Less => current,
+        std::cmp::Ordering::Equal => (
+            PrimUsage {
+                used: current.0.used.max(next.0.used),
+                max: current.0.max.min(next.0.max),
+            },
+            current.1,
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cell {
     region: RegionHandle,
@@ -578,6 +596,9 @@ pub struct ParcelBudget {
     region_limit: Option<i32>,
     /// Minimum usage already committed locally while simulator parcel counters catch up.
     floors: HashMap<(RegionHandle, Uuid, i32), (i32, Instant)>,
+    /// Review-only observations survive a floor being reconciled or the pointer
+    /// moving to another owner's pool. Admission still uses the current report.
+    recent_usage: HashMap<(RegionHandle, Uuid, i32), (PrimUsage, Instant)>,
     last_send: Option<Instant>,
     sequence: i32,
     probe: Option<Probe>,
@@ -877,6 +898,13 @@ impl ParcelBudget {
         {
             self.floors.remove(&report.pool());
         }
+        self.recent_usage
+            .retain(|_, (_, sampled)| now.saturating_duration_since(*sampled) < Duration::from_secs(30));
+        let usage = (PrimUsage::of(&report.info, 0), report.sampled);
+        self.recent_usage
+            .entry(report.pool())
+            .and_modify(|old| *old = merge_pool_usage(*old, usage))
+            .or_insert(usage);
         self.report = Some(report);
         self.dirty = false;
         self.reserved_refresh = false;
@@ -979,6 +1007,10 @@ impl ParcelBudget {
             .get(&pool)
             .filter(|(_, until)| sampled < *until)
             .map_or(observed, |(minimum, _)| observed.max(*minimum))
+    }
+
+    pub(in crate::build) fn observed_usage(&self, pool: (RegionHandle, Uuid, i32)) -> Option<(PrimUsage, Instant)> {
+        self.recent_usage.get(&pool).copied()
     }
 
     /// A pure move of an object already on this parcel uses its existing
@@ -1124,6 +1156,43 @@ mod tests {
             sim_max_prims: 800,
             bitmap,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scene_builder_tied_pool_observations_keep_conservative_bounds_in_either_order() {
+        let start = Instant::now();
+        let cell = cell(2);
+        let pool = (cell.region, Uuid::nil(), 1);
+        let first = (PrimUsage { used: 80, max: 90 }, start);
+        let second = (PrimUsage { used: 96, max: 110 }, start);
+        let expected = (PrimUsage { used: 96, max: 90 }, start);
+        for observations in [[first, second], [second, first]] {
+            assert_eq!(observations.into_iter().reduce(merge_pool_usage), Some(expected));
+            let mut budget = ParcelBudget {
+                target: Some(cell),
+                ..Default::default()
+            };
+            budget.reserve_publication(pool, 96, start);
+            for (index, (usage, sampled)) in observations.into_iter().enumerate() {
+                let sequence = 3070 + index as i32;
+                let mut parcel = report(cell);
+                parcel.sim_total_prims = usage.used;
+                parcel.sim_max_prims = usage.max;
+                budget.requested = Some((sequence, cell, sampled));
+                budget.reply(cell.region, sequence, Arc::new(parcel), start + Duration::from_secs(1));
+            }
+            assert_eq!(budget.reserved_usage(pool, 80, start), 80, "the confirmed floor was cleared");
+            assert_eq!(budget.observed_usage(pool), Some(expected));
+            let newer = (PrimUsage { used: 70, max: 120 }, start + Duration::from_secs(2));
+            assert_eq!(merge_pool_usage(expected, newer), newer);
+            assert_eq!(merge_pool_usage(newer, expected), newer);
+            let mut parcel = report(cell);
+            parcel.sim_total_prims = newer.0.used;
+            parcel.sim_max_prims = newer.0.max;
+            budget.requested = Some((3072, cell, newer.1));
+            budget.reply(cell.region, 3072, Arc::new(parcel), newer.1);
+            assert_eq!(budget.observed_usage(pool), Some(newer));
         }
     }
 

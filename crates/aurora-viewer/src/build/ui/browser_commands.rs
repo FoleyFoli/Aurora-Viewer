@@ -5,7 +5,8 @@ use crate::build::{
     object_placer_source::{PackEdit, PlacerSources},
     pack_edit,
 };
-use crate::ui::inventory::pack_commands::PackCommand;
+use crate::theme::Palette;
+use crate::ui::{inventory::pack_commands::PackCommand, widgets};
 use crate::world::inventory::{Inventory, actions};
 use aurora_i18n::tr;
 use uuid::Uuid;
@@ -45,7 +46,7 @@ impl State {
         }
     }
 
-    pub(in crate::build::ui) fn confirm_removal(&mut self, ui: &mut egui::Ui, s: &mut PlacerSources, inv: &Inventory) {
+    pub(in crate::build::ui) fn confirm_removal(&mut self, ui: &mut egui::Ui, p: &Palette, s: &mut PlacerSources, inv: &Inventory) {
         let Some((action, mut skip)) = self.removal else { return };
         let mut confirmed = false;
         let mut cancel = false;
@@ -59,7 +60,7 @@ impl State {
                 ),
             };
             ui.label(prompt);
-            ui.checkbox(&mut skip, tr!("arrange-skip-browser-confirm"));
+            widgets::checkbox(ui, p, &mut skip, tr!("arrange-skip-browser-confirm"));
             ui.horizontal(|ui| {
                 confirmed = ui
                     .button(match action {

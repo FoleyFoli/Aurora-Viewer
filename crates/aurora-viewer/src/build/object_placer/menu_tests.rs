@@ -50,7 +50,13 @@ fn arrange_context_menu_hits_local_preview_preserves_selection_and_rechecks_dele
     h.tool.arrange_down(&h.world, &settings, &scene, second, mods);
     assert!(!h.tool.arrange_sample_busy());
     assert_eq!(h.tool.object_placer.sources.current_item(&h.world), scope.source);
-    assert!(h.tool.arrange_selecting());
+    assert_eq!(h.tool.scene_builder_tool(), crate::build::SceneBuilderTool::Place);
+    h.tool.arrange_up(&h.world, &settings, Some(&scene), second, mods);
+    assert_eq!(
+        h.tool.draft_book.as_ref().unwrap().entries().len(),
+        n,
+        "the eyedropper click must not place a copy"
+    );
 }
 
 #[test]

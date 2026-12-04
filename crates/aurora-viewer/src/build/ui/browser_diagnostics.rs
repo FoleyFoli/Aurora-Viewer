@@ -46,16 +46,16 @@ pub(super) fn button(ui: &mut egui::Ui, p: &Palette, tool: &BuildTool, world: &W
     });
     if opened {
         let events = ui.data(|d| d.get_temp::<History>(id).unwrap_or_default().events);
-        egui::Window::new(tr!("arrange-debug-history"))
-            .id(id.with("window"))
-            .open(&mut opened)
-            .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    for line in events {
-                        ui.label(line);
-                    }
-                });
+        let window = format!("arrange-browser-diagnostics-{}-{}", world.agent_id, world.inventory.root);
+        let size = egui::vec2(480., 320.);
+        let position = ui.ctx().content_rect().center() - size * 0.5;
+        widgets::Floater::new(&window, tr!("arrange-debug-history"), position, size).show(ui.ctx(), p, &mut opened, |ui| {
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                for line in events {
+                    ui.label(line);
+                }
             });
+        });
         ui.data_mut(|data| data.get_temp_mut_or_default::<History>(id).open = opened);
     }
 }
