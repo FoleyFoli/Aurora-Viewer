@@ -184,10 +184,12 @@ impl BuildTool {
         }
         self.clear_sample_hover();
         self.object_placer.sources.sample_feedback = None;
-        // Local tools consume the new source in place. Resetting to Ready here
-        // would drop the Brush action, current guide or world selection.
+        // Local placement tools consume the source in place. Select can also
+        // hold a saved-line editor, which must close before entering Place so
+        // the new source cannot replace that line's existing members.
         if self.local_mode {
             if self.arrange_selecting() {
+                self.arrange_ready(world);
                 self.leave_arrange_select();
             }
             self.object_placer.sources.select_inline_sample(&world.inventory, id);

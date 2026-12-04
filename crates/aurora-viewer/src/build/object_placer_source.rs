@@ -1535,6 +1535,7 @@ pub(crate) mod tests {
         let mut source = PlacerSources::default();
         source.select_inline(&inv, id(5));
         source.refresh(&mut inv);
+        source.apply_filter(source.candidates.clone());
         for (item, created) in [(10, 200), (11, 300), (12, 100)] {
             inv.items.get_mut(&id(item)).unwrap().created_at = created;
         }
@@ -1903,6 +1904,8 @@ pub(crate) mod tests {
         s.browse(&inv);
         s.picker_item = Some(id(20));
         assert!(s.confirm_pack_row(&inv, id(20)));
+        assert!(!s.random, "an explicit object starts pinned");
+        s.random = true;
         s.refresh(&mut inv);
         s.apply_filter(s.candidates.clone());
         assert_eq!(s.display_row(&inv), Some(id(20))); // preserve chosen alias, including duplicates

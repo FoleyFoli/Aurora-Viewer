@@ -693,7 +693,7 @@ fn arrange_saved_line_compares_sources_and_spacing_before_publishing_the_final_m
     assert!(!h.tool.draft_publishing(), "inspecting an untouched row is not a completed edit");
 
     assert!(h.tool.edit_selected_local_line(&h.world, id));
-    h.tool.use_sample(&h.world, h.second);
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, h.second);
     h.tool.line_refresh(&h.world, &scene);
     h.tool.set_line_spacing(original.spacing * 2.);
     h.tool.line_refresh(&h.world, &scene);
@@ -731,6 +731,39 @@ fn arrange_saved_line_compares_sources_and_spacing_before_publishing_the_final_m
     }
     assert_eq!(h.sends + h.duplicates, updated.members.len());
     assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, updated.members.len());
+}
+
+#[test]
+fn scene_builder_eyedropper_from_a_selected_line_enters_place_without_replacing_its_members() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.leave_arrange_select();
+    h.tool.object_placer.sources.select(&h.world.inventory, h.first);
+    h.tool.begin_arrange_line(&h.world);
+    for cursor in [(270., 300.), (410., 300.)] {
+        h.tool.arrange_down(&h.world, &settings, &scene, cursor, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), cursor, Mods::default());
+    }
+    let id = last_saved_line(&h.tool);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    let original = book.line(id).unwrap().clone();
+    let entries = book.entries().to_vec();
+    h.tool.enter_arrange_select(&h.world);
+    assert!(h.tool.edit_selected_local_line(&h.world, id));
+    assert!(h.tool.arrange_selecting());
+    assert_eq!(h.tool.active_line_id(), Some(id));
+
+    h.tool.arrange_sample_begin(&h.world);
+    h.tool.use_sample(&h.world, h.second);
+    h.tool.line_refresh(&h.world, &scene);
+    assert_eq!(h.tool.scene_builder_tool(), crate::build::SceneBuilderTool::Place);
+    assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(h.second));
+    assert!(!h.tool.arrange_sample_busy());
+    assert_eq!(h.tool.active_line_id(), None);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.line(id), Some(&original));
+    assert_eq!(book.entries(), &entries);
+    assert!(!h.tool.draft_publishing());
+    assert!(h.tool.out.is_empty());
 }
 
 #[test]
