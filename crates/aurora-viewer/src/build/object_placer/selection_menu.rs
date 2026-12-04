@@ -21,18 +21,6 @@ pub(crate) enum ArrangeMenuPick {
 }
 
 impl BuildTool {
-    pub(crate) fn arrange_enter_place_on_empty(&mut self, world: &World) {
-        if self.local_mode
-            && self.arrange_selecting()
-            && self.object_placer.sources.current_item(world).is_some()
-            && !world.rlva.has("showinv")
-            && world.rlva_can_rez(None)
-        {
-            self.arrange_ready(world);
-            self.leave_arrange_select();
-        }
-    }
-
     fn menu_snapshot(&self, world: &World, source: Option<Uuid>) -> ArrangeMenuSelection {
         ArrangeMenuSelection {
             local_mode: self.local_mode,

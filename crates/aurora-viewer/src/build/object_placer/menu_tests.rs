@@ -54,15 +54,15 @@ fn arrange_context_menu_hits_local_preview_preserves_selection_and_rechecks_dele
 }
 
 #[test]
-fn arrange_empty_selection_click_arms_place_without_leaking_the_release_into_a_placement() {
+fn arrange_empty_selection_click_stays_select_without_placing_on_later_clicks() {
     let (mut h, scene, settings) = draft_gesture_fixture();
     let at = (300., 300.);
     h.tool.enter_arrange_select(&h.world);
-    for (expected, selecting) in [(0, false), (1, false)] {
+    for _ in 0..2 {
         h.tool.arrange_down(&h.world, &settings, &scene, at, Mods::default());
         h.tool.arrange_up(&h.world, &settings, Some(&scene), at, Mods::default());
-        assert_eq!(h.tool.draft_book.as_ref().unwrap().entries().len(), expected);
-        assert_eq!(h.tool.arrange_selecting(), selecting);
+        assert!(h.tool.draft_book.as_ref().unwrap().entries().is_empty());
+        assert!(h.tool.arrange_selecting());
     }
 }
 

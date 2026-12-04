@@ -169,6 +169,7 @@ impl BuildTool {
             return;
         }
         let chord = self.arrange_selecting() && !mods.alt && mods.shift && mods.ctrl;
+        self.draft_gizmo.stretch_requested = chord;
         self.draft_gizmo.momentary_stretch = chord
             && if self.selected_draft_ids().is_empty() {
                 self.placement_group.count() > 0 && self.group_scale_available(world, std::time::Instant::now())

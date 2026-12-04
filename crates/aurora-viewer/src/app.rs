@@ -838,6 +838,7 @@ pub struct App {
     mouse_mode: MouseMode,
     /// Build tools (selection, manipulators, create, terraform).
     build: crate::build::BuildTool,
+    scene_builder_overlay: ui::scene_builder::State,
     ik_editor: crate::ik_edit::Editor,
     /// AURORA_DEMO_COUPLE=leave: when Nova became Person B.
     couple_demo_since: Option<Instant>,
@@ -2365,6 +2366,7 @@ impl App {
             pathfinding_ui: Default::default(),
             mouse_mode: MouseMode::None,
             build: Default::default(),
+            scene_builder_overlay: Default::default(),
             ik_editor: Default::default(),
             couple_demo_since: None,
             hud_drag: None,
@@ -21464,6 +21466,25 @@ impl App {
                     bottom_top
                 };
                 a.stand_fly = ui::stand_fly::show(&ctx, &p, self.stand_fly_buttons(), strip_top);
+                let scene_builder_overlay_visible = chrome.bottom
+                    && self.windows_drawn()
+                    && !self.camera.mouselook()
+                    && !self.web_has_focus()
+                    && self.media.focus.is_none()
+                    && !self.exit_prompt.open
+                    && self.tp_overlay.is_none();
+                ui::scene_builder::show(
+                    ui,
+                    &p,
+                    &mut self.scene_builder_overlay,
+                    &mut self.build,
+                    &self.world,
+                    &self.scene,
+                    &mut self.settings.build,
+                    &self.settings.keybinds,
+                    strip_top,
+                    scene_builder_overlay_visible,
+                );
                 if self.fly_override_caution && ui::fly_override::caution(&ctx, &p) {
                     self.fly_override_caution = false;
                 }

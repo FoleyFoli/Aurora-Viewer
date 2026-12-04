@@ -405,10 +405,9 @@ impl Restore {
             for id in face.maps {
                 self.want_texture(scene, renderer, id);
             }
-            ready &= request_preview_maps(&mut scene.textures, &face.maps, face.repeats);
-            if scene.textures.is_unavailable(&face.maps[0]) && !scene.textures.is_server_missing(&face.maps[0]) {
-                return Status::Failed;
-            }
+            // Texture downloads, including retrying base maps, never invalidate
+            // a verified recipe or cause another simulator sample to be rezzed.
+            request_preview_maps(&mut scene.textures, &face.maps, face.repeats);
         }
         if !ready {
             return Status::Pending;
@@ -424,7 +423,7 @@ impl Restore {
 }
 
 impl PreviewRecipe {
-    fn assemble(&self, scene: &Scene, item: Uuid, clock: u32) -> Option<Template> {
+    pub(super) fn assemble(&self, scene: &Scene, item: Uuid, clock: u32) -> Option<Template> {
         let mut template = Template {
             last_use: scene.frame,
             texture_generation: scene.textures.generation,
@@ -535,6 +534,32 @@ pub(crate) fn fixture() -> PreviewRecipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_recipe_uses_streaming_placeholders_without_cosmetic_pixels() {
+        let (_, mut scene, member, _) = crate::scene::picking::tests::scene_with_two_objects();
+        let mut saved = fixture();
+        let maps = [81, 82, 83, 84].map(Uuid::from_u128);
+        saved.faces[0].maps = maps;
+        let key = scene.gpu[member].geom.unwrap();
+        let geometry = scene.geoms.remove(&key).unwrap();
+        scene.geoms.insert(saved.shapes[0].geometry().unwrap().0, geometry);
+        assert!(saved.can_restore());
+        assert!(!scene.textures.arrange_base_ready(&maps[0]));
+        request_preview_maps(&mut scene.textures, &maps, 1.);
+        let template = saved
+            .assemble(&scene, Uuid::from_u128(80), 0)
+            .expect("geometry and assignments are sufficient");
+        assert_eq!(template.faces[0].maps, maps, "retain every real UUID for subsequent streaming");
+        assert_eq!(template.faces[0].material.tex[0], aurora_render::textures::PLACEHOLDER);
+        assert_eq!(template.faces[0].material.tex[1], aurora_render::textures::FLAT_NORMAL);
+        assert_eq!(template.textures, HashSet::from(maps));
+        scene.textures.test_missing(maps[0]);
+        assert!(
+            saved.assemble(&scene, Uuid::from_u128(80), 0).is_some(),
+            "a failed image does not invalidate the recipe"
+        );
+    }
 
     #[test]
     fn older_recipes_with_indeterminate_draws_are_verified_again() {

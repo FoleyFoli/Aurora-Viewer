@@ -533,6 +533,11 @@ pub enum Action {
     PlacementNextAsset,
     PlacementLockPosition,
     PlacementOffset,
+    /// Scene Builder alone owns these plain keys; text and media keep typing.
+    SceneBuilderSelect,
+    SceneBuilderPlace,
+    SceneBuilderLine,
+    SceneBuilderBrush,
     /// Open Aurora's batch importer and its native file picker.
     Import,
     /// Aurora's held shortcut for dragging a visible HUD with the left button.
@@ -667,7 +672,14 @@ pub enum Action {
 pub fn is_placement(action: Action) -> bool {
     matches!(
         action,
-        Action::PlacementPreviousAsset | Action::PlacementNextAsset | Action::PlacementLockPosition | Action::PlacementOffset
+        Action::PlacementPreviousAsset
+            | Action::PlacementNextAsset
+            | Action::PlacementLockPosition
+            | Action::PlacementOffset
+            | Action::SceneBuilderSelect
+            | Action::SceneBuilderPlace
+            | Action::SceneBuilderLine
+            | Action::SceneBuilderBrush
     )
 }
 
@@ -1034,6 +1046,10 @@ pub fn sections() -> &'static Vec<(&'static str, Vec<(Action, &'static str)>)> {
             (
                 aurora_i18n::tr!("arrange-title"),
                 vec![
+                    (Action::SceneBuilderSelect, aurora_i18n::tr!("arrange-tool-select")),
+                    (Action::SceneBuilderPlace, aurora_i18n::tr!("arrange-direct-layout")),
+                    (Action::SceneBuilderLine, aurora_i18n::tr!("arrange-line-layout")),
+                    (Action::SceneBuilderBrush, aurora_i18n::tr!("arrange-brush-layout")),
                     (Action::PlacementPreviousAsset, aurora_i18n::tr!("placer-prev-asset")),
                     (Action::PlacementNextAsset, aurora_i18n::tr!("placer-next-asset")),
                     (Action::PlacementLockPosition, aurora_i18n::tr!("placer-lock-position")),
@@ -1588,6 +1604,10 @@ impl KeyBindings {
             (Action::PlacementNextAsset, [k(K::BracketRight), None]),
             (Action::PlacementLockPosition, [k(K::KeyL), None]),
             (Action::PlacementOffset, [k(K::KeyV), None]),
+            (Action::SceneBuilderSelect, [k(K::Digit1), None]),
+            (Action::SceneBuilderPlace, [k(K::Digit2), None]),
+            (Action::SceneBuilderLine, [k(K::Digit3), None]),
+            (Action::SceneBuilderBrush, [k(K::Digit4), None]),
             (
                 Action::ShowTransparency,
                 [
@@ -3298,6 +3318,45 @@ mod tests {
         assert_eq!(Action::Fly.time_of_day(), None);
         kb.set(Action::EnvMidnight, 0, None);
         assert_eq!(kb.sanitized().get(Action::EnvMidnight)[0], None);
+    }
+
+    #[test]
+    fn scene_builder_tool_keys_are_scoped_rebindable_and_do_not_take_modified_digits() {
+        let mut keys = KeyBindings::default();
+        for (code, action) in [
+            (KeyCode::Digit1, Action::SceneBuilderSelect),
+            (KeyCode::Digit2, Action::SceneBuilderPlace),
+            (KeyCode::Digit3, Action::SceneBuilderLine),
+            (KeyCode::Digit4, Action::SceneBuilderBrush),
+        ] {
+            let input = Input::key(code);
+            assert_eq!(keys.placement_action(&input, Mods::default()), Some(action));
+            assert_eq!(keys.triggered(&input, Mods::default()), None);
+            for mods in [
+                Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                Mods {
+                    alt: true,
+                    ..Default::default()
+                },
+                Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(keys.placement_action(&input, mods), None);
+            }
+        }
+        keys.set(Action::SceneBuilderLine, 0, k(KeyCode::F9));
+        assert_eq!(keys.placement_action(&Input::key(KeyCode::Digit3), Mods::default()), None);
+        assert_eq!(
+            keys.placement_action(&Input::key(KeyCode::F9), Mods::default()),
+            Some(Action::SceneBuilderLine)
+        );
+        keys.set(Action::SceneBuilderLine, 0, None);
+        assert_eq!(keys.sanitized().get(Action::SceneBuilderLine)[0], None);
     }
 
     #[test]

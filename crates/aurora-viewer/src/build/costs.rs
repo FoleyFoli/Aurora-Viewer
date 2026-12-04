@@ -365,7 +365,9 @@ impl BuildTool {
 
     /// ParcelProperties answering our request (NetEvent::SelectedParcel).
     pub fn on_selected_parcel(&mut self, handle: RegionHandle, sequence: i32, parcel: Arc<ParcelInfo>) {
-        if sequence >= super::placer_surface::PLACER_PARCEL_SEQ {
+        if super::draft_parcels::owns_sequence(sequence) {
+            self.draft_parcels.reply(handle, sequence, parcel, Instant::now());
+        } else if sequence >= super::placer_surface::PLACER_PARCEL_SEQ {
             self.object_placer.parcel.reply(handle, sequence, parcel, Instant::now());
         } else if sequence == self.costs.parcel_seq {
             self.costs.parcel = Some((handle, parcel));

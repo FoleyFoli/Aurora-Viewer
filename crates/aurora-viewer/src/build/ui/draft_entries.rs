@@ -223,17 +223,9 @@ pub(super) fn recovery(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     if count == 0 {
         return;
     }
-    let review_hint = tr!("arrange-draft-review", count = count);
-    if book.summary().local > 0 {
-        ui.colored_label(
-            p.amber,
-            tr!("arrange-publish-other-entries", count = count, button = tr!("arrange-make-live")),
-        )
-        .on_hover_text(review_hint);
-    } else {
-        ui.colored_label(p.amber, review_hint);
-    }
-    widgets::collapsing(ui, p, "arrange-unconfirmed", tr!("arrange-draft-find-uncertain"), false, |ui| {
+    let caption = tr!("scene-review-count", count = count);
+    widgets::collapsing(ui, p, "arrange-unconfirmed", &caption, false, |ui| {
+        ui.label(tr!("arrange-draft-review", count = count));
         let Some(entry) = book.entries().iter().find(|e| tool.draft_session.can_review(e)).cloned() else {
             return;
         };

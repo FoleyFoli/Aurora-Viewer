@@ -130,6 +130,9 @@ pub(in crate::build) struct Preparation {
     account: Option<(Uuid, Uuid)>,
     measurement_error: Option<(Uuid, String)>,
     pub(in crate::build) resize_error: Option<(Uuid, String)>,
+    // A failed active check must not alternate with another selected asset's
+    // failure and start fresh sample rezzes on every UI frame.
+    resize_attempted: HashMap<Uuid, (Uuid, RegionHandle)>,
     trace: VecDeque<(u64, String)>,
     trace_sequence: u64,
 }
@@ -457,11 +460,33 @@ impl BuildTool {
             && crate::app::inventory_drag::placer_cargo(world, item).is_some_and(|row| row.id == item && row.owner == world.agent_id)
     }
 
-    /// Invoked only by the resize control or an explicit viewport scale gesture.
+    pub(in crate::build) fn auto_check_draft_resize(
+        &mut self,
+        world: &World,
+        settings: &BuildSettings,
+        scene: &Scene,
+        item: Uuid,
+        now: Instant,
+    ) {
+        let Some(region) = world.main_region else { return };
+        let Some(source) = world.inventory.items.get(&item) else { return };
+        if self.preparation.resize_attempted.get(&item) == Some(&(source.asset_id, region)) {
+            return;
+        }
+        self.check_draft_resize(world, settings, scene, item, now);
+    }
+
+    /// Invoked for the active asset or selection when resize evidence is missing,
+    /// and retried after a deliberate viewport scale gesture.
     pub(crate) fn check_draft_resize(&mut self, world: &World, settings: &BuildSettings, scene: &Scene, item: Uuid, now: Instant) {
         if !self.resize_check_needed(world, scene, item) || !self.can_prepare(world) || self.preparing_items().any(|active| active == item)
         {
             return;
+        }
+        if let Some(source) = world.inventory.items.get(&item)
+            && let Some(region) = world.main_region
+        {
+            self.preparation.resize_attempted.insert(item, (source.asset_id, region));
         }
         self.preparation.resize_error = self
             .request_source_measurement(world, settings, scene, item, now, Purpose::ResizeMeasure)
@@ -843,14 +868,12 @@ impl BuildTool {
             if let Some(item) = scope
                 .0
                 .and_then(|row| super::super::object_placer_source::object(&world.inventory, row))
-            {
-                if !automatic
+                && !automatic
                     .attempted
                     .get(&item)
                     .is_some_and(|failure| failure.uncertain_origin.is_some())
-                {
-                    automatic.attempted.remove(&item);
-                }
+            {
+                automatic.attempted.remove(&item);
             }
         }
         // Build the selected pack queue on selection or eligibility changes only.
@@ -1183,6 +1206,7 @@ impl BuildTool {
             self.preparation.automatic = Automatic::default();
             self.preparation.measurement_error = None;
             self.preparation.resize_error = None;
+            self.preparation.resize_attempted.clear();
             self.preparation.trace.clear();
         }
         self.resume_prepare_cleanup(world, now);
@@ -1306,7 +1330,7 @@ impl BuildTool {
             }
         }
         let Some(id) = run.offer.items.front().copied() else {
-            self.preparation.notice = aurora_i18n::tr!("arrange-prepare-finished", count = run.done).into();
+            self.preparation.notice = aurora_i18n::tr!("arrange-prepare-finished", count = run.done);
             return None;
         };
         if run.stage.receipt.is_none() && self.publication_sample_conflicts(world, id, run.contact) {
@@ -1536,21 +1560,20 @@ impl BuildTool {
             .receipt
             .as_ref()
             .is_some_and(|r| r.root.is_some() && !r.cancelled && !r.disputed)
+            && run.identity_ready.is_none()
         {
-            if run.identity_ready.is_none() {
-                run.identity_ready = Some(now);
-                run.deadline = now + Duration::from_secs(45);
-                self.preparation.record(
-                    world,
-                    id,
-                    if run.offer.purpose.measures() {
-                        aurora_i18n::tr!("arrange-cache-measuring")
-                    } else {
-                        aurora_i18n::tr!("arrange-cache-appearance")
-                    },
-                    now.saturating_duration_since(run.admitted),
-                );
-            }
+            run.identity_ready = Some(now);
+            run.deadline = now + Duration::from_secs(45);
+            self.preparation.record(
+                world,
+                id,
+                if run.offer.purpose.measures() {
+                    aurora_i18n::tr!("arrange-cache-measuring")
+                } else {
+                    aurora_i18n::tr!("arrange-cache-appearance")
+                },
+                now.saturating_duration_since(run.admitted),
+            );
         }
         if !run.offer.purpose.measures()
             && let Some(receipt) = run.stage.receipt.as_ref()

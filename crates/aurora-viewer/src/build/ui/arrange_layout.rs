@@ -8,72 +8,43 @@ use crate::scene::Scene;
 use aurora_i18n::tr;
 
 pub(super) fn layout(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, highlights: &mut bool) {
-    let line = tool.arrange_line.is_some();
-    let brush = tool.brush_enabled();
-    let inventory = tool.object_placer.sources.current_item(world).is_some();
-    let saved_lines = tool.draft_book.as_ref().is_some_and(|b| b.lines().next().is_some());
-    let selected = !tool.local_mode && (2..=MAX_ROOTS).contains(&tool.placement_group.count());
-    let mut chosen = if tool.arrange_selecting() {
-        0
-    } else if line {
-        2
-    } else if brush {
-        3
-    } else {
-        1
-    };
-    let ongoing = tool.arrange_batch_active()
-        || tool.arrange_sample_busy()
-        || (!tool.local_mode && tool.preparing_previews() && !tool.auto_preparing());
-    let can_switch = !tool.arrange_placing() || tool.draft_inventory_input();
-    let options = [
-        (tr!("arrange-tool-select"), true),
-        (tr!("arrange-direct-layout"), !ongoing),
-        (
-            tr!("arrange-line-layout"),
-            !ongoing && (line || inventory || selected || saved_lines) && can_switch && (!tool.placement_group.active() || line),
-        ),
-        (
-            tr!("arrange-brush-layout"),
-            !ongoing && can_switch && (inventory || tool.draft_book.as_ref().is_some_and(|b| b.brush_entries().next().is_some())),
-        ),
-    ];
-    let changed = if tool.local_mode {
+    use crate::build::SceneBuilderTool;
+    let active = tool.scene_builder_tool();
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        let width = ((ui.available_width() - 3. * ui.spacing().item_spacing.x) / 4.).max(1.);
+        let height = ui.spacing().interact_size.y.max(28.);
+        for choice in SceneBuilderTool::ALL {
+            let enabled = tool.scene_builder_tool_available(world, choice);
+            if ui
+                .add_enabled_ui(enabled, |ui| {
+                    ui.add_sized(
+                        [width, height],
+                        egui::Button::selectable(active == choice, choice.label()).truncate(),
+                    )
+                })
+                .inner
+                .on_hover_text(choice.label())
+                .clicked()
+            {
+                chosen = Some(choice);
+            }
+        }
+    });
+    if let Some(choice) = chosen {
+        tool.set_scene_builder_tool(world, choice);
+    }
+    if tool.local_mode {
         ui.horizontal(|ui| {
-            let changed = widgets::segmented(ui, p, &mut chosen, &options);
+            if let Some((warning, message)) = tool.arrange_sample_feedback() {
+                let text = egui::RichText::new(message).color(if warning { p.warn } else { p.muted });
+                let width = (ui.available_width() - 56.).max(1.);
+                ui.add_sized([width, 24.], egui::Label::new(text).truncate()).on_hover_text(message);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 super::arrange_source::sample_buttons(ui, p, tool, world, highlights);
             });
-            changed
-        })
-        .inner
-    } else {
-        widgets::segmented(ui, p, &mut chosen, &options)
-    };
-    if changed {
-        if chosen == 0 {
-            tool.enter_arrange_select(world);
-            return;
-        }
-        let selected_line = tool.arrange_selecting().then(|| tool.active_line_id()).flatten();
-        tool.leave_arrange_select();
-        if tool.draft_inventory_input() && tool.arrange_placing() {
-            tool.arrange_ready(world);
-        }
-        if chosen != 2 {
-            tool.cancel_arrange_line();
-        }
-        if chosen != 3 {
-            tool.set_brush_enabled(world, false);
-        }
-        match chosen {
-            2 => match selected_line {
-                Some(id) => tool.set_line_tool_selection(Some(id)),
-                None => tool.begin_arrange_line(world),
-            },
-            3 => tool.set_brush_enabled(world, true),
-            _ => {}
-        }
+        });
     }
 }
 
@@ -84,15 +55,19 @@ pub(super) fn mode_picker(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, 
     }
     let current = line.mode;
     let inventory = tool.object_placer.sources.current_item(world).is_some();
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        let width = ((ui.available_width() - 22. - 4. * ui.spacing().item_spacing.x) / 4.).max(1.);
         for (mode, name) in [
             (LineMode::Straight, tr!("arrange-line-straight")),
             (LineMode::Curve, tr!("arrange-line-curve")),
-            (LineMode::Complex, tr!("arrange-line-complex")),
+            (LineMode::Complex, tr!("scene-line-complex-short")),
             (LineMode::Continuous, tr!("arrange-line-continuous")),
         ] {
             if ui
-                .add_enabled(inventory, egui::Button::selectable(current == mode, name))
+                .add_enabled_ui(inventory, |ui| {
+                    ui.add_sized([width, 24.], egui::Button::selectable(current == mode, name).truncate())
+                })
+                .inner
                 .on_hover_ui(|ui| {
                     ui.label(tr!("arrange-line-draw-snap-help"));
                     ui.label(tr!("arrange-line-continue-shape-help"));
@@ -171,20 +146,11 @@ pub(super) fn placement(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
     } else {
         &mut tool.object_placer.follow_slope
     };
-    if ui.add_enabled_ui(mode.is_some(), |ui| super::alignment(ui, p, follow)).inner {
+    if super::alignment(ui, p, follow) {
+        // Upright and Follow slope are surface alignment choices. Selecting
+        // either while a picked-up line is Free opts it into a surface.
+        mode.get_or_insert(tool.object_placer.mode);
         tool.line_setting_changed();
-    }
-    if !existing
-        && mode == Some(SurfaceMode::Terrain)
-        && widgets::checkbox(ui, p, &mut tool.object_placer.stable_terrain, tr!("arrange-stable-ground")).changed()
-    {
-        tool.line_setting_changed();
-    }
-    if mode.is_some_and(SurfaceMode::scene) {
-        let mut stable = mode == Some(SurfaceMode::Stable);
-        if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
-            mode = Some(if stable { SurfaceMode::Stable } else { SurfaceMode::Scene });
-        }
     }
     if mode != prior {
         if existing {
@@ -341,6 +307,10 @@ pub(super) fn line_panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, w
         if !tool.status.is_empty() {
             ui.weak(&tool.status);
         }
+    } else if existing && let Some(issue) = tool.placement_group.issue {
+        super::status_icon(ui, p, issue.message());
+    } else {
+        super::status_icon(ui, p, &tool.status);
     }
     ui.horizontal_wrapped(|ui| {
         if back && !(continuous && continuous_saved) {

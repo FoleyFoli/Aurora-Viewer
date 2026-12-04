@@ -4538,6 +4538,20 @@ pub fn action_button_if(
     action_button_keyed(ui, p, icon, label, kind, size, enabled, None)
 }
 
+/// A fixed-width action that keeps its label inside the face and exposes the
+/// complete label on hover. It shares the action style and accessible name.
+pub fn action_button_compact(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: &str,
+    label: &str,
+    kind: ActionKind,
+    size: Vec2,
+    enabled: bool,
+) -> egui::Response {
+    action_button_inner(ui, p, icon, label, kind, size, enabled, None, 0.0, label, true).on_disabled_hover_text(label)
+}
+
 /// One button of an `index_buttons` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexState {
@@ -4672,7 +4686,7 @@ pub fn action_button_keyed(
     enabled: bool,
     key: Option<&crate::keybinds::Binding>,
 ) -> egui::Response {
-    action_button_inner(ui, p, icon, label, kind, size, enabled, key, 0.0, label)
+    action_button_inner(ui, p, icon, label, kind, size, enabled, key, 0.0, label, false)
 }
 
 /// `action_button` of a fixed `size` whose right `trailing` points hold a
@@ -4687,13 +4701,13 @@ pub fn action_button_trailing(
     size: Vec2,
     trailing: f32,
 ) -> egui::Response {
-    action_button_inner(ui, p, icon, label, kind, size, true, None, trailing, label)
+    action_button_inner(ui, p, icon, label, kind, size, true, None, trailing, label, false)
 }
 
 /// Compact flat action with a centred icon. Keep its spoken label and tooltip
 /// when there is no room for a visible caption.
 pub fn action_icon(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, enabled: bool, size: Vec2) -> egui::Response {
-    action_button_inner(ui, p, icon, "", ActionKind::Flat, size, enabled, None, 0.0, label)
+    action_button_inner(ui, p, icon, "", ActionKind::Flat, size, enabled, None, 0.0, label, false)
         .on_hover_text(label)
         .on_disabled_hover_text(label)
 }
@@ -4710,6 +4724,7 @@ fn action_button_inner(
     key: Option<&crate::keybinds::Binding>,
     trailing: f32,
     accessible_name: &str,
+    fit_label: bool,
 ) -> egui::Response {
     const ICON: f32 = KEYED_ICON;
     const GAP: f32 = KEYED_GAP;
@@ -4717,7 +4732,8 @@ fn action_button_inner(
     let font = control_font(ui, 12.5);
     let (lead, mut text_w, caps_w) = keyed_parts(ui, icon, label, key);
     // the room the label has beside the caller's control
-    let room = (trailing > 0.0 && size.x > 0.0).then(|| (size.x - trailing - KEYED_PAD / 2.0 - lead - caps_w).max(0.0));
+    let padding = if fit_label { KEYED_PAD } else { KEYED_PAD / 2.0 };
+    let room = ((fit_label || trailing > 0.0) && size.x > 0.0).then(|| (size.x - trailing - padding - lead - caps_w).max(0.0));
     let elided = room.is_some_and(|room| text_w > room);
     if let Some(room) = room {
         text_w = text_w.min(room);

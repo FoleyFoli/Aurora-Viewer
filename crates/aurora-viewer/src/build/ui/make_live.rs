@@ -68,101 +68,174 @@ fn request_id(world: &World) -> egui::Id {
 
 pub(super) fn controls(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
     let id = request_id(world);
+    let clear_id = id.with("clear");
     let can_publish = tool.can_make_live(world);
     if !can_publish {
         ui.data_mut(|data| data.remove::<Request>(id));
     }
     if world.rlva.has("showinv") || world.rlva_drops_picks() {
+        ui.data_mut(|data| data.remove::<Request>(clear_id));
         return;
     }
-    let valid = tool.draft_context_matches(world) && tool.draft_book.as_ref().is_some_and(|b| !b.write_failed());
-    let totals = tool.draft_book.as_ref().map(|b| b.summary()).unwrap_or_default();
+    let valid = tool.draft_context_matches(world) && tool.draft_book.as_ref().is_some_and(|book| !book.write_failed());
+    let totals = tool.draft_book.as_ref().map(|book| book.summary()).unwrap_or_default();
     let busy = tool.draft_publishing();
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled_ui(valid && totals.local + totals.in_flight > 0, |ui| {
-                widgets::flat_button(ui, p, tr!("arrange-clear-draft"))
-            })
-            .inner
-            .on_hover_text(tr!("arrange-clear-draft-help"))
-            .clicked()
+    ui.horizontal(|ui| {
+        let size = egui::vec2(((ui.available_width() - ui.spacing().item_spacing.x) / 2.).max(1.), 32.);
+        if widgets::action_button_compact(
+            ui,
+            p,
+            "trash-filled",
+            tr!("arrange-clear-draft"),
+            widgets::ActionKind::SoftDanger,
+            size,
+            valid && !busy && totals.local > 0,
+        )
+        .on_hover_text(tr!("scene-clear-draft-help"))
+        .clicked()
         {
-            tool.enter_arrange_select(world);
-            tool.clear_local_placements(world);
-            ui.data_mut(|d| d.remove::<Request>(id));
+            let request = Request::snapshot(tool.draft_book.as_ref().unwrap(), Vec::new());
+            ui.data_mut(|data| {
+                data.remove::<Request>(id);
+                data.insert_temp(clear_id, request);
+            });
         }
         if busy {
-            if widgets::flat_button(ui, p, tr!("arrange-draft-stop")).clicked() {
+            if widgets::action_button_compact(
+                ui,
+                p,
+                "player-stop-filled",
+                tr!("arrange-draft-stop"),
+                widgets::ActionKind::Caution,
+                size,
+                true,
+            )
+            .clicked()
+            {
                 tool.stop_draft_queue();
             }
-        } else if ui
-            .add_enabled_ui(can_publish, |ui| widgets::flat_button(ui, p, tr!("arrange-make-live")))
-            .inner
-            .clicked()
+        } else if widgets::action_button_compact(
+            ui,
+            p,
+            "upload",
+            tr!("arrange-make-live"),
+            widgets::ActionKind::Primary,
+            size,
+            can_publish,
+        )
+        .clicked()
         {
+            ui.data_mut(|data| data.remove::<Request>(clear_id));
             tool.menu_make_live(ui.ctx(), world);
-        }
-        if tool.local_mode {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                super::arrange_source::selection_options(ui, p, tool, world);
-            });
-        } else if totals.local > 0 {
-            ui.weak(tr!("arrange-local-count", count = totals.local));
+            ui.data_mut(|data| data.remove::<bool>(id.with("selected")));
         }
     });
+    clear_confirmation(ui, p, tool, world, clear_id, valid && !busy);
     if !tool.local_mode {
         feedback(ui, p, tool, world);
     }
-    let Some(request) = ui.data(|d| d.get_temp::<Request>(id)) else {
+    let Some(request) = ui.data(|data| data.get_temp::<Request>(id)) else {
         return;
     };
-    let mut answer = None;
+    let mut selected = request.partial() && ui.data(|data| data.get_temp::<bool>(id.with("selected"))).unwrap_or(true);
+    let mut publish = false;
     let mut cancelled = false;
-    let partial = request.partial();
     let modal = widgets::Modal::new(id.with("confirm")).show(ui.ctx(), |ui| {
-        ui.set_max_width(360.);
+        ui.set_max_width(420.);
         ui.strong(tr!("arrange-make-live"));
-        if request.selected_lines > 0 {
+        if request.partial() {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut selected, true, tr!("scene-live-selected", count = request.selected.len()));
+                ui.selectable_value(&mut selected, false, tr!("scene-live-all", count = request.all.len()));
+            });
+        }
+        let ids = if selected { &request.selected } else { &request.all };
+        ui.label(tr!("scene-live-confirm-count", count = ids.len()));
+        if selected && request.selected_lines > 0 {
             ui.label(tr!(
                 "arrange-selection-line-scope",
                 lines = request.selected_lines,
                 objects = request.selected.len()
             ));
         }
-        ui.label(if partial {
-            tr!("arrange-publish-which", selected = request.selected.len(), all = request.all.len())
-        } else {
-            tr!("arrange-publish-confirm", count = request.all.len())
-        });
-        ui.horizontal_wrapped(|ui| {
-            if partial
-                && ui
-                    .button(tr!("arrange-publish-selection", count = request.selected.len()))
-                    .clicked()
-            {
-                answer = Some(true);
+        super::draft_parcels::review(ui, p, tool, world, ids);
+        let ready = tool.draft_parcel_preflight(world, ids);
+        if let Err(reason) = &ready
+            && reason == tr!("scene-parcels-scope-changed")
+        {
+            ui.colored_label(p.warn, reason);
+        }
+        ui.horizontal(|ui| {
+            let confirm = widgets::action_button_compact(
+                ui,
+                p,
+                "upload",
+                tr!("arrange-make-live"),
+                widgets::ActionKind::Primary,
+                egui::vec2(0., 28.),
+                ready.is_ok(),
+            );
+            publish = confirm.clicked();
+            if let Err(reason) = &ready {
+                confirm.on_disabled_hover_text(reason);
             }
-            if ui.button(tr!("arrange-publish-all", count = request.all.len())).clicked() {
-                answer = Some(false);
-            }
-            if ui.button(tr!("common-cancel")).clicked() {
-                cancelled = true;
-            }
+            cancelled = widgets::flat_button(ui, p, tr!("common-cancel")).clicked();
         });
     });
-    if let Some(selected) = answer
-        && tool.can_make_live(world)
-    {
+    ui.data_mut(|data| data.insert_temp(id.with("selected"), selected));
+    if publish && tool.can_make_live(world) {
         let ids = if selected { &request.selected } else { &request.all };
-        if tool.draft_book.as_ref().is_some_and(|book| {
-            ids.iter()
-                .all(|id| book.entry(*id).is_some_and(|entry| entry.status == DraftStatus::Local))
-        }) {
-            tool.publish_local_entries(world, ids);
+        if let Err(reason) = tool.publish_reviewed_local_entries(world, ids) {
+            tool.draft_session.notice = reason;
         }
     }
-    if answer.is_some() || cancelled || modal.should_close() || busy || totals.local == 0 {
-        ui.data_mut(|d| d.remove::<Request>(id));
+    if publish || cancelled || modal.should_close() || busy || totals.local == 0 {
+        ui.data_mut(|data| {
+            data.remove::<Request>(id);
+            data.remove::<bool>(id.with("selected"));
+        });
+    }
+}
+
+fn clear_confirmation(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, id: egui::Id, enabled: bool) {
+    let Some(request) = ui.data(|data| data.get_temp::<Request>(id)) else {
+        return;
+    };
+    let same_scope = enabled
+        && tool.draft_book.as_ref().is_some_and(|book| {
+            let current = Request::snapshot(book, Vec::new());
+            current.all == request.all
+        });
+    if !same_scope {
+        ui.data_mut(|data| data.remove::<Request>(id));
+        return;
+    }
+    let mut clear = false;
+    let mut cancelled = false;
+    let modal = widgets::Modal::new(id.with("confirm")).show(ui.ctx(), |ui| {
+        ui.set_max_width(360.);
+        ui.strong(tr!("arrange-clear-draft"));
+        ui.label(tr!("scene-clear-confirm", count = request.all.len()));
+        ui.weak(tr!("scene-clear-undo"));
+        ui.horizontal(|ui| {
+            clear = widgets::action_button(
+                ui,
+                p,
+                "trash-filled",
+                tr!("arrange-clear-draft"),
+                widgets::ActionKind::Danger,
+                egui::vec2(0., 28.),
+            )
+            .clicked();
+            cancelled = widgets::flat_button(ui, p, tr!("common-cancel")).clicked();
+        });
+    });
+    if clear {
+        tool.enter_arrange_select(world);
+        tool.clear_local_drafts_only(world);
+    }
+    if clear || cancelled || modal.should_close() {
+        ui.data_mut(|data| data.remove::<Request>(id));
     }
 }
 
@@ -170,8 +243,9 @@ pub(super) fn feedback(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     let valid = tool.draft_context_matches(world);
     if !valid || tool.draft_book.as_ref().is_some_and(|b| b.write_failed()) {
         if !tool.draft_session.notice.is_empty() || tool.draft_book.as_ref().is_some_and(|b| b.write_failed()) {
-            ui.colored_label(
-                p.amber,
+            super::status_icon(
+                ui,
+                p,
                 if tool.draft_session.notice.is_empty() {
                     tr!("arrange-draft-write-failed")
                 } else {
@@ -198,7 +272,7 @@ pub(super) fn feedback(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, wor
     let notice = &tool.draft_session.notice;
     let recovery_explains_notice = !busy && totals.in_flight > 0 && notice == tr!("arrange-draft-uncertain");
     if !notice.is_empty() && !recovery_explains_notice {
-        ui.colored_label(p.amber, notice);
+        super::status_icon(ui, p, notice);
     }
 }
 

@@ -448,6 +448,7 @@ impl DraftBook {
         self.record(Event::ClearLocal)
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_draft(&mut self, completing: Vec<Uuid>) -> io::Result<()> {
         if self.summary.in_flight == 0 {
             return self.clear_local();

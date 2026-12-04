@@ -828,7 +828,12 @@ impl ParcelBudget {
         {
             return None;
         }
-        self.sequence = self.sequence.checked_add(1).unwrap_or(PLACER_PARCEL_SEQ).max(PLACER_PARCEL_SEQ);
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .filter(|next| *next < super::draft_parcels::FIRST_SEQUENCE)
+            .unwrap_or(PLACER_PARCEL_SEQ)
+            .max(PLACER_PARCEL_SEQ);
         self.last_send = Some(now);
         self.requested = Some((self.sequence, cell, now));
         let (x, y) = (cell.x as f32 * 4., cell.y as f32 * 4.);
@@ -963,18 +968,17 @@ impl ParcelBudget {
         self.display_report().map(|r| (r.info.sim_total_prims, r.info.sim_max_prims))
     }
 
-    pub(super) fn display_revision(&self) -> Option<Instant> {
-        self.display_report().map(|report| report.at)
-    }
-
-    pub(super) fn display_covers(&self, world: &World, position: Vec3) -> bool {
-        self.display_report()
-            .zip(Cell::at(world, position))
-            .is_some_and(|(report, cell)| report.covers(cell))
-    }
-
     pub(super) fn display_parcel(&self) -> Option<(i32, (RegionHandle, Uuid, i32))> {
         self.display_report().map(|r| (r.info.local_id, r.pool()))
+    }
+
+    /// A reservation is a minimum observed usage, never another charge to add
+    /// to a simulator total that may already contain the same objects.
+    pub(in crate::build) fn reserved_usage(&self, pool: (RegionHandle, Uuid, i32), observed: i32, sampled: Instant) -> i32 {
+        self.floors
+            .get(&pool)
+            .filter(|(_, until)| sampled < *until)
+            .map_or(observed, |(minimum, _)| observed.max(*minimum))
     }
 
     /// A pure move of an object already on this parcel uses its existing

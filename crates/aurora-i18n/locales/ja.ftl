@@ -17351,3 +17351,65 @@ arrange-line-match-previous-help = 接続した区間の長さに合わせます
 arrange-line-length-match = { $length } m · 前の区間と同じ
 arrange-line-length-step-hit = { $length } m
 arrange-line-combined-guides = { $angle } · { $length }
+
+# Scene Builder viewport previews and construction distances.
+arrange-preview-none = オブジェクトを選択
+arrange-preview-show = アセットのプレビューを表示
+arrange-preview-pin = プレビューを表示したままにする
+arrange-preview-unpin = プレビューを閉じる
+arrange-line-control-distance = { $from }–{ $to }：{ $length } m
+
+# Scene Builder automatic picking and parcel review.
+scene-pick-looking = 持ち物から一致するアイテムを検索中…
+scene-pick-no-match = 持ち物に一致するアイテムがありません
+scene-pick-unusable = 一致するアイテムは配置できません
+scene-pick-unidentified = オブジェクトを識別できませんでした
+scene-pick-loading = 持ち物を読み込み中です。再試行してください
+scene-pick-best-match = 最も近いアイテムを選択しました
+scene-parcels-footer = 土地負荷 +{ $amount } · 区画 { $count }
+scene-parcels-title = 下書きの土地負荷
+scene-parcels-scope-changed = 下書きが変更されました。配置内容を再確認してください。
+scene-parcels-outside-region = 現在のリージョン外にあるオブジェクトがあります。
+scene-parcels-checking = 配置先の区画を確認中…
+scene-parcels-denied = { $parcel } での建築権限がありません。
+scene-parcels-over = 所有者別の容量を { $amount } LI 超過しています。
+scene-parcels-unnamed = 区画 { $number }
+scene-parcels-unknown = { $count } 個の土地負荷が未確認のため、容量に収まるか確認できません。
+scene-parcels-pool = 所有者別の容量 { $number } · 区画 { $count }
+scene-parcels-capacity = { $amount } / { $maximum } LI
+scene-parcels-pool-current = 現在 { $current } · 下書き +{ $addition }
+scene-parcels-pool-help = このリージョン内で同じ所有者に属する土地全体の予測値です。確保済みの容量と確認対象の下書きを含みます。未確認の土地負荷は ? で表示されます。
+scene-parcels-reserved = 更新待ちの確保済み容量：{ $amount } LI
+scene-parcels-parcel = 区画
+scene-parcels-current = 現在
+scene-parcels-addition = 下書き
+scene-parcels-projected = 配置後 / 配分
+scene-parcels-share-help = 区画の予測土地負荷 / 面積に応じた配分。このリージョン内で同じ所有者に属する区画は、上記の所有者別容量を共有します。
+scene-parcels-return = { $parcel } では { $minutes } 分後に返却される場合があります。
+
+# Scene Builder compact controls and confirmations.
+scene-advanced-assets = アセット
+scene-advanced-selection = 選択
+scene-brush-samples-short = 1回の数
+scene-clear-confirm = 下書きのオブジェクト { $count } 個を消去しますか？
+scene-clear-undo = 「元に戻す」で下書きを復元できます。
+scene-draft-count = 下書き：{ $count } 個
+scene-hide-hidden = 非表示の行を隠す
+scene-line-complex-short = 複合
+scene-live-all = 下書き全体（{ $count }）
+scene-live-confirm-count = オブジェクト { $count } 個をリージョンに配置しますか？
+scene-live-selected = 選択中（{ $count }）
+scene-random-range = 範囲
+scene-random-short = ランダム
+scene-review-count = 配置を確認（{ $count }）
+scene-snap-angle = 角度スナップ
+scene-snap-length = 長さスナップ
+scene-snap-length-value = 長さの間隔：{ $step } m
+scene-snap-paths = 線にスナップ
+scene-snap-previous = 前の長さにスナップ
+scene-subfolders-short = サブフォルダー
+
+scene-parcels-select = { $parcel } の下書きオブジェクト { $count } 個を選択します。
+scene-clear-draft-help = 下書きのオブジェクトを消去します。「元に戻す」で復元できます。復旧情報は保持されます。
+
+scene-parcels-unconfirmed = 以前の配置が { $count } 件未確認のため、容量は暫定値です。

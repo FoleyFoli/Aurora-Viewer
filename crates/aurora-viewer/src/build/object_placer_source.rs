@@ -212,6 +212,7 @@ pub(crate) fn import_candidate(inv: &Inventory, id: Uuid) -> bool {
 pub(crate) struct PlacerSources {
     pub(crate) browser: super::arrange_browser::BrowserPrefs,
     pub(crate) sample: super::arrange_sampler::Sampler,
+    pub(in crate::build) sample_feedback: Option<(bool, &'static str, Instant)>,
     pub(crate) manual_revision: u64,
     pub(crate) explicit_revision: u64,
     pub(super) summary_root: Option<Uuid>,
@@ -316,11 +317,13 @@ impl PlacerSources {
     /// Preserve the currently browsed pack alias if it already contains the sampled original.
     /// A local inventory source never implicitly creates or edits a pack.
     pub(crate) fn select_sample(&mut self, inv: &Inventory, item: Uuid) {
+        self.random = false;
         let row = self.sample_row(inv, item);
         self.select(inv, row);
     }
 
     pub(crate) fn select_inline_sample(&mut self, inv: &Inventory, item: Uuid) {
+        self.random = false;
         let row = self.sample_row(inv, item);
         self.select_inline(inv, row);
     }
@@ -329,12 +332,47 @@ impl PlacerSources {
         self.display_row(inv)
             .filter(|row| object(inv, *row) == Some(item))
             .or_else(|| self.offered_rows.get(&item).copied().filter(|row| object(inv, *row) == Some(item)))
+            .or_else(|| {
+                inv.items
+                    .values()
+                    .filter(|row| (row.id == item || row.asset_type == 24 && row.asset_id == item) && in_packs(inv, row.parent))
+                    .filter_map(|row| (object(inv, row.id) == Some(item)).then_some(row.id))
+                    .min()
+            })
             .unwrap_or(item)
+    }
+
+    /// Prefer verified appearances, then the active pool and other curated
+    /// packs. Creation time is a deterministic tie-breaker, not provenance.
+    pub(in crate::build) fn rank_sample_candidates(&self, inv: &Inventory, ids: &mut [Uuid], verified: &HashSet<Uuid>) {
+        let wanted: HashSet<_> = ids.iter().copied().collect();
+        let packed: HashSet<_> = inv
+            .items
+            .values()
+            .filter(|row| wanted.contains(&row.id) || row.asset_type == 24 && wanted.contains(&row.asset_id))
+            .filter(|row| in_packs(inv, row.parent))
+            .filter_map(|row| object(inv, row.id))
+            .collect();
+        ids.sort_by_key(|id| {
+            let scope = if self.eligible_originals.contains(id) {
+                0
+            } else if packed.contains(id) {
+                1
+            } else {
+                2
+            };
+            let created = inv
+                .items
+                .get(id)
+                .map_or(i64::MAX, |row| if row.created_at > 0 { row.created_at } else { i64::MAX });
+            (!verified.contains(id), scope, created, *id)
+        });
     }
 
     /// Restore the originating pack and focus the picked member within it.
     /// Missing pack links fall back to the original eligible inventory item.
     pub(super) fn restore_line_offer(&mut self, inv: &Inventory, row: Uuid, item: Uuid, inline_source: bool) {
+        let random = self.random;
         let row = if selectable_folder(inv, row) || object(inv, row).is_some() {
             row
         } else {
@@ -349,6 +387,7 @@ impl PlacerSources {
         } else {
             self.select(inv, row);
         }
+        self.random = random;
         if object(inv, item) == Some(item) {
             self.offered = Some(item);
             self.explicit_offer = true;
@@ -462,6 +501,9 @@ impl PlacerSources {
     /// Choosing an object pins that object. Choosing a folder uses its eligible descendants
     /// according to the active nested-folder and LI rules, also for ordinary inventory folders.
     pub(crate) fn select_inline(&mut self, inv: &Inventory, id: Uuid) {
+        if object(inv, id).is_some() {
+            self.random = false;
+        }
         if self.inline_rows.is_empty() && self.inline_source && self.selected == Some(id) && self.picker.is_none() {
             // Reselecting a failed preview retries the sample without changing a random line’s recipe.
             self.manual_revision = self.manual_revision.wrapping_add(1);
@@ -630,6 +672,10 @@ impl PlacerSources {
             self.manual_revision = self.manual_revision.wrapping_add(1);
             self.explicit_revision = self.manual_revision;
             self.sample = Default::default();
+            self.sample_feedback = None;
+            if !folder {
+                self.random = false;
+            }
         }
         self.range_anchor = Some(id);
         let was_multi = !self.inline_rows.is_empty();
@@ -1472,7 +1518,7 @@ pub(crate) mod tests {
         s.apply_filter(s.candidates.clone());
         assert_eq!(s.candidates, [id(10)]);
         assert_eq!(s.next_asset(&inv, true), None);
-        assert!(s.random);
+        assert!(!s.random, "an explicit object replaces the random pool");
         let mut restored = PlacerSources {
             random: true,
             ..Default::default()
@@ -1481,6 +1527,33 @@ pub(crate) mod tests {
         restored.refresh(&mut inv);
         assert_eq!((restored.selected, restored.candidates), (Some(id(20)), vec![id(10)]));
         assert!(restored.random);
+    }
+
+    #[test]
+    fn eyedropper_ranks_appearance_before_pack_then_earliest_inventory_time() {
+        let mut inv = inventory();
+        let mut source = PlacerSources::default();
+        source.select_inline(&inv, id(5));
+        source.refresh(&mut inv);
+        for (item, created) in [(10, 200), (11, 300), (12, 100)] {
+            inv.items.get_mut(&id(item)).unwrap().created_at = created;
+        }
+        let mut candidates = [id(12), id(10), id(11)];
+        source.rank_sample_candidates(&inv, &mut candidates, &HashSet::new());
+        assert_eq!(
+            candidates,
+            [id(11), id(10), id(12)],
+            "current pack, other packs, ordinary inventory"
+        );
+        source.rank_sample_candidates(&inv, &mut candidates, &HashSet::from([id(12)]));
+        assert_eq!(candidates, [id(12), id(11), id(10)], "a verified variant beats pack preference");
+        source.eligible_originals.clear();
+        source.rank_sample_candidates(&inv, &mut candidates, &HashSet::new());
+        assert_eq!(candidates, [id(10), id(11), id(12)], "date breaks otherwise equal pack matches");
+        source.random = true;
+        source.select_inline_sample(&inv, id(10));
+        assert!(!source.random);
+        assert_eq!(source.selected, Some(id(20)), "focus a curated alias of the chosen original");
     }
 
     #[test]

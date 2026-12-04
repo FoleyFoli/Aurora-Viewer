@@ -1,0 +1,89 @@
+name: Scene Builder
+
+# The experimental branch is not covered by the main-only push workflow.
+# Validate it and produce a Dev package without signing or publishing a release.
+on:
+  push:
+    branches: [feature/arrange]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scene-builder-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Format, clippy, and workspace tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup component add rustfmt clippy
+      # Read main's test cache; feature branches never save over it.
+      - uses: ./.github/actions/rust-cache
+        with:
+          name: tests
+      - name: PowerShell scripts parse
+        shell: powershell
+        run: ./scripts/check-scripts.ps1
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --profile ci --workspace --all-targets --locked -- -D warnings
+      - name: Full workspace tests
+        run: cargo test --profile ci --workspace --locked
+
+  windows-package:
+    name: Windows x64 Dev package
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+      # The kit checks its pinned source version, x64 PE/stack reserve,
+      # packaged --version, and Windows numeric versions before succeeding.
+      - name: Build and verify the Dev package
+        shell: powershell
+        run: ./tools/arrange-windows/Build.ps1 -WorkRoot "$env:RUNNER_TEMP\sb"
+      - name: Record the package identity
+        id: package
+        shell: pwsh
+        run: |
+          $tag = (Get-Content -LiteralPath ARRANGE_VERSION -Raw).Trim()
+          if ($tag -notmatch '\.scene-builder\.(?<build>[0-9]+)$') { throw "Not a Scene Builder version: $tag" }
+          $build = $Matches.build
+          $folder = "tools/arrange-windows/Viewer-$build"
+          $exe = Join-Path $folder 'aurora-viewer.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing verified package: $exe" }
+          @("Version: $tag", "Commit: $env:GITHUB_SHA", 'Profile: Dev', "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID") |
+            Set-Content -LiteralPath (Join-Path $folder 'BUILD-INFO.txt') -Encoding utf8NoBOM
+          "path=$folder" >> $env:GITHUB_OUTPUT
+          "name=Aurora-Scene-Builder-$build-Windows-x64-Dev-$env:GITHUB_SHA" >> $env:GITHUB_OUTPUT
+      # No always(): a failed build or version check must never upload a
+      # partial directory as a usable viewer. Tests report in their own job.
+      - name: Windows Dev artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14

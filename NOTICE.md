@@ -45,6 +45,13 @@ its authors:
 - Second Life viewer — <https://github.com/secondlife/viewer>
 - Firestorm — <https://github.com/FirestormViewer/phoenix-firestorm>
 
+Scene Builder's parcel projections in
+`crates/aurora-viewer/src/build/draft_parcels.rs` follow
+`LLPanelLandObjects::refresh` in Firestorm's `indra/newview/llfloaterland.cpp`
+(Copyright © 2010 Linden Research, Inc.; originally LGPL 2.1 only), with the
+Firestorm modifications credited in that module. The fork presents these
+standard parcel and owner-pool readings alongside its local draft estimates.
+
 The Second Life message template (`crates/aurora-msg/message_template.msg`) and
 the avatar definition files (`crates/aurora-viewer/assets/character/`) come from
 the Second Life viewer sources (originally LGPL 2.1).

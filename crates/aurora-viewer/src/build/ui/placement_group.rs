@@ -25,12 +25,14 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
             ui.set_max_width(width);
             let can_scale = tool.group_scale_available(world, std::time::Instant::now());
             let count = tool.placement_group.count();
-            ui.weak(if tool.placement_group.active() {
-                tr!("placer-group-selection-hint")
-            } else {
-                tool.arrange_cursor_hint()
-            });
-            widgets::divider(ui, p);
+            if !tool.local_mode {
+                ui.weak(if tool.placement_group.active() {
+                    tr!("placer-group-selection-hint")
+                } else {
+                    tool.arrange_cursor_hint()
+                });
+                widgets::divider(ui, p);
+            }
             if surface_options(ui, p, tool) && count > 0 && tool.begin_group_panel_edit(world) {
                 tool.placement_group.align();
             }
@@ -111,10 +113,14 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
                 }
             });
             if let Some(issue) = tool.placement_group.issue {
-                ui.colored_label(p.amber, issue.message());
-            } else if carrying {
+                if tool.local_mode {
+                    super::status_icon(ui, p, issue.message());
+                } else {
+                    ui.colored_label(p.amber, issue.message());
+                }
+            } else if carrying && !tool.local_mode {
                 ui.weak(tr!("placer-group-carry-hint"));
-            } else if active {
+            } else if active && !tool.local_mode {
                 ui.weak(tr!("placer-group-apply-hint"));
             }
         });
@@ -124,16 +130,18 @@ pub(super) fn surface_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTo
     let mut surface = tool.placement_group_input.surface;
     ui.horizontal_wrapped(|ui| {
         widgets::radio_value(ui, p, &mut surface, None, tr!("placer-group-free"));
-        widgets::radio_value(ui, p, &mut surface, Some(SurfaceMode::Scene), tr!("placer-scene"));
+        let scene_mode = if surface == Some(SurfaceMode::Stable) || surface.is_none() && tool.object_placer.mode == SurfaceMode::Stable {
+            SurfaceMode::Stable
+        } else {
+            SurfaceMode::Scene
+        };
+        widgets::radio_value(ui, p, &mut surface, Some(scene_mode), tr!("placer-scene"));
         widgets::radio_value(ui, p, &mut surface, Some(SurfaceMode::Terrain), tr!("placer-terrain"));
     });
     let mut follow = tool.placement_group_input.follow_slope;
-    ui.add_enabled_ui(surface.is_some(), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            widgets::radio_value(ui, p, &mut follow, false, tr!("placer-upright"));
-            widgets::radio_value(ui, p, &mut follow, true, tr!("placer-slope"));
-        });
-    });
+    if super::alignment(ui, p, &mut follow) {
+        surface.get_or_insert(tool.object_placer.mode);
+    }
     if surface != tool.placement_group_input.surface || follow != tool.placement_group_input.follow_slope {
         tool.placement_group_input.surface = surface;
         tool.placement_group_input.follow_slope = follow;
@@ -243,5 +251,63 @@ impl GroupIssue {
             GroupIssue::Scale => tr!("placer-group-scale-help"),
             GroupIssue::Region => tr!("placer-group-region-issue"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_builder_upright_enables_a_free_selection_surface_without_changing_its_orientation_preference() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::Theme::default().palette();
+        let mut tool = BuildTool::default();
+        tool.placement_group_input.surface = None;
+        tool.placement_group_input.follow_slope = false;
+        tool.object_placer.mode = SurfaceMode::Stable;
+        let mut frame = |events| {
+            let mut changed = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(320.);
+                    changed = surface_options(ui, &palette, &mut tool);
+                },
+            );
+            let upright = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == tr!("placer-upright") => Some(text.pos + text.galley.size() * 0.5),
+                    _ => None,
+                })
+                .unwrap();
+            output.textures_delta.clear();
+            (
+                changed,
+                tool.placement_group_input.surface,
+                tool.placement_group_input.follow_slope,
+                upright,
+            )
+        };
+        let (_, surface, follow, point) = frame(Vec::new());
+        assert_eq!(surface, None);
+        assert!(!follow);
+        frame(vec![egui::Event::PointerMoved(point)]);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![click(true)]);
+        let (changed, surface, follow, _) = frame(vec![click(false)]);
+        assert!(changed);
+        assert_eq!(surface, Some(SurfaceMode::Stable));
+        assert!(!follow);
     }
 }

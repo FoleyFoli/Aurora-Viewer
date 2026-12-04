@@ -2642,13 +2642,6 @@ impl TextureStreamer {
         self.entries.get(id).is_some_and(Entry::unavailable)
     }
 
-    /// The asset service reported this texture missing or inaccessible.
-    /// Transient errors also make a texture unavailable after several failures,
-    /// but do not authorize using the missing-image display for a preview yet.
-    pub(super) fn is_server_missing(&self, id: &Uuid) -> bool {
-        self.entries.get(id).is_some_and(|e| e.gone)
-    }
-
     /// A face with this texture shows what it will show for now: loaded,
     /// not coming (`is_unavailable`), or drawn without a download (the
     /// blank, the flat grey of IMG_DEFAULT and the built-in transparent
@@ -2658,9 +2651,9 @@ impl TextureStreamer {
         reserved_slot(id).is_some() || self.local_slots.contains_key(id) || self.is_loaded(id) || self.is_unavailable(id)
     }
 
-    /// Scene Builder freezes the sampled appearance after this check. The
-    /// general streamer's "decoded" also covers a refused first upload or an
-    /// exhausted slot table, either of which can still display placeholder pixels.
+    /// Whether Scene Builder can stop boosting the first base pixels. This is
+    /// not a preview-readiness gate: refused uploads and exhausted slot tables
+    /// keep using placeholders while geometry remains available for placement.
     pub(super) fn arrange_base_ready(&self, id: &Uuid) -> bool {
         reserved_slot(id).is_some()
             || self.local_slots.contains_key(id)
@@ -2686,9 +2679,11 @@ impl TextureStreamer {
     pub(super) fn arrange_map_slot(&self, id: &Uuid, channel: usize) -> u32 {
         reserved_slot(id)
             .or_else(|| self.local_slots.get(id).copied())
-            .or_else(|| self.slot_of(id))
+            .or_else(|| self.slot_of(id).filter(|slot| *slot != NO_SLOT))
             .unwrap_or(if channel == 1 {
                 aurora_render::textures::FLAT_NORMAL
+            } else if channel == 0 {
+                aurora_render::textures::PLACEHOLDER
             } else {
                 aurora_render::textures::WHITE
             })
@@ -4893,6 +4888,8 @@ mod tests {
         );
         assert!(streamer.is_settled(&id));
         assert!(!streamer.arrange_base_ready(&id));
+        assert_eq!(streamer.arrange_map_slot(&id, 0), aurora_render::textures::PLACEHOLDER);
+        assert_eq!(streamer.arrange_map_slot(&id, 1), aurora_render::textures::FLAT_NORMAL);
         // Getting a slot does not install the first pixels.
         streamer.entries.get_mut(&id).unwrap().slot = 9;
         assert!(!streamer.arrange_base_ready(&id));

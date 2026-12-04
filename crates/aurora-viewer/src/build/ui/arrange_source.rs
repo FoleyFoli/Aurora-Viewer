@@ -1,12 +1,10 @@
-//! Shared Direct toolbar and inventory-only source confirmation.
+//! Shared source controls and placement preferences.
 use super::{BuildTool, Palette, World, single_line, widgets};
-use crate::build::arrange_sampler::{Sampler, search_inventory};
-use crate::ui::inventory::inventory_path;
 use aurora_i18n::tr;
 
 /// These controls run in a right-to-left row, with the eyedropper at its right.
 pub(super) fn sample_buttons(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World, highlights: &mut bool) {
-    const SIDE: f32 = 32.;
+    const SIDE: f32 = 24.;
     let sampling = tool.arrange_sample_busy();
     let can_pick = !world.rlva.has("showinv") && !world.rlva_drops_picks();
     if ui
@@ -64,12 +62,8 @@ pub(super) fn toolbar(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, worl
             ui.strong(state);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let size = egui::vec2(25., 23.);
             selection_options(ui, p, tool, world);
             sample_buttons(ui, p, tool, world, highlights);
-            if widgets::action_icon(ui, p, "search", tr!("arrange-search"), permitted && !sampling, size).clicked() {
-                tool.arrange_inventory_search(world);
-            }
         });
     });
     let source_name = if permitted {
@@ -118,21 +112,21 @@ pub(super) fn selection_info(ui: &mut egui::Ui, tool: &mut BuildTool, world: &Wo
 }
 
 pub(super) fn selection_options(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &World) {
-    let button = widgets::action_icon(
+    let width = widgets::action_button_fit(ui, "adjustments-horizontal-filled", tr!("common-advanced")).min(ui.available_width());
+    let button = widgets::action_button_compact(
         ui,
         p,
         "adjustments-horizontal-filled",
-        tr!("scene-advanced-settings"),
+        tr!("common-advanced"),
+        widgets::ActionKind::Flat,
+        egui::vec2(width, 24.),
         true,
-        egui::vec2(25., 22.),
-    );
+    )
+    .on_hover_text(tr!("scene-advanced-settings"));
     egui::Popup::menu(&button).show(|ui| {
-        ui.strong(tr!("scene-advanced-settings"));
-        ui.add_enabled_ui(tool.object_placer.max_li.is_none(), |ui| {
-            widgets::checkbox(ui, p, &mut tool.object_placer.allow_unmeasured, tr!("placer-allow-unknown"))
-        })
-        .inner
-        .on_hover_text(tr!("placer-allow-tip"));
+        ui.set_min_width(220.);
+        ui.strong(tr!("arrange-placement"));
+        stable_ground(ui, p, tool);
         ui.horizontal(|ui| {
             let label = ui.label(tr!("scene-max-slope"));
             if ui
@@ -145,9 +139,18 @@ pub(super) fn selection_options(ui: &mut egui::Ui, p: &Palette, tool: &mut Build
                 .labelled_by(label.id)
                 .changed()
             {
-                tool.mark_line_dirty();
+                tool.line_setting_changed();
             }
         });
+        widgets::divider(ui, p);
+        ui.strong(tr!("scene-advanced-assets"));
+        ui.add_enabled_ui(tool.object_placer.max_li.is_none(), |ui| {
+            widgets::checkbox(ui, p, &mut tool.object_placer.allow_unmeasured, tr!("placer-allow-unknown"))
+        })
+        .inner
+        .on_hover_text(tr!("placer-allow-tip"));
+        widgets::divider(ui, p);
+        ui.strong(tr!("scene-advanced-selection"));
         let mut shared = tool.placement_group.shared;
         if widgets::checkbox(ui, p, &mut shared, tr!("placer-group-shared"))
             .on_hover_text(tr!("placer-group-ownership"))
@@ -158,80 +161,41 @@ pub(super) fn selection_options(ui: &mut egui::Ui, p: &Palette, tool: &mut Build
     });
 }
 
-pub(super) fn chooser(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut World) -> bool {
-    let source = &mut tool.object_placer.sources.sample;
-    let mut confirm = None;
-    let mut search = false;
-    let mut cancel = false;
-    match source {
-        Sampler::Idle => return false,
-        Sampler::Armed(_) => {
-            ui.label(tr!("arrange-click-sample"));
+fn stable_ground(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
+    use crate::build::placer_surface::SurfaceMode;
+    let mode = if tool.arrange_selecting() {
+        tool.placement_group_input.surface.unwrap_or(tool.object_placer.mode)
+    } else {
+        tool.arrange_line
+            .as_ref()
+            .and_then(|line| line.surface)
+            .unwrap_or(tool.object_placer.mode)
+    };
+    let mut stable = if tool.brush_enabled() {
+        tool.arrange_brush.stable_ground
+    } else if mode == SurfaceMode::Terrain {
+        tool.object_placer.stable_terrain
+    } else {
+        mode == SurfaceMode::Stable
+    };
+    if widgets::checkbox(ui, p, &mut stable, tr!("arrange-stable-ground")).changed() {
+        // One placement preference, applied to each tool's existing surface model.
+        let scene_mode = if stable { SurfaceMode::Stable } else { SurfaceMode::Scene };
+        if tool.object_placer.mode.scene() {
+            tool.object_placer.mode = scene_mode;
         }
-        Sampler::Waiting { .. } => {
-            ui.label(tr!("arrange-lookup"));
+        tool.object_placer.stable_terrain = stable;
+        tool.arrange_brush.stable_ground = stable;
+        if let Some(line) = tool.arrange_line.as_mut()
+            && line.surface.is_some_and(SurfaceMode::scene)
+        {
+            line.surface = Some(scene_mode);
         }
-        Sampler::Choose {
-            matches, query, revision, ..
-        } => {
-            if let Some(q) = query {
-                ui.add(
-                    egui::TextEdit::singleline(q)
-                        .hint_text(tr!("arrange-search-name"))
-                        .desired_width(f32::INFINITY),
-                );
-                let key = (q.clone(), world.inventory.generation);
-                if revision.as_ref() != Some(&key) {
-                    if !q.trim().is_empty() {
-                        let root = world.inventory.root;
-                        crate::world::inventory::actions::request_tree(&mut world.inventory, root);
-                    }
-                    *matches = search_inventory(world, q);
-                    *revision = Some(key);
-                }
-            } else {
-                ui.label(if matches.is_empty() {
-                    tr!("arrange-no-match")
-                } else {
-                    tr!("arrange-pick-match")
-                });
-                if ui.button(tr!("arrange-search")).clicked() {
-                    search = true;
-                }
-            }
-            let height = ui.text_style_height(&egui::TextStyle::Body) + 7.;
-            egui::ScrollArea::vertical()
-                .id_salt("arrange-inventory-matches")
-                .max_height((ui.available_height() - 37.).max(24.))
-                .show_rows(ui, height, matches.len(), |ui, range| {
-                    for index in range {
-                        let id = matches[index];
-                        if let Some(item) = world.inventory.items.get(&id) {
-                            let path = inventory_path(&world.inventory, item.parent);
-                            let label = format!("{}  ·  {}", item.name, path);
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new(label.as_str())).truncate())
-                                .on_hover_text(label)
-                                .clicked()
-                            {
-                                confirm = Some(id);
-                            }
-                        }
-                    }
-                });
+        if tool.placement_group_input.surface.is_some_and(SurfaceMode::scene) {
+            tool.placement_group_input.surface = Some(scene_mode);
         }
+        tool.line_setting_changed();
     }
-    if widgets::action_button(ui, p, "x", tr!("common-cancel"), widgets::ActionKind::Flat, egui::vec2(0., 25.)).clicked() {
-        cancel = true;
-    }
-    if cancel {
-        tool.arrange_sample_cancel();
-    } else if search {
-        tool.arrange_inventory_search(world);
-    } else if let Some(id) = confirm {
-        tool.use_sample(world, id);
-    }
-    true
 }
 
 #[cfg(test)]
@@ -264,7 +228,7 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Rect(r) if r.rect.size() == egui::Vec2::splat(32.) => Some(r.rect),
+                    egui::Shape::Rect(r) if r.rect.size() == egui::Vec2::splat(24.) => Some(r.rect),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -274,7 +238,7 @@ mod tests {
         };
         let (buttons, _, _) = frame(vec![]);
         let [eye, picker] = buttons.as_slice() else {
-            panic!("expected two 32-point controls")
+            panic!("expected two 24-point controls")
         };
         assert!(eye.right() <= picker.left());
         assert_eq!(eye.center().y, picker.center().y);

@@ -5,7 +5,7 @@ use crate::ui::widgets;
 use std::ops::RangeInclusive;
 
 #[derive(Clone, Copy)]
-pub(super) enum Unit {
+pub(in crate::build::ui) enum Unit {
     Metres,
     Degrees,
     Percent,
@@ -79,12 +79,12 @@ pub(super) fn field(ui: &mut egui::Ui, before: f64, unit: Unit, range: RangeIncl
     field_sized(ui, width(ui), before, unit, range, Caption::Label(label))
 }
 
-pub(super) enum Caption<'a> {
+pub(in crate::build::ui) enum Caption<'a> {
     Label(egui::Id),
     Name(&'a str),
 }
 
-pub(super) fn field_sized(
+pub(in crate::build::ui) fn field_sized(
     ui: &mut egui::Ui,
     width: f32,
     before: f64,

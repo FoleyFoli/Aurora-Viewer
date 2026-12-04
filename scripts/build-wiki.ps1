@@ -34,6 +34,8 @@ $pages = @(
     @{ Section = 'For testers'; Page = 'Installing-on-macOS'; Title = 'Installing on macOS'; Source = 'docs/MACOS.md' }
     @{ Section = 'For testers'; Page = 'Updates'; Title = 'Updates'; Source = 'docs/UPDATES.md' }
     @{ Section = 'For testers'; Page = 'Asset-Placement'; Title = 'Asset Placement'; Source = 'docs/OBJECT_PLACER_CLIENT.md' }
+    @{ Section = 'For testers'; Page = 'Scene-Builder-35'; Title = 'Scene Builder 35'; Source = 'docs/SCENE_BUILDER_35.md' }
+    @{ Section = 'For testers'; Page = 'Scene-Builder-controls'; Title = 'Scene Builder controls'; Source = 'docs/ARRANGE_INTERACTIONS.md' }
     @{ Section = 'For testers'; Page = 'Asset-imports'; Title = 'Asset imports'; Source = 'docs/IMPORTS.md' }
     @{ Section = 'For testers'; Page = 'Blender-Live'; Title = 'LiveMesh'; Source = 'docs/BLENDER_LIVE.md' }
     @{ Section = 'For testers'; Page = 'IK-Edit'; Title = 'IK Edit'; Source = 'docs/IK_EDIT.md' }

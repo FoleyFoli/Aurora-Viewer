@@ -17568,3 +17568,65 @@ arrange-line-match-previous-help = Reprend la longueur du segment raccordé, mes
 arrange-line-length-match = { $length } m · Longueur précédente
 arrange-line-length-step-hit = { $length } m
 arrange-line-combined-guides = { $angle } · { $length }
+
+# Scene Builder viewport previews and construction distances.
+arrange-preview-none = Choisir un objet
+arrange-preview-show = Afficher l’aperçu de l’objet
+arrange-preview-pin = Garder l’aperçu ouvert
+arrange-preview-unpin = Fermer l’aperçu
+arrange-line-control-distance = { $from }–{ $to } : { $length } m
+
+# Scene Builder automatic picking and parcel review.
+scene-pick-looking = Recherche dans l’inventaire…
+scene-pick-no-match = Aucune correspondance dans l’inventaire
+scene-pick-unusable = L’objet trouvé ne peut pas être placé
+scene-pick-unidentified = Impossible d’identifier l’objet
+scene-pick-loading = Chargement de l’inventaire — réessayez
+scene-pick-best-match = Meilleure correspondance sélectionnée
+scene-parcels-footer = Impact +{ $amount } · Parcelles { $count }
+scene-parcels-title = Impact du brouillon
+scene-parcels-scope-changed = Le brouillon a changé. Vérifiez à nouveau la mise en place.
+scene-parcels-outside-region = Certains objets sont hors de la région active.
+scene-parcels-checking = Vérification des parcelles de destination…
+scene-parcels-denied = Construction non autorisée sur { $parcel }.
+scene-parcels-over = Capacité commune dépassée de { $amount } LI.
+scene-parcels-unnamed = Parcelle { $number }
+scene-parcels-unknown = Impact inconnu pour { $count } objets ; capacité non confirmée.
+scene-parcels-pool = Capacité commune { $number } · Parcelles { $count }
+scene-parcels-capacity = { $amount } / { $maximum } LI
+scene-parcels-pool-current = Actuel { $current } · Brouillon +{ $addition }
+scene-parcels-pool-help = Total prévu sur tous les terrains de ce propriétaire dans cette région. Inclut les réservations engagées et le brouillon examiné ; les impacts inconnus sont indiqués par ?.
+scene-parcels-reserved = Capacité engagée en attente de mise à jour : { $amount } LI
+scene-parcels-parcel = Parcelle
+scene-parcels-current = Actuel
+scene-parcels-addition = Ajout
+scene-parcels-projected = Après / part
+scene-parcels-share-help = Impact prévu sur la parcelle / part proportionnelle. Les parcelles d'un même propriétaire dans cette région partagent la capacité commune ci-dessus.
+scene-parcels-return = Retour possible après { $minutes } min sur { $parcel }.
+
+# Scene Builder compact controls and confirmations.
+scene-advanced-assets = Ressources
+scene-advanced-selection = Sélection
+scene-brush-samples-short = Échant./touche
+scene-clear-confirm = Effacer les { $count } objets du brouillon ?
+scene-clear-undo = Annuler rétablit le brouillon.
+scene-draft-count = Objets du brouillon : { $count }
+scene-hide-hidden = Masquer les lignes cachées
+scene-line-complex-short = Complexe
+scene-live-all = Tout le brouillon ({ $count })
+scene-live-confirm-count = Placer { $count } objets dans la région ?
+scene-live-selected = Sélection ({ $count })
+scene-random-range = Plage
+scene-random-short = Aléatoire
+scene-review-count = Vérifier les placements ({ $count })
+scene-snap-angle = Accrocher l’angle
+scene-snap-length = Accrocher la longueur
+scene-snap-length-value = Pas de longueur : { $step } m
+scene-snap-paths = Accrocher aux lignes
+scene-snap-previous = Accrocher au précédent
+scene-subfolders-short = Sous-dossiers
+
+scene-parcels-select = Sélectionner { $count } objets du brouillon sur { $parcel }.
+scene-clear-draft-help = Efface les objets du brouillon. Annuler les rétablit. Les données de récupération sont conservées.
+
+scene-parcels-unconfirmed = Placements antérieurs non confirmés : { $count }. Capacité provisoire.

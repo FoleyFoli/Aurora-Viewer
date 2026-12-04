@@ -145,6 +145,7 @@ const OUTLINE: &[(&str, &[u8])] = svg_list!(
     "library-photo",
     "license",
     "link",
+    "line",
     "loader-2",
     "lock-open",
     "lock-cog",

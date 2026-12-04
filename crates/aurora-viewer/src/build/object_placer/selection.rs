@@ -87,6 +87,36 @@ impl BuildTool {
         ids
     }
 
+    /// Parcel review selects the listed local objects exactly. A line can
+    /// cross parcel boundaries, so ordinary whole-line hit expansion would
+    /// select unrelated destinations here.
+    pub(in crate::build) fn select_exact_local_drafts(&mut self, world: &World, ids: &[Uuid]) -> bool {
+        if ids.is_empty()
+            || !self.open
+            || self.tool != Tool::ObjectPlacer
+            || !self.draft_context_matches(world)
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+            || ids.iter().any(|id| {
+                self.entry_queued_for_publish(*id)
+                    || !self
+                        .draft_book
+                        .as_ref()
+                        .is_some_and(|book| book.entry(*id).is_some_and(|entry| entry.status == DraftStatus::Local))
+            })
+        {
+            return false;
+        }
+        self.enter_arrange_select(world);
+        for id in ids {
+            let target = LocalSelection::Object(*id);
+            if self.arrange_select.local.insert(target) {
+                self.arrange_select.order.push(target);
+            }
+        }
+        true
+    }
+
     pub(in crate::build) fn single_calibration_entry(&self) -> Option<&crate::build::local_draft::DraftEntry> {
         let [LocalSelection::Object(id)] = self.arrange_select.order.as_slice() else {
             return None;
@@ -551,6 +581,23 @@ impl BuildTool {
         }
     }
 
+    fn selection_resize_checks(&mut self, world: &World, s: &BuildSettings, scene: &Scene, retry: bool) {
+        let mut items: Vec<_> = self
+            .selected_draft_ids()
+            .into_iter()
+            .filter_map(|id| self.draft_book.as_ref()?.entry(id).map(|entry| entry.item))
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        for item in items {
+            if retry {
+                self.check_draft_resize(world, s, scene, item, Instant::now());
+            } else {
+                self.auto_check_draft_resize(world, s, scene, item, Instant::now());
+            }
+        }
+    }
+
     pub(super) fn arrange_selection_down(&mut self, world: &World, s: &BuildSettings, scene: &Scene, cursor: Pixel, mods: Mods) -> bool {
         let neutral = self.arrange_selecting();
         let extending = !self.arrange_select.local.is_empty() && (mods.ctrl || mods.shift);
@@ -563,9 +610,7 @@ impl BuildTool {
         }
         self.show_selection_stretch(world, mods);
         if neutral && mods.ctrl && mods.shift && !mods.alt {
-            if let Some(item) = self.single_calibration_entry().map(|entry| entry.item) {
-                self.check_draft_resize(world, s, scene, item, std::time::Instant::now());
-            }
+            self.selection_resize_checks(world, s, scene, true);
             // No Ctrl+Shift click or box may silently remove a selection.
             if self.draft_gizmo_mode() == crate::build::EditMode::Stretch && !self.world_gizmo_down(world, s, cursor) {
                 self.draft_gizmo_down(world, s, scene, cursor);
@@ -639,6 +684,15 @@ impl BuildTool {
             }
         }
         self.show_selection_stretch(world, mods);
+        if neutral
+            && mods.ctrl
+            && mods.shift
+            && !mods.alt
+            && !blocked
+            && let Some(scene) = scene
+        {
+            self.selection_resize_checks(world, s, scene, false);
+        }
         if neutral
             && self.arrange_select.press.is_none()
             && (!mods.shift && !mods.ctrl || mods.shift && mods.ctrl || self.local_handle_dragging())
@@ -809,7 +863,6 @@ impl BuildTool {
             self.apply_arrange_hits(world, hit, press.mods);
             if neutral && hit.is_none() && !press.mods.ctrl && !press.mods.shift {
                 self.cancel_arrange_line();
-                self.arrange_enter_place_on_empty(world);
                 return true;
             }
             if !neutral

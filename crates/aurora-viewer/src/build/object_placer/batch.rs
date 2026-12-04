@@ -76,7 +76,7 @@ impl BuildTool {
         if let Some(b) = self.arrange_batch.take() {
             self.object_placer.retire_stage();
             self.update_placer_receipt(world, Instant::now());
-            self.status = aurora_i18n::tr!("arrange-batch-stopped", count = b.next).into();
+            self.status = aurora_i18n::tr!("arrange-batch-stopped", count = b.next);
         }
     }
 
@@ -201,7 +201,7 @@ impl BuildTool {
         let b = self.arrange_batch.as_mut().unwrap();
         b.next += 1;
         if b.next == b.points.len() {
-            self.status = aurora_i18n::tr!("arrange-batch-finished", count = b.next).into();
+            self.status = aurora_i18n::tr!("arrange-batch-finished", count = b.next);
             self.arrange_batch = None;
         } else {
             b.sent = None;

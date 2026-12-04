@@ -1,37 +1,49 @@
-# Try Scene Builder 34
+# Try Scene Builder 35
 
-## Build and open
+## Build and identify
 
-1. Extract the complete kit and run **Build Release.cmd**. Open `Viewer-34-Release\aurora-viewer.exe` and check **About** for `0.9.14+geed10a210.scene-builder.34`. In Windows file properties, confirm both numeric versions read `0.9.14.34`. For a development build with the focused tests, run **Build.cmd -Test**.
-2. Open **Build → Scene Builder** at minimum floater width. Check the tool buttons and the adjacent highlight and eyedropper buttons. Under the object selector, check **Random Object**, **Include Subfolders** and **Max object LI**. On fresh preferences, **Placement** opens expanded. Repeat at a wider floater width and check the XYZ fields and Line spacing row for clipping.
-3. Open **Advanced Settings**. With new preferences, **Allow unmeasured objects** is checked and the maximum stable slope is 60°. Check that **Clear draft** and **Make Live** remain reachable at the bottom of the panel. Run **Offline Demo.cmd** after a development build for pointer and panel checks without signing in.
+1. Extract the complete kit and run **Build Release.cmd**. Open `Viewer-35-Release\aurora-viewer.exe`. **About** should show `0.9.14+geed10a210.scene-builder.35`; Windows file/product versions should read `0.9.14.35`.
+2. For the offline workshop, run **Build.cmd**, then **Offline Demo.cmd**. Existing Parcel, No Entry and Boundary workshop launchers remain available. Run **Build.cmd -Test** for the workspace tests. Never enter grid credentials in an automated test.
+3. Use **Trace Scene Builder.cmd** with the Release viewer when comparing cold and warm caching. The source archive hash and exact Git commit/tree are in the kit manifest.
 
-## Line snapping
+## Tools, shortcuts and the bottom strip
 
-1. Draw a 5 m Straight line with the default 1 m length step. Start a separate Straight line from its endpoint, turn through 90°, and approach 5 m. Look for both angle and length next to the cursor. Confirm the result, then check that each saved line remains independently editable.
-2. Draw a freehand 1.40 m line, using **Length step** off if desired. Turn it back on. At the connected endpoint try 1.40 m, 2 m, and 5 m in succession. **Match previous** should offer the 1.40 m target along with the regular increments. Keep the pointer between snap bands for a freehand length. Switch off **Match previous** and repeat.
-3. Turn **Angle snap** to 45° and check diagonal and right turns on both sides of a rotated line. Choose 90° and confirm that the diagonal becomes free. Choose Off to isolate length snapping. Start a disconnected line to check that the last unrelated freehand length is absent.
-4. Draw a Curve or Complex Curve. Move its final endpoint near a measured target and check the length along the curve. The pinned handles stay in place. Start another line at that endpoint and match the curved segment’s length. In Continuous, check the incoming tangent at the next join and compare the next length against the preceding span. Try Finish chain, Esc, and Undo/Redo. In a mixed chain ending in Straight, edit an earlier curved span and check that its curve-specific guides still work. Snapping settings and object spacing are independent.
+- Open Scene Builder. Click blank ground in Select: selection clears and the tool remains Select.
+- Use the panel, bottom buttons and **1–4** to switch Select, Place, Line and Brush. The bottom buttons show actual keycaps. Start a line and change tools: the unfinished construction cancels, while settings remain.
+- Bind a gesture to one of those digits. It must not fire when that digit switches Scene Builder tools. Type the same digits in chat, search and numeric fields; typing must work. Close Scene Builder and confirm ordinary gestures work again. Check a remapped tool shortcut too.
+- Sit down, fly and enable Flycam separately. The strip should leave room for the actual avatar action panel. Resize the window and increase UI scale to check the stacked fallback. Click the strip over an object and confirm no world click or placement leaks through.
+- Change assets. The single preview rotates for about three seconds. Keep it open using the small up arrow; close it with the down arrow. Choose a Brush folder or a multi-row pool: scroll through the eligible thumbnails and compare them with the actual brush sources. Random dabs must not keep resetting the three-second timer. A thumbnail alone must not cause another sample rez.
 
-## Per-object size, offset and stable ground
+## Eyedropper and variants
 
-1. Use two copyable, modifiable, measured objects with different base positions. Place one, select it alone and adjust its Offset until it sits correctly. Repeat for the other with a visibly different correction. Draw a mixed line and paint a mixed brush stroke. Check each source uses its own correction. Adjust the row or brush offset, then Restore it and verify the original per-object differences are still visible.
-2. Resize one eligible original, including a single-object edit in Select. Place it again, switch to a differently sized object, then return to the first. Verify the first size is retained for that original, the other keeps its own size, and the scale controls and Ctrl+Shift gesture agree. Check a locked dimension and random scale separately. Moving or scaling a group should keep its group edit scoped to the selected instances. After restarting with the same pack, use Check resize permissions on a restored, eligible original, then resize and place a second copy.
-3. With **Prefer stable ground** on and a 60° maximum, try a broad gently sloping deck, a steep face, and a railing narrower than the object’s base. Compare Upright and Follow slope on an accepted deck. For a broad asset, a narrow support or a drop under its base should reject the placement. A narrow asset can still fit. Disable the stable-ground option for an intentional edge placement.
-4. Drag the Brush across a deck edge over lower terrain. Verify that unsupported samples are skipped and accepted neighbors stay on the intended surface. Draw a line with one unsupported stop and verify it stays uncommitted until you move it or change the placement rule. Compare the accepted poses before and after Make Live.
+- Pick a local preview, a live owned object, and a live object for which inventory has name/creator matches. A match becomes active with no chooser window. Select changes to Place; Place, Line and Brush remain active. The pick itself must never place a new copy.
+- Include same-name variants with different diffuse textures, tint, UV mapping or PBR materials. Cache them normally, then pick each variant in world. A known matching appearance should win over a name-only candidate; equivalent matches prefer the active pool and other Asset Packs.
+- Try an uncached ambiguous variant: any approximate result is labeled briefly. The viewer must not claim that the oldest result proves an exact original, or rez every candidate to decide.
+- Pick an object absent from inventory and one whose matching original cannot be used. The compact failure feedback should differ, and the existing source/tool should remain intact. Repeat while inventory is still loading.
 
-## Land impact and draft publication
+## Placement, transforms and line measurements
 
-1. Select a measured local object, multiple local objects, then a whole line. Compare the selected estimate with the separate parcel usage and draft totals. Try an unmeasured object. The known subtotal and pending count should remain distinguishable. A projected parcel total should require usable costs and matching parcel data.
-2. Place an object, finish a line, and release a brush stroke. Editing or completing each gesture must leave its result in the local draft. With a strict subset selected, open **Make Live** and check the Selection/All action and confirmation. Verify the resulting world count, dimensions, positions and rotations. On a remaining unsent group, **Clear draft** followed by Undo should restore the local entries.
-3. Try a parcel with insufficient capacity and a source with unknown LI. Allowing unmeasured objects changes eligibility for the source pool. The ordinary parcel, permissions, and publication checks still apply.
+- Choose each Line type, check that the type buttons and **Snap…** controls fit their rows, and find Object spacing directly under the Line type. Upright and Follow slope must be selectable for ordinary inventory lines. For a Free picked-up line, selecting alignment should opt into the current surface.
+- Draw and edit a curve with three or four control points. Compare the **1–2, 2–3, 3–4** labels with straight point-to-point distances, including a height difference. Bending the curve must not turn those labels into total arc length. Existing placement spacing and length snaps still follow the curve.
+- Check Brush Radius, Min spacing and Samples in one row; inline random rotation/scale; subordinate Include Subfolders; centered search text; and the Show/Hide hidden-row action.
+- Open Advanced beside Placement while the section is collapsed and while Select is active. Prefer stable ground starts enabled. Check broad platforms, slopes, narrow supports and intentional edge placement with that option off.
+- Restore a previously cached eligible asset and wait for automatic resize verification; there is no manual check button. Check modifiable, nonmodifiable, linked and native-plant sources, plus mixed selections. A scale lock should not imply that whole-object move/rotate is forbidden. A blocked mixed group must not be partly resized silently.
 
-## Cold and warm preview appearance
+## Multiple parcels and publication
 
-Use the same account and parcel for both runs. Include a linked object with clearly distinguishable per-face diffuse textures, one PBR object with a recognizable base color or map, and a deliberately blank or uniformly tinted prim. Choose owned, copyable originals without nearby live copies or an already-resident copy of the distinctive texture. Use **Trace Scene Builder.cmd** to record times and sample counts.
+- Put a draft across parcels owned by different residents, and across two parcels with the same owner in one region. Compare each current/addition/projected figure and the separate shared-owner pool with About Land. Include a group-deeded parcel and an object merely set to that group.
+- Push one parcel or shared pool over capacity. The associated local objects should be highlighted; select them from the parcel detail. Objects on unrelated parcels must retain their normal appearance. Unknown or stale data must not display as zero cost or a known safe total.
+- Include a resized source whose new LI is not yet verified, a no-build destination, a no-entry boundary and an auto-return parcel. Make Live should review the exact selected/all scope, give actionable reasons, and never silently publish only an allowed subset.
+- Publish a permitted measured scope. Watch server receipts and parcel refreshes while the queue runs: in-flight reservations must not be added to a count that already includes those objects. Confirm each published pose and scale. Unconfirmed objects remain reviewable.
+- Clear a local draft, cancel once, then confirm. One Undo should restore the cleared local work. Make Live and Clear Draft stay equally sized at the bottom while the options scroll. Routine yellow paragraphs should not accumulate after ordinary actions; real save/publication errors remain available.
 
-1. Compare each original with its local preview at first preparation. Watch for a temporary placeholder being accepted as the finished appearance while face data, textures or materials arrive. Check every child face and confirm the intentional blank face can complete. An optional normal, specular, or emissive map may continue streaming after the base color appears. A confirmed missing image may show the viewer’s normal missing-image fallback.
-2. Exit the viewer fully and restart with the cache intact. Compare the same previews and inspect whether verified originals can restore without a fresh temporary sample. If opening a Build 33 disk record containing an ambiguous default face, expect one new preparation. For a cold comparison, use an unprepared original. Keep your pack and draft files in place.
-3. Publish a representative object with **Make Live** and compare it with the recorded original. Record whether any visible discrepancy occurred on the cold sample, warm restore, or published object. For a report, include the original type, face/material involved, elapsed time, and the relevant Scene Builder trace entries.
+## Progressive textures: cold and warm
 
-Earlier Windows walkthroughs are preserved under **docs/SCENE_BUILDER_33_WALKTHROUGH.md** in the source archive.
+Use linked diffuse, PBR, foliage-alpha and sculpted examples, plus an intentionally blank/tinted prim. Compare the source, local preview and published object separately.
+
+1. Choose a cold source whose geometry/face assignments arrive before its distinctive textures. It should become usable and release its temporary sample before cosmetic pixels finish. Place several copies, draw a line and paint a brush stroke while textures improve; every copy should update in place without losing edits.
+2. Confirm the viewer still waits for missing object/face data, unresolved material definitions and sculpt image data needed to build geometry. A merely known material UUID is not a complete material definition.
+3. Restart with the cache intact. Verified disk recipes should follow the same progressive rule without a fresh sample solely because base-color pixels are slow. Ambiguous old records retain their verification rules.
+4. Interrupt a cosmetic texture download and retry normally. It should request the texture by UUID and must not rez a new sample. Check foliage transparency as the first pixels and finer levels arrive.
+
+Earlier behavior and the v0.9.14 merge are documented in `docs/SCENE_BUILDER_34.md`. The current full gesture reference is `docs/ARRANGE_INTERACTIONS.md`.

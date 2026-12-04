@@ -165,7 +165,7 @@ impl Draft {
             _ if n == 1 => LineSnapKind::Endpoint,
             LineMode::Curve | LineMode::Complex if n == 2 => LineSnapKind::Straight,
             LineMode::Complex if n == 3 => LineSnapKind::BasicCurve,
-            LineMode::Continuous if n % 2 == 0 => LineSnapKind::Straight,
+            LineMode::Continuous if n.is_multiple_of(2) => LineSnapKind::Straight,
             LineMode::Continuous if self.saved.as_ref().is_some_and(|line| line.anchors.len() == self.points.len()) => {
                 LineSnapKind::FinishChain
             }
@@ -263,7 +263,7 @@ impl Draft {
                 self.selected = Some(n - 1);
                 return true;
             }
-            if tail >= 2 && (self.mode == LineMode::Curve || self.mode == LineMode::Continuous) && n % 2 == 0 {
+            if tail >= 2 && (self.mode == LineMode::Curve || self.mode == LineMode::Continuous) && n.is_multiple_of(2) {
                 self.points[n - 1] = self.points[n - 2].lerp(self.points[n - 1], 0.5);
             } else {
                 return false;

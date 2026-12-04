@@ -256,6 +256,7 @@ impl BuildTool {
     pub(crate) fn bind_draft_account(&mut self, agent: Uuid, grid: String) {
         self.reset_draft_gestures();
         self.object_info = Default::default();
+        self.draft_parcels.reset(None);
         self.arrange_restores = Default::default();
         self.draft_book = None;
         self.draft_session = DraftSession {
@@ -795,6 +796,37 @@ impl BuildTool {
             })
     }
 
+    /// Earlier unresolved submissions can still charge this pool even after
+    /// their short-lived reservation floor expires. This is uncertainty for
+    /// review, not another charge: the simulator may already have counted it.
+    pub(in crate::build) fn unresolved_publications_in_pool(&self, pool: (RegionHandle, Uuid, i32)) -> usize {
+        if !self.unresolved_draft_submission() {
+            return 0;
+        }
+        self.draft_book
+            .iter()
+            .flat_map(|book| book.entries())
+            .filter(|entry| {
+                entry.status == DraftStatus::InFlight
+                && !self.foreground_owns(entry.id)
+                // A recovered journal has no trusted owner-pool identity.
+                // Until reconciled, it makes each reviewed pool provisional.
+                && self.receipt_for_row(entry.id).is_none_or(|receipt| receipt.origin_pool == pool)
+            })
+            .count()
+    }
+
+    pub(in crate::build) fn draft_reserved_usage(&self, pool: (RegionHandle, Uuid, i32), observed: i32, sampled: Instant) -> i32 {
+        self.draft_session
+            .active
+            .iter()
+            .chain(&self.draft_session.settling)
+            .chain(&self.draft_session.late)
+            .fold(self.object_placer.parcel.reserved_usage(pool, observed, sampled), |used, job| {
+                job.stage.parcel.reserved_usage(pool, used, sampled)
+            })
+    }
+
     // Check both strong inventory IDs and the weaker creator/name fallback.
     // A different inventory UUID can proceed while an old alias is unconfirmed,
     // but ambiguous fallback evidence cannot assign its new object to either.
@@ -901,6 +933,38 @@ impl BuildTool {
         self.publish_local_entries(world, &ids);
     }
 
+    /// The reviewed Clear Draft action removes only unsent local placements.
+    /// Unconfirmed submissions keep their recovery records and never become
+    /// an implicit part of an Undo promise.
+    pub(crate) fn clear_local_drafts_only(&mut self, world: &World) -> bool {
+        if !self.draft_context_matches(world) || self.draft_publishing() {
+            return false;
+        }
+        let book = self.draft_book.as_mut().unwrap();
+        let local: HashSet<_> = book
+            .entries()
+            .iter()
+            .filter(|entry| entry.status == DraftStatus::Local)
+            .map(|entry| entry.id)
+            .collect();
+        match book.clear_local() {
+            Ok(()) => {
+                self.cancel_erased_submissions(&local);
+                self.draft_session.batch_ids.retain(|id| !local.contains(id));
+                self.draft_session.notice.clear();
+                self.cancel_arrange_line();
+                self.arrange_brush.clear();
+                self.clear_draft_aims();
+                true
+            }
+            Err(error) => {
+                self.draft_session.notice = aurora_i18n::tr!("arrange-draft-input-save-error", error = error.to_string());
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn clear_local_placements(&mut self, world: &World) -> bool {
         if !self.draft_context_matches(world) {
             return false;
@@ -2032,7 +2096,7 @@ impl BuildTool {
             let Some((used, maximum)) = self.object_placer.parcel.admission(now) else {
                 return job.waiting("parcel preflight", now);
             };
-            if self.draft_session.late.len() + self.draft_session.settling.len() >= MAX_SETTLING + 1 {
+            if self.draft_session.late.len() + self.draft_session.settling.len() > MAX_SETTLING {
                 job.deadline = now + REPLY_TIMEOUT;
                 return job.waiting("outstanding publication limit", now);
             }

@@ -78,6 +78,7 @@ pub mod deep_perms;
 pub mod demo;
 pub mod demo_sim;
 mod draft_gizmo;
+pub(crate) mod draft_parcels;
 pub mod draw;
 mod edge_pan;
 pub mod edits;
@@ -101,6 +102,8 @@ pub(crate) mod arrange_line_geometry;
 mod arrange_line_guide;
 mod arrange_restore;
 mod arrange_sampler;
+mod arrange_tools;
+pub(crate) use arrange_tools::SceneBuilderTool;
 pub(crate) mod local_draft;
 pub mod materials;
 mod new_defaults;
@@ -1262,10 +1265,12 @@ pub struct BuildTool {
     arrange_select: object_placer::selection::Selection,
     pub(crate) arrange_line: Option<arrange_line::Draft>,
     preferred_line_shape: arrange_line::LineMode,
+    preferred_line_settings: Option<arrange_line::LineSettings>,
     arrange_brush: arrange_brush::Brush,
     pub(crate) local_mode: bool,
     pub(crate) show_local_markers: bool,
     pub(crate) draft_book: Option<local_draft::DraftBook>,
+    pub(crate) draft_parcels: draft_parcels::DraftParcels,
     draft_gizmo: draft_gizmo::DraftGizmo,
     draft_session: object_placer::publish::DraftSession,
     preparation: object_placer::prepare::Preparation,
@@ -1393,10 +1398,12 @@ impl Default for BuildTool {
             arrange_select: Default::default(),
             arrange_line: None,
             preferred_line_shape: arrange_line::LineMode::Straight,
+            preferred_line_settings: None,
             arrange_brush: Default::default(),
             local_mode: false,
             show_local_markers: false,
             draft_book: None,
+            draft_parcels: Default::default(),
             draft_gizmo: Default::default(),
             draft_session: Default::default(),
             preparation: Default::default(),
@@ -2873,6 +2880,7 @@ impl BuildTool {
         }
         self.advance_preparation(world, s, scene, now);
         self.advance_draft_publish(world, s, scene, now);
+        self.update_draft_parcels(world, s, now);
         self.tick_arrange_batch(world, s, scene, now);
         self.update_replacement(world, now);
         self.advance_bulk_permissions(world, now);

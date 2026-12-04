@@ -27,6 +27,7 @@ struct Member {
 pub(super) struct DraftGizmo {
     mode: EditMode,
     momentary_stretch: bool,
+    stretch_requested: bool,
     selection_move: carry::CarryState,
     manip: Manip,
     originals: Vec<Member>,
@@ -43,6 +44,7 @@ impl Default for DraftGizmo {
         Self {
             mode: EditMode::Move,
             momentary_stretch: false,
+            stretch_requested: false,
             selection_move: Default::default(),
             manip: Manip::default(),
             originals: Vec::new(),
@@ -70,6 +72,7 @@ impl BuildTool {
     pub(crate) fn cancel_draft_gizmo(&mut self) {
         self.draft_gizmo.selection_move = Default::default();
         self.draft_gizmo.momentary_stretch = false;
+        self.draft_gizmo.stretch_requested = false;
         self.draft_gizmo.manip.cancel();
         self.draft_gizmo.originals.clear();
         self.draft_gizmo.original_lines.clear();
@@ -491,9 +494,84 @@ impl BuildTool {
         }
     }
 
+    /// The lock belongs to the attempted operation. A no-modify original can
+    /// still be moved or rotated, and unknown resize evidence is not a denial.
+    pub(in crate::build) fn draft_scale_locks(&self, world: &World) -> Vec<(Uuid, super::object_placer::PlacementScale)> {
+        use super::object_placer::PlacementScale;
+        self.selected_draft_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let entry = self.draft_book.as_ref()?.entry(id)?;
+                let class = self.object_placer.draft_scale_class(world, entry.item);
+                (class != PlacementScale::Ready).then_some((id, class))
+            })
+            .collect()
+    }
+
+    fn draw_operation_locks(&self, p: &Painter3d, world: &World, scene: &Scene) {
+        if !self.arrange_selecting()
+            || !self.draft_context_matches(world)
+            || world.rlva.has("showinv")
+            || world.rlva_drops_picks()
+            || self.cam.hud.is_some()
+        {
+            return;
+        }
+        let mode = if self.draft_gizmo.stretch_requested {
+            EditMode::Stretch
+        } else {
+            self.draft_gizmo_mode()
+        };
+        let paint = |at: Vec3, waiting: bool| {
+            let Some(pos) = p.cam.project(at) else { return };
+            if !p.painter.clip_rect().contains(pos) {
+                return;
+            }
+            let pos = pos - egui::vec2(0., 13.);
+            let radius = p.painter.ctx().global_style().visuals.widgets.inactive.corner_radius;
+            p.painter
+                .rect_filled(egui::Rect::from_center_size(pos, egui::vec2(22., 22.)), radius, p.pal.panel);
+            widgets::paint_glyph(
+                &p.painter,
+                if waiting { "clock-filled" } else { "lock-filled" },
+                pos,
+                16.,
+                if waiting { p.pal.muted } else { p.pal.warn },
+            );
+        };
+        if mode == EditMode::Stretch
+            && let Some(off) = world.main_region.and_then(|region| world.region_offset(region))
+        {
+            for (id, class) in self.draft_scale_locks(world) {
+                let Some(entry) = self.draft_book.as_ref().and_then(|book| book.entry(id)) else {
+                    continue;
+                };
+                let (lo, hi) = scene
+                    .arrange_template_pose(world, entry.item)
+                    .map(|(_, _, lo, hi, _)| (lo, hi))
+                    .unwrap_or((-Vec3::splat(0.5), Vec3::splat(0.5)));
+                let top = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, hi.z);
+                let at = off + Vec3::from_array(entry.position) + Quat::from_array(entry.rotation) * (top * Vec3::from_array(entry.scale));
+                paint(at, class == super::object_placer::PlacementScale::Waiting);
+            }
+        }
+        for id in self.placement_group.roots() {
+            let Some(index) = world.objects.index_of_uuid(id) else { continue };
+            if super::can_transform(world, index, false, mode) {
+                continue;
+            }
+            let Some(object) = world.objects.get(index) else { continue };
+            let Some(off) = world.region_offset(object.key.region) else {
+                continue;
+            };
+            paint(off + object.position + Vec3::Z * object.scale.z * 0.5, false);
+        }
+    }
+
     pub(super) fn draw_draft_gizmo(&mut self, p: &mut Painter3d, world: &World, scene: &Scene, s: &BuildSettings) {
         self.draw_selected_guides(p, world, scene, s.gizmo_scale());
         self.draw_selection_box_feedback(p, world);
+        self.draw_operation_locks(p, world, scene);
         if let Some(frame) = self.local_frame(world, scene, s) {
             self.draft_gizmo.manip.draw_handles(p, s, &frame, self.draft_gizmo_mode());
         }

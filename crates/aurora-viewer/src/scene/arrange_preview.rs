@@ -1,7 +1,9 @@
 //! Draw-only instances of eligible inventory objects. Verified originals can retain
 //! appearance recipes in the viewer cache. GPU resources are always session-local.
 //! A pending appearance has a small placement ring.
+mod matching;
 pub(crate) mod recipe;
+pub(crate) mod thumbnail;
 use super::{CullView, FaceDraw, GeomKey, Pass, Scene, blend_order, texture_importance, textures::TexSource};
 use crate::{
     app::inventory_drag::placer_cargo,
@@ -58,6 +60,7 @@ struct Template {
     authored: Option<(Vec3, Quat)>,
     native_plant: bool,
     base: std::sync::OnceLock<Option<(Vec3, Vec3)>>,
+    appearance_signature: std::sync::OnceLock<Option<[u8; 32]>>,
     static_flex: bool,
     persistable: bool,
     // Immutable shape inputs allow a distant instance to stream its own LOD
@@ -292,9 +295,9 @@ fn marker_radius(bounds: Option<(Vec3, Vec3)>) -> f32 {
     bounds.map_or(0.91, |(min, max)| min.abs().max(max.abs()).length() + 0.05)
 }
 
-// Diffuse alpha can define the entire silhouette of foliage. Auxiliary maps
-// can finish streaming through the ordinary pinned texture references.
-fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &[Uuid; 4], repeats: f32) -> bool {
+// Appearance references are verified before capture. Cosmetic pixels stream
+// independently, including the diffuse alpha that later refines foliage.
+fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &[Uuid; 4], repeats: f32) {
     let pixels = texture_importance::per_repeats(256., repeats);
     let base_ready = streamer.arrange_base_ready(&maps[0]);
     for (channel, id) in maps.iter().enumerate().filter(|(_, id)| !id.is_nil()) {
@@ -306,7 +309,6 @@ fn request_preview_maps(streamer: &mut super::textures::TextureStreamer, maps: &
             }
         }
     }
-    base_ready
 }
 
 fn put_record(renderer: &mut Renderer, slots: &mut Vec<u32>, used: &mut usize, record: DrawRecord) -> u32 {
@@ -336,6 +338,16 @@ fn preview_material(mut source: DrawRecord) -> DrawRecord {
     source.set_world_blend_pick(false);
     source.rez = [0; 4];
     source
+}
+
+fn parcel_issue_tint(issue: crate::build::draft_parcels::DraftParcelIssue) -> ([f32; 3], f32) {
+    use crate::build::draft_parcels::DraftParcelIssue;
+    // Scene content colours, matching the amber pending and red review markers.
+    match issue {
+        DraftParcelIssue::Pending => ([0.88, 0.67, 0.27], 0.18),
+        DraftParcelIssue::Warning => ([0.88, 0.67, 0.27], 0.38),
+        DraftParcelIssue::Error => ([1., 0.24, 0.06], 0.58),
+    }
 }
 
 fn release_template(scene: &mut Scene, template: Template) {
@@ -766,7 +778,6 @@ impl Scene {
         // each already-requested mesh in the ordinary scene download queue;
         // waiting for an earlier link's geometry must not starve later links.
         let mut ready_parts = family.len();
-        let mut base_pending = false;
         let mut material_pending = None;
         for idx in &family {
             let object = world.objects.get(*idx)?;
@@ -797,9 +808,8 @@ impl Scene {
                     .filter(|face| face.pass != Pass::Hidden && !face.fully_transparent() && !face.water_exclusion())
                 {
                     let maps = [face.tex_id, face.aux_tex[0], face.aux_tex[1], face.aux_tex[2]];
-                    let base_ready = request_preview_maps(&mut self.textures, &maps, face.repeats);
-                    base_pending |= !base_ready;
-                    ready_parts += usize::from(base_ready);
+                    request_preview_maps(&mut self.textures, &maps, face.repeats);
+                    ready_parts += 1;
                 }
             }
             // Queue the real high-detail shape for every eligible link during
@@ -821,14 +831,8 @@ impl Scene {
             *stage = reason;
             return None;
         }
-        if !membership_ready || base_pending {
-            *stage = if !membership_ready && base_pending {
-                "linkset stability and base textures"
-            } else if base_pending {
-                "base textures"
-            } else {
-                "linkset stability"
-            };
+        if !membership_ready {
+            *stage = "linkset stability";
             return None;
         }
         let (pos, rot, false) = self.xf_cache.get(index).or_else(|| Self::object_transform(world, index, now, 0))? else {
@@ -856,6 +860,7 @@ impl Scene {
             static_flex: false,
             persistable: tool.arrange_persistable_sample(item, source),
             base: Default::default(),
+            appearance_signature: Default::default(),
             shapes: Default::default(),
             lower: Default::default(),
             checked_lod: Default::default(),
@@ -956,6 +961,7 @@ impl Scene {
             self.clear_arrange_preview(renderer);
         }
         self.arrange_preview.context = Some(context);
+        self.resolve_arrange_sample(renderer, world, tool);
         if !tool.has_arrange_preview()
             && self.arrange_detail.is_empty()
             && self.arrange_preview.restores.is_empty()
@@ -1075,10 +1081,11 @@ impl Scene {
             .chain(p.active)
             .chain(tool.arrange_restoring_items())
         {
-            if p.wanted.contains(&id) && !priority.contains(&Some(id)) {
-                if let Some(slot) = priority.iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some(id);
-                }
+            if p.wanted.contains(&id)
+                && !priority.contains(&Some(id))
+                && let Some(slot) = priority.iter_mut().find(|slot| slot.is_none())
+            {
+                *slot = Some(id);
             }
         }
         for id in priority
@@ -1221,6 +1228,7 @@ impl Scene {
                 continue;
             }
             let outline = highlights && entry.entry_id.is_some_and(|id| tool.arrange_local_highlighted(id));
+            let issue = entry.entry_id.and_then(|id| tool.draft_parcel_issue(id)).map(parcel_issue_tint);
             let pose = Mat4::from_scale_rotation_translation(entry.scale, entry.rotation, entry.position);
             if let Some(t) = template {
                 let lod = super::lod_for(radius, entry.position.distance(view.eye), self.lod_factor, self.fov_y);
@@ -1237,10 +1245,16 @@ impl Scene {
                             self.textures.note_usage(map, px);
                         }
                     }
-                    let record = DrawRecord {
+                    let mut record = DrawRecord {
                         model: (pose * face.local).to_cols_array_2d(),
                         ..face.material
                     };
+                    if let Some((color, strength)) = issue {
+                        for (channel, tint) in color.into_iter().enumerate() {
+                            record.base_color[channel] = record.base_color[channel] * (1. - strength) + tint * strength;
+                            record.emissive[channel] += tint * strength * 0.15;
+                        }
+                    }
                     let slot = put_record(renderer, &mut p.slots, &mut used, record);
                     let cmd = DrawCmd { record: slot, ..geometry }.with_bounds(entry.position, radius);
                     match face.draw.pass {
@@ -1284,6 +1298,8 @@ impl Scene {
                         model: marker_pose(entry, bounds).to_cols_array_2d(),
                         base_color: if entry.review_marker {
                             [1., 0.24, 0.06, 1.]
+                        } else if let Some((color, _)) = issue {
+                            [color[0], color[1], color[2], 1.]
                         } else {
                             [0.88, 0.67, 0.27, 1.]
                         },
@@ -1534,20 +1550,6 @@ mod tests {
         );
         scene.gpu[member].mat_generation = 1;
         assert_eq!(scene.arrange_material_pending(object, &scene.gpu[member]), None);
-    }
-
-    #[test]
-    fn first_preview_requires_the_base_atlas_while_auxiliary_maps_can_stream() {
-        let (_, mut scene, _, _) = crate::scene::picking::tests::indexed_scene_with_two_objects();
-        let unknown = Uuid::new_v4();
-        let blank = aurora_prim::te::BLANK_TEXTURE;
-        assert!(!request_preview_maps(&mut scene.textures, &[unknown, blank, blank, blank], 1.));
-        assert!(request_preview_maps(&mut scene.textures, &[blank, unknown, unknown, unknown], 1.));
-        assert!(request_preview_maps(&mut scene.textures, &[Uuid::nil(); 4], 1.));
-        // A confirmed missing face texture can use the same missing-image
-        // display as the world copy. A retrying download still holds capture.
-        scene.textures.test_missing(unknown);
-        assert!(request_preview_maps(&mut scene.textures, &[unknown, blank, blank, blank], 1.));
     }
 
     #[test]

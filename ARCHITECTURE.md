@@ -1,5 +1,39 @@
 # Aurora Viewer architecture
 
+## Scene Builder 35 (fork)
+
+`build/arrange_tools.rs` owns the Select/Place/Line/Brush mode transitions used by
+the panel, viewport strip and contextual key bindings. Leaving Line cancels the
+unfinished construction while retaining preferences. `app/placement_input.rs`
+reserves these actions ahead of gestures only in the active editing context;
+typing, media, modal windows and shortcut capture are excluded.
+
+`ui/scene_builder.rs` renders two background Areas with shared Aurora buttons,
+Tabler icons and keycaps. `ui/stand_fly.rs` publishes its actual layout bounds so
+the strip can reserve the avatar action panel's space or stack above it.
+`scene/arrange_preview/thumbnail.rs` prepares GPU preview stages on scene workers
+from verified template geometry and existing texture sources. It does not rez
+samples or request assets. The transient three-second view can be pinned; Brush
+uses virtual rows over the exact filtered source pool.
+
+`build/arrange_line/measurements.rs` draws distances between consecutive
+construction points, including tentative input. It leaves curve arc length and
+placement distribution in `arrange_line_geometry.rs` unchanged.
+
+`scene/arrange_preview/matching.rs` compares normalized cached geometry and
+per-face appearance metadata for automatic eyedropper ranking. Cosmetic texture pixels
+are neither the fingerprint nor an activation prerequisite. Fresh captures and
+disk recipes keep geometry, face-assignment and material-definition gates;
+cosmetic maps retain their independent streaming lifecycle after sample cleanup.
+
+`build/draft_parcels.rs` maintains paced destination-parcel snapshots, separates
+parcel allowances from region/owner pools, reconciles publication reservations,
+and reviews exact publish scopes. Its UI component presents compact totals and
+selectable per-parcel detail. Unknown source/scale cost, stale snapshots and
+permission failures remain distinct from known over-capacity results. The
+preview renderer uses the per-entry severity for affected local highlights.
+
+
 `ui/toolbar/native_context.rs` scopes native toolbar widgets while their context
 menus render. The shared menu popup appends one final Customize interface entry
 inside that scope; ordinary world/window menus do not acquire it. A queued target

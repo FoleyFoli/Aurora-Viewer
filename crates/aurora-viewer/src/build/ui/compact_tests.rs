@@ -4361,7 +4361,7 @@ fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_av
     let old: BuildSettings = serde_json::from_str(r#"{"arrange_placement_open":false}"#).unwrap();
     assert!(old.arrange_placement_open);
     i.tool.set_brush_enabled(&i.world, true);
-    for key in ["arrange-brush-radius", "arrange-brush-spacing", "arrange-brush-density"] {
+    for key in ["arrange-brush-radius", "arrange-brush-spacing", "scene-brush-samples-short"] {
         assert!(text(&mut i, key).is_some(), "brush control {key}");
     }
     assert!(text(&mut i, "arrange-avoid-crowding").is_none());
@@ -4369,6 +4369,46 @@ fn scene_builder_disclosures_survive_restart_and_keep_line_and_brush_controls_av
     i.tool.begin_arrange_line(&i.world);
     assert!(text(&mut i, "arrange-line-straight").unwrap().bottom() < text(&mut i, "arrange-placement").unwrap().top());
     assert!(text(&mut i, "arrange-line-straight").unwrap().bottom() < text(&mut i, "build-compact-transform").unwrap().top());
+}
+
+#[test]
+fn scene_builder_footer_stays_visible_when_the_asset_tree_is_maximized_in_a_short_floater() {
+    use crate::build::object_placer_source::tests::{id, inventory};
+    let mut inspector = Inspector::new();
+    inspector.world.inventory = inventory();
+    inspector.tool.open_build(Tool::ObjectPlacer);
+    inspector.tool.local_mode = true;
+    inspector.tool.leave_arrange_select();
+    inspector.tool.object_placer.sources.select(&inspector.world.inventory, id(4));
+    inspector.tool.ui.placer_tree.collapsed = false;
+    inspector
+        .ctx
+        .data_mut(|data| data.insert_temp(egui::Id::unique("arrange-inline-tree-height"), 560.0_f32));
+    for size in [vec2(344., 420.), vec2(400., 650.)] {
+        let (window, texts) = resize_inspector(&mut inspector, size);
+        let actions: Vec<_> = ["arrange-clear-draft", "arrange-make-live"]
+            .into_iter()
+            .map(|key| {
+                texts
+                    .iter()
+                    .find(|(text, rect)| text == aurora_i18n::text(key) && window.contains_rect(*rect))
+                    .unwrap_or_else(|| panic!("{key} must stay in the footer at {size:?}"))
+                    .1
+            })
+            .collect();
+        assert!(actions[0].right() < actions[1].left());
+        assert!((actions[0].center().y - actions[1].center().y).abs() < 1.);
+        assert!(
+            window.bottom() - actions[0].bottom() < 60.,
+            "actions stay at the bottom: {window:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, rect)| text == aurora_i18n::tr!("placer-random") && window.contains_rect(*rect)),
+            "controls remain reachable below the bounded tree"
+        );
+    }
 }
 
 /// The Create window's shape picker (human request, 2026-11-24): its

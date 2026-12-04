@@ -511,3 +511,37 @@ fn scene_builder_straight_lines_share_a_freehand_length_and_angle_at_a_connected
     let length = Vec3::from_array(row.anchors[0]).distance(Vec3::from_array(row.anchors[1]));
     assert!((length - 5.).abs() < 0.005);
 }
+
+#[test]
+fn scene_builder_switch_cancels_unfinished_line_and_retains_its_controls() {
+    use crate::build::{SceneBuilderTool, arrange_line::snapping::AngleStep};
+    let (mut h, _scene, _settings) = draft_gesture_fixture();
+    h.tool.enter_arrange_select(&h.world);
+    assert!(h.tool.set_scene_builder_tool(&h.world, SceneBuilderTool::Line));
+    let line = h.tool.arrange_line.as_mut().unwrap();
+    line.spacing = 5.75;
+    line.height = 0.6;
+    line.lateral = 0.2;
+    line.guides.step = 1.4;
+    line.guides.angle = AngleStep::Right;
+    line.snap_lines = false;
+    line.transform.random_rotation = true;
+    line.points.push(Vec3::new(4., 5., 6.));
+    let before = h.tool.draft_book.as_ref().unwrap().entries().to_vec();
+    assert!(h.tool.set_scene_builder_tool(&h.world, SceneBuilderTool::Brush));
+    assert!(h.tool.arrange_line.is_none());
+    assert_eq!(h.tool.scene_builder_tool(), SceneBuilderTool::Brush);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), before);
+    assert!(h.tool.set_scene_builder_tool(&h.world, SceneBuilderTool::Line));
+    let line = h.tool.arrange_line.as_ref().unwrap();
+    assert!(line.points.is_empty());
+    assert_eq!((line.spacing, line.height, line.lateral), (5.75, 0.6, 0.2));
+    assert_eq!(line.guides.step, 1.4);
+    assert_eq!(line.guides.angle, AngleStep::Right);
+    assert!(!line.snap_lines);
+    assert!(line.transform.random_rotation);
+    assert!(
+        !h.tool.set_scene_builder_tool(&h.world, SceneBuilderTool::Line),
+        "the active tool is not restarted"
+    );
+}

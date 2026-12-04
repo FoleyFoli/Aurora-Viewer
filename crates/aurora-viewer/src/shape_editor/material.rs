@@ -33,7 +33,7 @@ pub(crate) struct Face {
 }
 
 /// UV input here is SL bottom-left, while CPU images are top-left.
-fn uv(st: [f32; 4], rotation: f32, pbr: bool) -> [[f32; 4]; 2] {
+pub(crate) fn uv(st: [f32; 4], rotation: f32, pbr: bool) -> [[f32; 4]; 2] {
     let (s, c) = rotation.sin_cos();
     if pbr {
         [

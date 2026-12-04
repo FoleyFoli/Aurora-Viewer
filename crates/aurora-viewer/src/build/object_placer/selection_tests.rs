@@ -1,5 +1,27 @@
 // Selection and transform gestures across editable lines and independent objects.
 #[test]
+fn scene_builder_parcel_selection_does_not_expand_into_the_rest_of_a_line() {
+    let (mut h, scene, settings) = draft_gesture_fixture();
+    h.tool.begin_arrange_line(&h.world);
+    for point in [(300., 300.), (415., 300.)] {
+        h.tool.arrange_down(&h.world, &settings, &scene, point, Mods::default());
+        h.tool.arrange_up(&h.world, &settings, Some(&scene), point, Mods::default());
+    }
+    let line = h.tool.draft_book.as_ref().unwrap().lines().next().unwrap().clone();
+    assert!(line.members.len() >= 2);
+    let member = line.members[0];
+    assert!(h.tool.select_exact_local_drafts(&h.world, &[member, member]));
+    assert!(h.tool.arrange_selecting());
+    assert_eq!(h.tool.selected_draft_ids(), [member]);
+    assert_eq!(h.tool.single_selected_local_line(), None);
+    assert_eq!(h.tool.selected_local_lines().count(), 0);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().line(line.id), Some(&line));
+    // A stale popup must neither replace the selection nor select its subset.
+    assert!(!h.tool.select_exact_local_drafts(&h.world, &[line.members[1], Uuid::new_v4()]));
+    assert_eq!(h.tool.selected_draft_ids(), [member]);
+}
+
+#[test]
 fn arrange_whole_line_selection_moves_the_guide_and_each_member_once_with_an_independent_object() {
     let (mut h, mut scene, mut settings) = draft_gesture_fixture();
     settings.snap = false;
@@ -47,7 +69,10 @@ fn arrange_whole_line_selection_moves_the_guide_and_each_member_once_with_an_ind
     assert_eq!(h.tool.selected_draft_ids().len(), row.members.len() + 1);
     assert_eq!(h.tool.active_line_id(), None);
     let replacement = if row.slots[0].item == h.first { h.second } else { h.first };
-    h.tool.use_sample(&h.world, replacement);
+    // Browsing another asset keeps Select and its formation. An eyedropper
+    // match intentionally enters Place, so it is a different interaction.
+    h.tool.object_placer.sources.select_inline(&h.world.inventory, replacement);
+    assert_eq!(h.tool.object_placer.sources.current_item(&h.world), Some(replacement));
     h.tool.line_refresh(&h.world, &scene);
     assert!(h.tool.arrange_selecting());
     assert_eq!(h.tool.selected_draft_ids().len(), row.members.len() + 1);
@@ -368,4 +393,76 @@ fn scene_builder_selection_li_counts_repeated_placements_and_unknowns() {
     assert_eq!(h.tool.arrange_selection_li(&h.world, &ids), (6, 1));
     assert_eq!(h.tool.arrange_selection_li(&h.world, &ids[..1]), (3, 0));
     assert_eq!(h.tool.arrange_selection_li(&h.world, &[]), (0, 0));
+}
+
+#[test]
+fn scene_builder_mixed_resize_permissions_lock_only_the_restricted_members_and_never_scale_a_subset() {
+    let (mut h, mut scene, settings) = draft_gesture_fixture();
+    let plain = Mods::default();
+    let points = [(266., 333.), (358., 333.)];
+    let click = |h: &mut Harness, scene: &Scene, point, mods| {
+        h.tool.arrange_down(&h.world, &settings, scene, point, mods);
+        h.tool.arrange_up(&h.world, &settings, Some(scene), point, mods);
+    };
+    for (point, item) in points.into_iter().zip([h.first, h.second]) {
+        h.tool.use_sample(&h.world, item);
+        click(&mut h, &scene, point, plain);
+    }
+    let original = h.tool.draft_book.as_ref().unwrap().entries().to_vec();
+    assert_eq!(original.len(), 2);
+    assert_ne!(original[0].item, original[1].item);
+    for entry in &original {
+        h.tool.object_placer.samples.insert(
+            entry.item,
+            Sample {
+                asset: h.world.inventory.items[&entry.item].asset_id,
+                root: Uuid::new_v4(),
+                authored_rotation: Quat::IDENTITY,
+                authored_size: Vec3::ONE,
+                shown_size: Vec3::ONE,
+                quotes: Default::default(),
+                fresh_rez: true,
+                prepared_scale: Some(PlacementScale::Ready),
+            },
+        );
+    }
+    h.tool.enter_arrange_select(&h.world);
+    scene.load_test_arrange_instances(&h.world, &h.tool);
+    click(&mut h, &scene, points[0], plain);
+    click(&mut h, &scene, points[1], Mods { shift: true, ..plain });
+    let selected = h.tool.selected_draft_ids();
+    assert_eq!(selected.len(), 2);
+    assert!(h.tool.local_selection_scalable(&h.world));
+    h.world.inventory.items.get_mut(&original[1].item).unwrap().owner_mask &= !crate::world::inventory::actions::MODIFY;
+    assert!(!h.tool.local_selection_scalable(&h.world));
+    assert_eq!(h.tool.draft_scale_locks(&h.world), [(original[1].id, PlacementScale::Restricted)]);
+    h.tool.arrange_hover(
+        &h.world,
+        &settings,
+        Some(&scene),
+        points[0],
+        Mods {
+            ctrl: true,
+            shift: true,
+            ..plain
+        },
+        false,
+    );
+    assert_eq!(h.tool.draft_gizmo_mode(), super::super::EditMode::Move);
+    assert_eq!(h.tool.selected_draft_ids(), selected);
+    let revision = h.tool.draft_book.as_ref().unwrap().revision();
+    assert!(h.tool.request_local_formation(Some([0., 0., 150.])));
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), points[0], plain, true);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().entries(), &original);
+    assert_eq!(h.tool.draft_book.as_ref().unwrap().revision(), revision);
+    // Permission to stretch is independent of whole-object positioning.
+    assert!(h.tool.request_local_formation(Some([1., 15., 100.])));
+    h.tool.arrange_hover(&h.world, &settings, Some(&scene), points[0], plain, true);
+    let book = h.tool.draft_book.as_ref().unwrap();
+    assert_eq!(book.revision(), revision + 1);
+    for entry in &original {
+        let moved = book.entry(entry.id).unwrap();
+        assert_eq!(moved.scale, entry.scale);
+        assert_ne!(moved.rotation, entry.rotation);
+    }
 }

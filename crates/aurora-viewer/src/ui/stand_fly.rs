@@ -123,7 +123,7 @@ pub fn show(ctx: &egui::Context, p: &Palette, shown: Buttons, bottom_top: f32) -
     // start steering and grab the cursor before the button saw its release
     // (#4071, #3749). Same helper as the Director's timeline.
     widgets::solid_background(ctx, id);
-    egui::Area::new(id)
+    let area = egui::Area::new(id)
         .order(egui::Order::Background)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(screen.center().x.round(), (bottom_top - GAP).round()))
@@ -170,7 +170,14 @@ pub fn show(ctx: &egui::Context, p: &Palette, shown: Buttons, bottom_top: f32) -
                 });
             });
         });
+    ctx.data_mut(|data| data.insert_temp(id.with("bounds"), shown.any().then_some(area.response.rect)));
     action
+}
+
+/// Actual layout bounds, including translated labels and the user's UI scale.
+pub(crate) fn bounds(ctx: &egui::Context) -> Option<egui::Rect> {
+    ctx.data(|data| data.get_temp::<Option<egui::Rect>>(Id::unique("stand_stop_flying").with("bounds")))
+        .flatten()
 }
 
 #[cfg(test)]

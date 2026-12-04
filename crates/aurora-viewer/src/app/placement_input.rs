@@ -106,6 +106,38 @@ impl PlacementInput {
 }
 
 impl App {
+    fn scene_builder_keyboard_active(&self) -> bool {
+        self.in_world()
+            && self.build.open
+            && self.build.local_mode
+            && self.build.tool == Tool::ObjectPlacer
+            && self.build.object_placer.sources.picker.is_none()
+            && !self.placement_menu_open()
+            && !self.world.rlva.has("showinv")
+            && !self.world.rlva_drops_picks()
+            && self.focused
+            && !self.exit_prompt.open
+            && self.tp_overlay.is_none()
+            && !self.mouselook_capture_enabled()
+            && !self.web_has_focus()
+            && self.media.focus.is_none()
+            && self.options_ui.capture.is_none()
+            && !self.options_ui.joystick_capturing()
+            && !self.toolbar_ui.shortcut_capturing()
+            && self.windows_drawn()
+            && !self.egui_ctx.text_edit_focused()
+            && !self
+                .egui_ctx
+                .memory(|m| m.focused())
+                .and_then(|id| self.egui_ctx.read_response(id))
+                .is_some_and(|response| {
+                    response.layer_id.id != egui::Id::unique(crate::build::ui::INSPECTOR_ID)
+                        && !crate::ui::scene_builder::owns_layer(response.layer_id.id)
+                })
+            && !egui::Popup::is_any_open(&self.egui_ctx)
+            && self.egui_ctx.memory(|m| m.top_modal_layer()).is_none()
+    }
+
     fn placement_world_active(&self) -> bool {
         self.in_world()
             && self.build.open
@@ -131,7 +163,10 @@ impl App {
                 .egui_ctx
                 .memory(|m| m.focused())
                 .and_then(|id| self.egui_ctx.read_response(id))
-                .is_some_and(|r| r.layer_id.id != egui::Id::unique(crate::build::ui::INSPECTOR_ID))
+                .is_some_and(|r| {
+                    r.layer_id.id != egui::Id::unique(crate::build::ui::INSPECTOR_ID)
+                        && !(self.build.local_mode && crate::ui::scene_builder::owns_layer(r.layer_id.id))
+                })
             && !egui::Popup::is_any_open(&self.egui_ctx)
             && self.egui_ctx.memory(|m| m.top_modal_layer()).is_none()
     }
@@ -485,6 +520,32 @@ impl App {
         }
         if outside || self.exit_prompt.open {
             return false;
+        }
+        if let WindowEvent::KeyboardInput { event: key, .. } = event
+            && key.state == ElementState::Pressed
+            && !self.super_held
+            && !self.alt_graph
+            && self.scene_builder_keyboard_active()
+            && let PhysicalKey::Code(code) = key.physical_key
+        {
+            let input = Input::key(crate::keybinds::binding_code(code, &key.logical_key));
+            if let Some(choice) = self
+                .settings
+                .keybinds
+                .placement_action(&input, self.key_mods(key))
+                .and_then(crate::build::SceneBuilderTool::from_action)
+            {
+                // Reserve this press before gestures and chat auto-focus, including
+                // disabled tools. Releases still reach the ordinary held-key cleanup.
+                self.down.remove(&input);
+                self.check_temp_run();
+                if !key.repeat && self.build.scene_builder_tool_available(&self.world, choice) {
+                    self.end_placement_gesture(false, false);
+                    self.build.set_scene_builder_tool(&self.world, choice);
+                    self.egui_ctx.request_repaint();
+                }
+                return true;
+            }
         }
         if let WindowEvent::KeyboardInput { event: ke, .. } = event
             && ke.physical_key == PhysicalKey::Code(KeyCode::Escape)

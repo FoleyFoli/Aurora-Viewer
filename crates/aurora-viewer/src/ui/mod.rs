@@ -160,6 +160,7 @@ pub mod report_abuse;
 pub(crate) mod resource_drop;
 pub mod rlva;
 pub mod rlva_selftest;
+pub(crate) mod scene_builder;
 pub mod script_queue;
 pub mod scripts;
 pub mod search;

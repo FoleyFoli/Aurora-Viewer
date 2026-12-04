@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod adjust;
 mod history;
 mod interaction;
+mod measurements;
 pub(in crate::build) mod snapping;
 pub(in crate::build) use history::LineEdit;
 use snapping::{Guides, LengthMark};
@@ -31,6 +32,36 @@ use super::arrange_line_guide::{GuidePath, SavedGuide};
 
 type Pixel = (f32, f32);
 pub(crate) const MAX_ROOTS: usize = 128;
+
+/// Tool switches discard unfinished geometry, while retaining the user's controls.
+#[derive(Clone, Copy)]
+pub(super) struct LineSettings {
+    spacing: f32,
+    follow_path: bool,
+    yaw_deg: f32,
+    lateral: f32,
+    height: f32,
+    snap_lines: bool,
+    guides: Guides,
+    transform: LayoutTransform,
+    surface: Option<SurfaceMode>,
+}
+
+impl From<&Draft> for LineSettings {
+    fn from(line: &Draft) -> Self {
+        Self {
+            spacing: line.spacing,
+            follow_path: line.follow_path,
+            yaw_deg: line.yaw_deg,
+            lateral: line.lateral,
+            height: line.height,
+            snap_lines: line.snap_lines,
+            guides: line.guides,
+            transform: line.transform,
+            surface: line.surface,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SourceControls {
@@ -388,7 +419,11 @@ impl BuildTool {
             .filter_map(|id| world.objects.index_of_uuid(id))
             .flat_map(|i| family(world, i))
             .collect();
-        let prior = self.arrange_line.as_ref();
+        let prior = self
+            .arrange_line
+            .as_ref()
+            .map(LineSettings::from)
+            .or_else(|| self.local_mode.then_some(self.preferred_line_settings).flatten());
         let mode = if self.local_mode {
             match self.preferred_line_shape {
                 LineMode::Legacy => LineMode::Straight,
@@ -651,8 +686,11 @@ impl BuildTool {
     }
 
     pub(crate) fn cancel_arrange_line(&mut self) -> bool {
-        if self.arrange_line.take().is_none() {
+        let Some(line) = self.arrange_line.take() else {
             return false;
+        };
+        if self.local_mode && !line.existing {
+            self.preferred_line_settings = Some(LineSettings::from(&line));
         }
         self.clear_draft_aims();
         self.cancel_group_gesture();
@@ -1362,14 +1400,12 @@ impl BuildTool {
                 self.draft_session.held = false;
                 self.submit_live_entries(world, &members);
             }
-        } else if d.existing && self.local_mode {
-            return;
         } else if !d.existing {
             let contacts = d.stops.clone();
             if self.start_arrange_batch(world, contacts) {
                 self.arrange_line = None;
             }
-        } else if self.commit_placement_group(world) {
+        } else if !self.local_mode && self.commit_placement_group(world) {
             self.arrange_line = None;
         }
     }
@@ -1400,6 +1436,7 @@ impl BuildTool {
         for seg in d.poly.windows(2) {
             p.line_cased(seg[0], seg[1], p.pal.ink, 2.75 * size);
         }
+        measurements::draw(p, &d.points, d.tentative, size);
         if d.valid {
             if !d.existing && self.draft_inventory_input() {
                 for hit in &d.hits {

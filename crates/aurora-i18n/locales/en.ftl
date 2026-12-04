@@ -17563,3 +17563,65 @@ arrange-line-match-previous-help = Match the length along the connected segment,
 arrange-line-length-match = { $length } m · Match previous
 arrange-line-length-step-hit = { $length } m
 arrange-line-combined-guides = { $angle } · { $length }
+
+# Scene Builder viewport previews and construction distances.
+arrange-preview-none = Choose an object
+arrange-preview-show = Show asset preview
+arrange-preview-pin = Keep preview open
+arrange-preview-unpin = Close preview
+arrange-line-control-distance = { $from }–{ $to }: { $length } m
+
+# Scene Builder automatic picking and parcel review.
+scene-pick-looking = Finding inventory match…
+scene-pick-no-match = No inventory match
+scene-pick-unusable = Inventory match cannot be placed
+scene-pick-unidentified = Object could not be identified
+scene-pick-loading = Inventory still loading — try again
+scene-pick-best-match = Best inventory match selected
+scene-parcels-footer = Land impact +{ $amount } · Parcels { $count }
+scene-parcels-title = Draft land impact
+scene-parcels-scope-changed = Draft changed. Review Make Live again.
+scene-parcels-outside-region = Some objects are outside the active region.
+scene-parcels-checking = Checking destination parcels…
+scene-parcels-denied = No build permission on { $parcel }.
+scene-parcels-over = Owner pool over capacity by { $amount } LI.
+scene-parcels-unnamed = Parcel { $number }
+scene-parcels-unknown = Land impact unknown for { $count } objects; capacity is unconfirmed.
+scene-parcels-pool = Owner pool { $number } · Parcels { $count }
+scene-parcels-capacity = { $amount } / { $maximum } LI
+scene-parcels-pool-current = Current { $current } · Draft +{ $addition }
+scene-parcels-pool-help = Projected total for all of this owner's land in this region. Includes committed reservations and the reviewed draft; unknown objects are shown as ?.
+scene-parcels-reserved = Committed capacity awaiting update: { $amount } LI
+scene-parcels-parcel = Parcel
+scene-parcels-current = Now
+scene-parcels-addition = Draft
+scene-parcels-projected = After / share
+scene-parcels-share-help = Projected parcel LI / proportional allowance. Parcels with the same owner in this region share the owner pool above.
+scene-parcels-return = May be returned after { $minutes } min on { $parcel }.
+
+# Scene Builder compact controls and confirmations.
+scene-advanced-assets = Assets
+scene-advanced-selection = Selection
+scene-brush-samples-short = Samples/dab
+scene-clear-confirm = Clear { $count } draft objects?
+scene-clear-undo = Undo restores the draft.
+scene-draft-count = Draft objects: { $count }
+scene-hide-hidden = Hide hidden rows
+scene-line-complex-short = Complex
+scene-live-all = All drafts ({ $count })
+scene-live-confirm-count = Make { $count } objects live?
+scene-live-selected = Selected ({ $count })
+scene-random-range = Range
+scene-random-short = Random
+scene-review-count = Review placements ({ $count })
+scene-snap-angle = Snap angle
+scene-snap-length = Snap length
+scene-snap-length-value = Snap length: { $step } m
+scene-snap-paths = Snap paths
+scene-snap-previous = Snap previous
+scene-subfolders-short = Subfolders
+
+scene-parcels-select = Select { $count } draft objects on { $parcel }.
+scene-clear-draft-help = Clear draft objects. Undo restores them. Recovery records stay.
+
+scene-parcels-unconfirmed = Earlier placements unconfirmed: { $count }. Capacity is provisional.

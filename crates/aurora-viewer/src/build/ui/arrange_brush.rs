@@ -10,38 +10,50 @@ use aurora_i18n::tr;
 pub(super) fn placement(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool) {
     ui.horizontal_wrapped(|ui| {
         let mode = &mut tool.object_placer.mode;
-        let mut source = if *mode == SurfaceMode::Stable { SurfaceMode::Scene } else { *mode };
-        if widgets::radio_value(ui, p, &mut source, SurfaceMode::Scene, tr!("placer-scene")).clicked() {
-            *mode = SurfaceMode::Scene;
-        }
+        let scene_mode = if tool.arrange_brush.stable_ground {
+            SurfaceMode::Stable
+        } else {
+            SurfaceMode::Scene
+        };
+        widgets::radio_value(ui, p, mode, scene_mode, tr!("placer-scene"));
         widgets::radio_value(ui, p, mode, SurfaceMode::Terrain, tr!("placer-terrain"));
     });
     super::placer::alignment(ui, p, &mut tool.object_placer.follow_slope);
-    widgets::checkbox(ui, p, &mut tool.arrange_brush.stable_ground, tr!("arrange-stable-ground"));
     widgets::checkbox(ui, p, &mut tool.arrange_brush.avoid_crowding, tr!("arrange-avoid-crowding"));
 }
 
 pub(super) fn settings(ui: &mut egui::Ui, tool: &mut BuildTool) {
-    egui::Grid::new("scene-brush-controls").num_columns(2).show(ui, |ui| {
-        for (caption, value, max) in [
+    ui.columns(3, |columns| {
+        for (ui, (caption, value, max)) in columns.iter_mut().zip([
             (tr!("arrange-brush-radius"), &mut tool.arrange_brush.radius, 32.),
             (tr!("arrange-brush-spacing"), &mut tool.arrange_brush.spacing, 16.),
-        ] {
-            let label = ui.label(caption);
-            ui.add(
-                egui::DragValue::new(value)
-                    .range(0.25..=max)
-                    .fixed_decimals(2)
-                    .speed(0.05)
-                    .suffix(" m"),
-            )
-            .labelled_by(label.id);
-            ui.end_row();
+        ]) {
+            let label = ui.add(egui::Label::new(caption).truncate()).on_hover_text(caption);
+            if let Some(next) = super::placer::precision::field_sized(
+                ui,
+                ui.available_width(),
+                f64::from(*value),
+                super::placer::Unit::Metres,
+                0.25..=max,
+                super::placer::precision::Caption::Label(label.id),
+            ) {
+                *value = next as f32;
+            }
         }
-        let label = ui.label(tr!("arrange-brush-density"));
-        ui.add(egui::DragValue::new(&mut tool.arrange_brush.density).range(1..=16))
-            .labelled_by(label.id);
-        ui.end_row();
+        let ui = &mut columns[2];
+        let label = ui
+            .add(egui::Label::new(tr!("scene-brush-samples-short")).truncate())
+            .on_hover_text(tr!("arrange-brush-density"));
+        if let Some(next) = super::placer::precision::field_sized(
+            ui,
+            ui.available_width(),
+            f64::from(tool.arrange_brush.density),
+            super::placer::Unit::Count,
+            1.0..=16.0,
+            super::placer::precision::Caption::Label(label.id),
+        ) {
+            tool.arrange_brush.density = next as u32;
+        }
     });
 }
 
@@ -51,6 +63,10 @@ pub(super) fn panel(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world:
         if widgets::flat_button(ui, p, tr!("common-cancel")).clicked() {
             tool.stop_arrange_batch(world);
         }
+        return;
+    }
+    if tool.local_mode {
+        super::placer::status_icon(ui, p, &tool.status);
         return;
     }
     ui.weak(if tool.object_placer.mode == SurfaceMode::Navmesh {

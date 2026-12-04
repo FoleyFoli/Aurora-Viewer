@@ -1060,9 +1060,22 @@ fn scene_builder_overlaps_four_measured_placements_across_two_originals() {
         draft_frame(&mut h);
     }
     assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 2);
+    let pool = h.tool.object_placer.parcel.display_parcel().unwrap().1;
+    let baseline = h
+        .tool
+        .draft_reserved_usage(pool, h.world.parcel.as_ref().unwrap().sim_total_prims, h.now);
+    let reserved: i32 = ids[2..]
+        .iter()
+        .map(|id| {
+            let entry = h.tool.draft_book.as_ref().unwrap().entry(*id).unwrap();
+            let sample = &h.tool.object_placer.samples[&entry.item];
+            sample.quote(sample.authored_size).unwrap() as i32
+        })
+        .sum();
     h.tool.publish_local_entries(&h.world, &ids[2..]);
     let mut costs = Vec::new();
     let mut max_flight = 0;
+    let mut checked_shared_reservation = false;
     for tick in 0..180 {
         h.now += Duration::from_millis(100);
         h.tool.advance_draft_publish(&h.world, &BuildSettings::default(), None, h.now);
@@ -1079,11 +1092,28 @@ fn scene_builder_overlaps_four_measured_placements_across_two_originals() {
             h.tool.out.append(&mut costs);
         }
         max_flight = max_flight.max(h.tool.draft_book.as_ref().unwrap().summary().in_flight);
+        if h.tool.draft_book.as_ref().unwrap().summary().in_flight == 4 {
+            let projected = h.tool.draft_reserved_usage(pool, baseline, h.now);
+            assert!(
+                projected >= baseline + reserved,
+                "four outstanding jobs share an accumulated floor, not four independent baselines"
+            );
+            assert_eq!(
+                h.tool.draft_reserved_usage(pool, projected, h.now),
+                projected,
+                "a simulator total that already counts the reservations must not add them again"
+            );
+            checked_shared_reservation = true;
+        }
         h.pump(None);
     }
     assert_eq!(
         max_flight, 4,
         "all four measured placements can make progress before the first LI reply"
+    );
+    assert!(
+        checked_shared_reservation,
+        "the regression must observe all four simultaneous reservations"
     );
     let summary = h.tool.draft_book.as_ref().unwrap().summary();
     assert_eq!((summary.in_flight, summary.published, h.sends, h.duplicates), (0, 6, 2, 4));
@@ -1766,6 +1796,18 @@ fn scene_builder_late_inventory_birth_confirms_once_after_independent_rows_finis
                 "this receipt can still confirm"
             );
             assert!(h.tool.can_make_live(&h.world), "unsubmitted siblings remain available");
+            let pool = (h.world.main_region.unwrap(), h.world.agent_id, 0);
+            let other_pool = (pool.0, Uuid::from_u128(920_003), 0);
+            assert_eq!(
+                h.tool.unresolved_publications_in_pool(pool),
+                1,
+                "a late receipt still makes its owner pool provisional"
+            );
+            assert_eq!(
+                h.tool.unresolved_publications_in_pool(other_pool),
+                0,
+                "a known receipt must not make another owner's pool uncertain"
+            );
             assert_eq!(
                 h.tool.publication_progress(&h.world).unwrap(),
                 aurora_i18n::tr!(
@@ -1784,6 +1826,11 @@ fn scene_builder_late_inventory_birth_confirms_once_after_independent_rows_finis
     assert_eq!(book.summary().published, 3);
     assert_eq!((h.sends + h.duplicates, h.deletes.len()), (3, 0));
     assert!(h.tool.draft_session.notice.is_empty());
+    assert_eq!(
+        h.tool
+            .unresolved_publications_in_pool((h.world.main_region.unwrap(), h.world.agent_id, 0)),
+        0
+    );
 }
 
 #[test]
@@ -1958,4 +2005,29 @@ fn scene_builder_make_live_selects_a_ready_sibling_during_cache_cleanup() {
     }
     assert!(h.world.objects.index_of_uuid(&temporary).is_none());
     assert_eq!(h.tool.draft_book.as_ref().unwrap().summary().published, 2);
+}
+
+#[test]
+fn scene_builder_clear_draft_preserves_unconfirmed_recovery_and_undo_restores_only_local_entries() {
+    use crate::build::local_draft::DraftEntry;
+    let (mut h, _scene, _settings) = draft_gesture_fixture();
+    let entries: Vec<_> = (0..3)
+        .map(|i| DraftEntry::new(h.first, [i as f32, 0., 0.], [0., 0., 0., 1.], [1.; 3], Some(1)))
+        .collect();
+    let ids: Vec<_> = entries.iter().map(|entry| entry.id).collect();
+    let book = h.tool.draft_book.as_mut().unwrap();
+    book.add(entries).unwrap();
+    book.begin_publish(ids[0]).unwrap();
+    book.confirm_publish(ids[0], Uuid::new_v4()).unwrap();
+    book.begin_publish(ids[1]).unwrap();
+    let original = book.entries().to_vec();
+    assert!(h.tool.clear_local_drafts_only(&h.world));
+    let book = h.tool.draft_book.as_mut().unwrap();
+    assert!(book.entry(ids[2]).is_none());
+    assert_eq!(book.entry(ids[0]), Some(&original[0]));
+    assert_eq!(book.entry(ids[1]), Some(&original[1]));
+    assert_eq!(book.summary().in_flight, 1);
+    book.undo().unwrap();
+    assert_eq!(book.entries(), original);
+    assert_eq!(book.summary().in_flight, 1);
 }

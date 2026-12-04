@@ -941,3 +941,33 @@ fn scene_builder_reopened_pack_uses_disk_before_rez_and_only_samples_a_changed_o
         scene_preview::remove(key);
     }
 }
+
+#[test]
+fn scene_builder_automatic_resize_checks_do_not_alternate_failed_assets_until_an_explicit_retry() {
+    let (mut h, mut scene, _) = batch_fixture();
+    h.world.agent.position = h.point + Vec3::Z;
+    h.tool.use_memory_draft(&h.world);
+    let settings = BuildSettings::default();
+    for item in [h.first, h.second] {
+        scene.install_test_arrange_template(item);
+        h.tool.object_placer.samples.remove(&item);
+        assert!(h.tool.resize_check_needed(&h.world, &scene, item));
+    }
+    // Too little visible space for the bounded overhead sample. Both selected
+    // originals fail before a send; the latest error alone cannot guard both.
+    scene.draw_distance = 24.;
+    for item in [h.first, h.second] {
+        h.tool.auto_check_draft_resize(&h.world, &settings, &scene, item, h.now);
+        assert!(!h.tool.preparing_previews());
+    }
+    scene.draw_distance = 256.;
+    for _ in 0..3 {
+        for item in [h.first, h.second] {
+            h.tool.auto_check_draft_resize(&h.world, &settings, &scene, item, h.now);
+        }
+    }
+    assert!(!h.tool.preparing_previews(), "failed automatic checks wait for deliberate retry");
+    assert_eq!(h.sends, 0);
+    h.tool.check_draft_resize(&h.world, &settings, &scene, h.first, h.now);
+    assert!(h.tool.preparing_previews(), "a deliberate scale gesture can retry the original");
+}
