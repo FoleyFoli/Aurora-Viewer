@@ -33,26 +33,29 @@ pub(crate) struct State {
     was_open: bool,
 }
 
-/// Keep the two strips clear of the measured avatar action panel. A narrow
-/// viewport puts both above it, then stacks them if they still cannot fit.
-fn layout(screen: Rect, bottom: f32, obstruction: Option<Rect>, left: f32, right: f32) -> [Rect; 2] {
-    let available = screen.shrink(GAP);
-    let left = left.min(available.width());
-    let right = right.min(available.width());
-    let center = screen.center().x;
-    let y = bottom - GAP - HEIGHT;
-    if let Some(block) = obstruction {
-        let start = block.left() - GAP - left;
-        let end = block.right() + GAP + right;
-        if start >= available.left() && end <= available.right() {
-            return [
-                Rect::from_min_size(egui::pos2(start, y), Vec2::new(left, HEIGHT)),
-                Rect::from_min_size(egui::pos2(block.right() + GAP, y), Vec2::new(right, HEIGHT)),
-            ];
-        }
-    }
-    let y = obstruction.map_or(y, |block| y.min(block.top() - GAP - HEIGHT));
-    if left + GAP + right <= available.width() {
+/// Empty rectangles around the actual window, including a gap at its edges.
+fn clear_spaces(space: Rect, obstacle: Option<Rect>) -> Vec<Rect> {
+    let Some(block) = obstacle.map(|rect| rect.expand(GAP)).filter(|rect| rect.intersects(space)) else {
+        return vec![space];
+    };
+    [
+        Rect::from_min_max(space.min, egui::pos2(block.left(), space.bottom())),
+        Rect::from_min_max(egui::pos2(block.right(), space.top()), space.max),
+        Rect::from_min_max(space.min, egui::pos2(space.right(), block.top())),
+        Rect::from_min_max(egui::pos2(space.left(), block.bottom()), space.max),
+    ]
+    .into_iter()
+    .map(|rect| rect.intersect(space))
+    .filter(Rect::is_positive)
+    .collect()
+}
+
+fn pair(space: Rect, left: f32, right: f32) -> Option<[Rect; 2]> {
+    let left = left.min(space.width());
+    let right = right.min(space.width());
+    let center = space.center().x;
+    let y = space.bottom() - HEIGHT;
+    let strips = if left + GAP + right <= space.width() {
         let start = center - (left + GAP + right) * 0.5;
         [
             Rect::from_min_size(egui::pos2(start, y), Vec2::new(left, HEIGHT)),
@@ -63,7 +66,86 @@ fn layout(screen: Rect, bottom: f32, obstruction: Option<Rect>, left: f32, right
             Rect::from_min_size(egui::pos2(center - left * 0.5, y - GAP - HEIGHT), Vec2::new(left, HEIGHT)),
             Rect::from_min_size(egui::pos2(center - right * 0.5, y), Vec2::new(right, HEIGHT)),
         ]
+    };
+    strips.iter().all(|rect| space.contains_rect(*rect)).then_some(strips)
+}
+
+fn around_stand(space: Rect, stand: Option<Rect>, left: f32, right: f32) -> Option<[Rect; 2]> {
+    let preferred = pair(space, left, right)?;
+    if let Some(block) = stand.filter(|block| preferred.iter().any(|rect| rect.intersects(block.expand(GAP)))) {
+        let left = left.min(space.width());
+        let right = right.min(space.width());
+        let y = space.bottom() - HEIGHT;
+        let start = block.left() - GAP - left;
+        let end = block.right() + GAP + right;
+        if start >= space.left() && end <= space.right() {
+            return Some([
+                Rect::from_min_size(egui::pos2(start, y), Vec2::new(left, HEIGHT)),
+                Rect::from_min_size(egui::pos2(block.right() + GAP, y), Vec2::new(right, HEIGHT)),
+            ]);
+        }
+        return pair(space.with_max_y(block.top() - GAP), left, right);
     }
+    Some(preferred)
+}
+
+/// Keep the strips in free space beside or above the active Build floater.
+/// A viewport with no room for their usable controls leaves them in the panel.
+fn layout(screen: Rect, bottom: f32, stand: Option<Rect>, window: Option<Rect>, left: f32, right: f32, minimum: f32) -> Option<[Rect; 2]> {
+    let space = screen.shrink(GAP).with_max_y((bottom - GAP).min(screen.bottom() - GAP));
+    if space.width() < minimum {
+        return None;
+    }
+    let preferred = around_stand(space, stand, left, right)?;
+    if window.is_none_or(|window| preferred.iter().all(|rect| !rect.intersects(window.expand(GAP)))) {
+        return Some(preferred);
+    }
+    let rank = |rects: &[Rect; 2]| {
+        let lost_width = left - rects[0].width() + right - rects[1].width();
+        let movement = rects[0].center().distance_sq(preferred[0].center()) + rects[1].center().distance_sq(preferred[1].center());
+        (lost_width, movement)
+    };
+    clear_spaces(space, window)
+        .into_iter()
+        .filter(|space| space.width() >= minimum)
+        .filter_map(|space| around_stand(space, stand, left, right))
+        .min_by(|a, b| {
+            let (aw, ap) = rank(a);
+            let (bw, bp) = rank(b);
+            aw.total_cmp(&bw).then_with(|| ap.total_cmp(&bp))
+        })
+}
+
+fn visible_build_window(ctx: &egui::Context, tool: &BuildTool, settings: &BuildSettings) -> Option<Rect> {
+    let id = Id::unique(crate::build::ui::INSPECTOR_ID);
+    if !(settings.legacy_window || tool.main_open) || crate::outside::wanted(ctx, id) {
+        return None;
+    }
+    ctx.memory(|memory| {
+        memory
+            .areas()
+            .is_visible(&egui::LayerId::new(egui::Order::Middle, id))
+            .then(|| memory.area_rect(id))
+            .flatten()
+    })
+}
+
+fn preview_space(space: Rect, obstacles: [Option<Rect>; 2], center: f32, desired: Vec2, minimum_height: f32) -> Option<Rect> {
+    let rank = |rect: Rect| {
+        let missing = (desired.x - rect.width()).max(0.) + (desired.y - rect.height()).max(0.);
+        let width = desired.x.min(rect.width());
+        let x = center.clamp(rect.left() + width * 0.5, rect.right() - width * 0.5);
+        (missing, (x - center).abs() + space.bottom() - rect.bottom())
+    };
+    clear_spaces(space, obstacles[0])
+        .into_iter()
+        .flat_map(|space| clear_spaces(space, obstacles[1]))
+        .filter(|rect| rect.width() >= 32. && rect.height() >= minimum_height)
+        .min_by(|a, b| {
+            let (am, ap) = rank(*a);
+            let (bm, bp) = rank(*b);
+            am.total_cmp(&bm).then_with(|| ap.total_cmp(&bp))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,13 +192,24 @@ pub(crate) fn show(
         .into_iter()
         .map(|choice| widgets::action_button_keyed_content(ui, choice.icon(), choice.label(), keys.get(choice.action())[0].as_ref()) + 16.)
         .fold(0., f32::max);
-    let rectangles = layout(
-        ctx.content_rect(),
+    let compact_width = SceneBuilderTool::ALL
+        .into_iter()
+        .map(|choice| widgets::action_button_keyed_content(ui, choice.icon(), "", keys.get(choice.action())[0].as_ref()) + 16.)
+        .fold(0., f32::max);
+    let window = visible_build_window(ctx, tool, settings);
+    let stand = super::stand_fly::bounds(ctx);
+    let Some(rectangles) = layout(
+        super::layout::work_area(ctx),
         bottom,
-        super::stand_fly::bounds(ctx),
+        stand,
+        window,
         button_width * 4. + 20.,
         376.,
-    );
+        // Five 30-point asset controls, their gaps, a 24-point name and frame.
+        (compact_width * 4. + 20.).max(202.),
+    ) else {
+        return;
+    };
     let blocked = ctx.memory(|memory| memory.top_modal_layer().is_some()) || sources.picker.is_some();
     let tools_id = Id::unique("scene_builder_tools");
     widgets::solid_background(ctx, tools_id);
@@ -242,7 +335,7 @@ pub(crate) fn show(
     }
     let shown = state.pinned || state.opened.is_some_and(|opened| now.saturating_duration_since(opened) < SHOW_FOR);
     if shown {
-        thumbnails(ctx, p, state, tool, world, scene, rectangles, now);
+        thumbnails(ctx, p, state, tool, world, scene, rectangles, [window, stand], now);
     }
 }
 
@@ -255,6 +348,7 @@ fn thumbnails(
     world: &World,
     scene: &Scene,
     strips: [Rect; 2],
+    obstacles: [Option<Rect>; 2],
     now: Instant,
 ) {
     let items = tool.scene_builder_preview_items(world);
@@ -262,33 +356,43 @@ fn thumbnails(
         return;
     }
     let multiple = items.len() > 1;
-    let side = if multiple { 76.0_f32 } else { 132. }.min((ctx.content_rect().width() - 20.).max(24.));
+    let top = strips[0].top().min(strips[1].top()) - GAP;
+    let Some(space) = preview_space(
+        super::layout::work_area(ctx).shrink(GAP).with_max_y(top),
+        obstacles,
+        strips[1].center().x,
+        if multiple { Vec2::new(324., 204.) } else { Vec2::splat(140.) },
+        if multiple { 52. } else { 32. },
+    ) else {
+        return;
+    };
+    let caption_height = if multiple { 20. } else { 0. };
+    let side = if multiple { 76.0_f32 } else { 132. }
+        .min(space.width() - 8.)
+        .min(space.height() - 8. - caption_height);
     let columns = if multiple {
-        ((ctx.content_rect().width() - 20.) / (side + 4.)).floor().clamp(1., 4.) as usize
+        ((space.width() - 4.) / (side + 4.)).floor().clamp(1., 4.) as usize
     } else {
         1
     };
     let width = (side + 4.) * columns as f32 + 4.;
-    let top = strips[0].top().min(strips[1].top()) - GAP;
-    let x = strips[1]
-        .center()
-        .x
-        .clamp(ctx.content_rect().left() + width * 0.5, ctx.content_rect().right() - width * 0.5);
+    let x = strips[1].center().x.clamp(space.left() + width * 0.5, space.right() - width * 0.5);
     let id = Id::unique("scene_builder_asset_previews");
     widgets::solid_background(ctx, id);
     let mut visible = Vec::new();
     egui::Area::new(id)
         .order(egui::Order::Background)
         .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(egui::pos2(x, top))
+        .fixed_pos(egui::pos2(x, space.bottom()))
         .constrain(false)
         .show(ctx, |ui| {
             widgets::overlay(ui, p, egui::Margin::same(4), |ui| {
                 ui.set_width(width - 8.);
-                let row_height = side + if multiple { 20. } else { 0. };
+                let row_height = side + caption_height;
                 egui::ScrollArea::vertical()
                     .id_salt("assets")
-                    .max_height((row_height * 2. + 4.).min(top - ctx.content_rect().top() - GAP).max(32.))
+                    .min_scrolled_height(0.)
+                    .max_height((row_height * 2. + 4.).min(space.height() - 8.))
                     .show_rows(ui, row_height, items.len().div_ceil(columns), |ui, rows| {
                         for row in rows {
                             ui.horizontal(|ui| {
@@ -344,12 +448,61 @@ mod tests {
         for width in [360., 720., 1200., 1920.] {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 900.));
             let stand = Rect::from_center_size(egui::pos2(width * 0.5, 830.), Vec2::new(140., 34.));
-            let strips = layout(screen, 850., Some(stand), 460., 376.);
+            let strips = layout(screen, 850., Some(stand), None, 460., 376., 244.).unwrap();
             assert!(!strips[0].intersects(strips[1]));
             for strip in strips {
                 assert!(screen.contains_rect(strip));
                 assert!(!strip.intersects(stand));
             }
         }
+    }
+
+    #[test]
+    fn scene_builder_strip_clears_its_floater_in_the_short_windows_capture() {
+        let screen = Rect::from_min_max(egui::pos2(8., 45.), egui::pos2(792., 509.));
+        let windows = [
+            Rect::from_min_max(egui::pos2(12., 53.), egui::pos2(361., 499.)),
+            Rect::from_min_max(egui::pos2(439., 53.), egui::pos2(788., 499.)),
+            Rect::from_min_max(egui::pos2(8., 200.), egui::pos2(792., 499.)),
+            Rect::from_min_size(egui::pos2(300., 465.), Vec2::new(223., 30.)),
+        ];
+        for window in windows {
+            for stand in [None, Some(Rect::from_min_max(egui::pos2(330., 460.), egui::pos2(470., 493.)))] {
+                let strips = layout(screen, 509., stand, Some(window), 420., 376., 244.).unwrap();
+                assert!(!strips[0].intersects(strips[1]));
+                for strip in strips {
+                    assert!(screen.contains_rect(strip));
+                    assert!(strip.bottom() <= 501.);
+                    assert!(strip.width() >= 244.);
+                    assert!(!strip.intersects(window));
+                    assert!(stand.is_none_or(|stand| !strip.intersects(stand)));
+                }
+                if window == windows[0] {
+                    assert!(strips.iter().all(|strip| strip.left() >= window.right() + GAP));
+                } else if window == windows[2] {
+                    assert!(strips.iter().all(|strip| strip.bottom() <= window.top() - GAP));
+                }
+            }
+        }
+        let covered = screen.shrink(GAP);
+        assert!(layout(screen, 509., None, Some(covered), 420., 376., 244.).is_none());
+    }
+
+    #[test]
+    fn scene_builder_preview_avoids_the_floater_even_when_the_strips_are_clear() {
+        let screen = Rect::from_min_max(egui::pos2(8., 45.), egui::pos2(792., 509.));
+        let window = Rect::from_min_max(egui::pos2(12., 53.), egui::pos2(361., 350.));
+        let strips = layout(screen, 509., None, Some(window), 420., 376., 244.).unwrap();
+        let top = strips[0].top().min(strips[1].top()) - GAP;
+        let available = screen.shrink(GAP).with_max_y(top);
+        let desired = Vec2::new(324., 204.);
+        let space = preview_space(available, [Some(window), None], strips[1].center().x, desired, 52.).unwrap();
+        assert!(available.contains_rect(space));
+        assert!(!space.intersects(window));
+        assert!(space.left() >= window.right() + GAP);
+        assert!(space.width() >= desired.x && space.height() >= desired.y);
+        assert!(preview_space(available, [Some(screen), None], strips[1].center().x, desired, 52.).is_none());
+        let full_width = Rect::from_min_max(egui::pos2(8., 53.), egui::pos2(792., top - GAP));
+        assert!(preview_space(available, [Some(full_width), None], strips[1].center().x, desired, 52.).is_none());
     }
 }
